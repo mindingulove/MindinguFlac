@@ -25,6 +25,7 @@ import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
+import android.webkit.ValueCallback;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -49,6 +50,7 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
     private static final int REQUEST_GEMMA_MODEL = 3401;
     private static final int REQUEST_POST_NOTIFICATIONS = 3402;
     private static final int REQUEST_PAIRING_QR = 3403;
+    private static final int REQUEST_WEB_FILE = 3404;
     private final ExecutorService startupExecutor = Executors.newSingleThreadExecutor();
     private WebView webView;
     private View loadingView;
@@ -66,6 +68,7 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
     };
     private String pendingPairingUrl;
     private String pendingSpotifyLink;
+    private ValueCallback<Uri[]> pendingWebFile;
     private WifiManager.MulticastLock pairingMulticastLock;
 
     @Override
@@ -171,7 +174,22 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false);
         webView.addJavascriptInterface(new AndroidBridge(), "MindinguflacAndroid");
-        webView.setWebChromeClient(new WebChromeClient());
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                             WebChromeClient.FileChooserParams params) {
+                if (pendingWebFile != null) pendingWebFile.onReceiveValue(null);
+                pendingWebFile = callback;
+                try {
+                    startActivityForResult(params.createIntent(), REQUEST_WEB_FILE);
+                } catch (android.content.ActivityNotFoundException | SecurityException error) {
+                    pendingWebFile = null;
+                    callback.onReceiveValue(null);
+                    android.widget.Toast.makeText(MainActivity.this, "No app can select this file.", android.widget.Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            }
+        });
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -514,6 +532,12 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_WEB_FILE) {
+            ValueCallback<Uri[]> callback = pendingWebFile;
+            pendingWebFile = null;
+            if (callback != null) callback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+            return;
+        }
         if (requestCode == REQUEST_PAIRING_QR) {
             ScanIntentResult result = ScanIntentResult.parseActivityResult(resultCode, data);
             if (result.getContents() != null) {
@@ -560,6 +584,10 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
 
     @Override
     protected void onDestroy() {
+        if (pendingWebFile != null) {
+            pendingWebFile.onReceiveValue(null);
+            pendingWebFile = null;
+        }
         MediaCommandRelay.clearListener(this);
         MornyeVerification.detach(this);
         if (pairingMulticastLock != null && pairingMulticastLock.isHeld()) {
@@ -746,8 +774,11 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         @JavascriptInterface
         public void shareProfileCard(String title, String link, String dataUrl) {
             Uri invite = Uri.parse(link == null ? "" : link);
-            if (!"mindinguflac".equals(invite.getScheme()) || !"friend".equals(invite.getHost())
-                    || invite.getPath() == null || invite.getPath().length() > 2000
+            boolean customInvite = "mindinguflac".equals(invite.getScheme()) && "friend".equals(invite.getHost())
+                    && invite.getPath() != null && invite.getPath().length() <= 2000;
+            boolean webInvite = "https".equals(invite.getScheme()) && "mindinguflac.example.com".equals(invite.getHost())
+                    && "/friend".equals(invite.getPath()) && invite.getFragment() != null && invite.getFragment().length() <= 2000;
+            if ((!customInvite && !webInvite)
                     || dataUrl == null || !dataUrl.startsWith("data:image/png;base64,") || dataUrl.length() > 8_000_000) return;
             startupExecutor.execute(() -> {
                 try {
@@ -802,11 +833,21 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
 
         @JavascriptInterface
         public void scanDevicePairingQr() {
+            openQrScanner("Scan the QR code shown in Mindinguflac desktop Settings");
+        }
+
+        @JavascriptInterface
+        public void scanFriendQr() {
+            openQrScanner("Scan your friend's Mindinguflac profile QR code");
+        }
+
+        private void openQrScanner(String prompt) {
             runOnUiThread(() -> {
                 ScanOptions options = new ScanOptions();
-                options.setPrompt("Scan the QR code shown in Mindinguflac desktop Settings");
+                options.setCaptureActivity(FriendQrCaptureActivity.class);
+                options.setPrompt(prompt);
                 options.setBeepEnabled(false);
-                options.setOrientationLocked(false);
+                options.setOrientationLocked(true);
                 options.setDesiredBarcodeFormats(ScanOptions.QR_CODE);
                 startActivityForResult(options.createScanIntent(MainActivity.this), REQUEST_PAIRING_QR);
             });
@@ -923,6 +964,20 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
                 try {
                     startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS));
                 } catch (Exception ignored) {
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openFriendLinkSettings() {
+            runOnUiThread(() -> {
+                try {
+                    String action = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                            ? android.provider.Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS
+                            : android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS;
+                    startActivity(new Intent(action, Uri.parse("package:" + getPackageName())));
+                } catch (Exception error) {
+                    android.widget.Toast.makeText(MainActivity.this, "Open Mindinguflac app settings and enable supported links.", android.widget.Toast.LENGTH_LONG).show();
                 }
             });
         }

@@ -72,6 +72,16 @@ class FriendsTests(unittest.TestCase):
         self.assertEqual(restored['id'], alice_id)
         self.assertEqual(restored['friends'][0]['id'], bob_id)
 
+    def test_fake_https_and_existing_custom_invites(self):
+        self.call('alice', friends.update_profile, 'Alice', True)
+        link = self.call('alice', friends.create_invite)
+        self.assertTrue(link.startswith('https://mindinguflac.example.com/friend#'))
+        payload = link.split('#', 1)[1]
+        self.assertEqual(friends.parse_invite(link), friends.parse_invite('mindinguflac://friend/' + payload))
+        self.assertEqual(friends.parse_invite(link), friends.parse_invite('Alice invited you to MindinguNet\n' + link))
+        with self.assertRaises(ValueError):
+            friends.parse_invite(link.replace('mindinguflac.example.com', 'attacker.example.com'))
+
     def test_tampered_friend_request_is_rejected(self):
         self.call('alice', friends.update_profile, 'Alice', True)
         self.call('bob', friends.update_profile, 'Bob', True)

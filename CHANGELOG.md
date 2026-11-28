@@ -8,6 +8,9 @@ All notable changes to Mindinguflac are documented here.
 - Introduce MindinguNet profiles, friend invitations, nearby requests, listening activity and direct messages.
 - Add Mindingu Jam shared queues and playback synchronization using each participant's own music source.
 - Add profile cards and Android sharing through messaging and email apps.
+- Share any song directly with a friend from its track menu; the song appears as a card in the conversation and waits for delivery when needed.
+- Fix Android profile photo selection.
+- Support placeholder HTTPS profile invitations and Android's manual supported-link setting, without a hosted website.
 - Keep video caching optional, with offline saves retained separately.
 
 ## [1.4.5] — 2026-11-28

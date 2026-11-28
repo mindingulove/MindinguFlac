@@ -12670,6 +12670,12 @@ function showTrackContextMenu(event, track, contextInfo = {}) {
       void shareContextLink(track.title || track.name || "Track", url);
     };
   }
+  const friendShare = $("ctxShareWithFriend");
+  if (friendShare) friendShare.onclick = () => {
+    menu.hidden = true;
+    if (window.MindinguflacFriends?.shareTrack) void window.MindinguflacFriends.shareTrack(track);
+    else showToast("MindinguNet is not available yet.");
+  };
   const btnCopySpotify = $("ctxCopySpotify");
   if (btnCopySpotify) {
     let spId = trackIdentityValue(track, "spotify_id");

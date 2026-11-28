@@ -7,6 +7,7 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -340,15 +341,26 @@ def create_invite() -> str:
         _save(data)
         payload = {"v": 1, "name": data["name"], "key": signing, "exchange": exchange, "token": token}
     _wake.set()
-    return "mindinguflac://friend/" + _b(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+    # example.com is reserved for documentation. The invitation is in the
+    # fragment, so browsers do not send it to a web server if not intercepted.
+    return "https://mindinguflac.example.com/friend#" + _b(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
 
 
 def parse_invite(link: str) -> dict:
-    parsed = urlparse(str(link or "").strip())
-    if parsed.scheme != "mindinguflac" or parsed.netloc != "friend" or not parsed.path.startswith("/"):
+    text = str(link or "").strip()
+    # WhatsApp's Copy action can copy the whole message, not just the URL.
+    match = re.search(r'(?:https://mindinguflac\.example\.com/friend\#|mindinguflac://friend/)[A-Za-z0-9_-]+', text)
+    if match:
+        text = match.group(0)
+    parsed = urlparse(text)
+    if parsed.scheme == "mindinguflac" and parsed.netloc == "friend" and parsed.path.startswith("/"):
+        encoded = parsed.path[1:]
+    elif parsed.scheme == "https" and parsed.netloc == "mindinguflac.example.com" and parsed.path == "/friend" and not parsed.query:
+        encoded = parsed.fragment
+    else:
         raise ValueError("Not a Mindinguflac friend invitation")
     try:
-        value = json.loads(_unb(parsed.path[1:]))
+        value = json.loads(_unb(encoded))
         if value.get("v") != 1 or not isinstance(value.get("name"), str) or not (1 <= len(value["name"]) <= 40):
             raise ValueError()
         for field in ("key", "exchange", "token"):

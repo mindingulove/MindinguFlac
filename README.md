@@ -6,11 +6,13 @@ Built with a Python backend and a Vanilla JS/CSS frontend, it functions as a loc
 
 Mindinguflac 1.4 embeds [Mornye](https://github.com/mornyeapp/Mornye-Python) locally on desktop and Android. It uses the versioned REST API for supported operations and Mornye artist-profile and lyrics functions where available, with local compatibility fallbacks. Provider downloads use installed extensions; Monochrome, YouTube and torrent engines remain independent.
 
-Mindinguflac 1.5 introduces **MindinguNet**, a peer network for friends. Share a profile card or find nearby friends, exchange messages and songs, and see listening activity when friends choose to share it. Profiles and conversation history are kept locally. Messages wait on the sender's device until delivery; peers also hold encrypted records temporarily, so delivery requires devices to come online within the retention window or the sender to reconnect.
+Mindinguflac 1.5 introduces **MindinguNet**, a peer network for friends. Share a profile card or find nearby friends, exchange messages and songs, and see listening activity when friends choose to share it. Choose **Share with a friend** in a song's menu to send it as a card in a direct message. Profiles and conversation history are kept locally. Messages wait on the sender's device until delivery; peers also hold encrypted records temporarily, so delivery requires devices to come online within the retention window or the sender to reconnect.
 
 **Mindingu Jam** lets friends share a queue and synchronize playback. Each person plays the song from their own source on their own device; audio is not transmitted between participants. Network conditions and source availability can affect synchronization.
 
 MindinguNet uses public BitTorrent DHT infrastructure for discovery and encrypted exchange, without a Mindinguflac account or a Mindinguflac-hosted server. Nearby discovery works on the local network. Identity data is kept in local application storage, and its recovery password uses the device's credential store where available. Cloud synchronization across different credential providers is not guaranteed. Keep an encrypted identity backup and its recovery password if you need to restore an identity on another device.
+
+Profile invitations use a placeholder HTTPS address so messaging apps can recognize them as links; no website is operated for it. On Android, open **Profile → Set up invitation links**, turn on **Open supported links**, and add `mindinguflac.example.com`. Each recipient must do this on their device. Without that setting, the link may open a browser and fail; the profile card's QR code remains available. The invitation payload is in the URL fragment, which is not sent in an HTTP request.
 
 Release history lives in [CHANGELOG.md](CHANGELOG.md).
 

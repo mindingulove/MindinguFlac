@@ -73,6 +73,9 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".FriendQrCaptureActivity" android:exported="false"
+            android:screenOrientation="portrait" android:theme="@style/zxing_CaptureTheme" />
+
         <activity android:name=".FriendLinkActivity" android:exported="true" android:noHistory="true"
             android:excludeFromRecents="true" android:taskAffinity="" android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
@@ -80,6 +83,13 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="mindinguflac" android:host="friend" />
+            </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" android:host="mindinguflac.example.com" android:path="/friend" />
             </intent-filter>
         </activity>
 

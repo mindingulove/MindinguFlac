@@ -13,6 +13,7 @@
         <button id="profileAdd"><i class="bi bi-person-plus"></i> Add friend</button>
         <button id="profileNearby"><i class="bi bi-wifi"></i> Find nearby friends</button>
         <button id="profileShare"><i class="bi bi-share"></i> Share my profile</button>
+        <button id="profileLinkSettings"><i class="bi bi-link-45deg"></i> Set up invitation links</button>
         <button id="profileBackup"><i class="bi bi-key"></i> Back up or restore identity</button>
         <button id="profileSettings"><i class="bi bi-gear"></i> Settings</button>
       </div>
@@ -24,8 +25,10 @@
     <aside class="friends-panel friends-activity-panel" id="activityPanel" aria-label="Listening activity" hidden>
       <div class="friends-head"><h2>Listening activity</h2><button class="friends-close" data-close-friends aria-label="Close">×</button></div><div id="activityFriends"></div>
     </aside>
-    <dialog class="friends-overlay-dialog" id="profileDialog"><h2>Welcome to MindinguNet</h2><p>Choose the name your friends will see.</p><form id="profileForm"><input id="profileNameInput" maxlength="40" required placeholder="Your name" autocomplete="nickname"><textarea id="profileBioInput" maxlength="120" placeholder="Your description (optional)" aria-label="Profile description"></textarea><label class="friends-photo-picker">Profile photo <input id="profilePhotoInput" type="file" accept="image/*"></label><button type="button" id="profilePhotoRemove" class="friends-text-button">Remove photo</button><p><label><input id="profileSharing" type="checkbox" style="width:auto"> Share my listening activity with friends</label></p><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Cancel</button><button type="submit">Save</button></div></form></dialog>
-    <dialog class="friends-overlay-dialog" id="friendInviteDialog"><h2>Add a friend</h2><p>Paste a Mindinguflac profile invitation, or scan their QR code.</p><form id="friendInviteForm"><textarea id="friendInviteInput" placeholder="mindinguflac://friend/…" required></textarea><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Cancel</button><button type="button" class="secondary" id="friendScan">Scan</button><button type="submit">Add friend</button></div></form></dialog>
+    <dialog class="friends-overlay-dialog" id="profileDialog"><h2>Welcome to MindinguNet</h2><p>Choose the name your friends will see.</p><form id="profileForm"><input id="profileNameInput" maxlength="40" required placeholder="Your name" autocomplete="nickname"><textarea id="profileBioInput" maxlength="120" placeholder="Your description (optional)" aria-label="Profile description"></textarea><div class="friends-avatar" id="profilePhotoPreview" aria-label="Profile photo preview">?</div><label class="friends-photo-picker">Profile photo <input id="profilePhotoInput" type="file" accept="image/*"></label><button type="button" id="profilePhotoRemove" class="friends-text-button">Remove photo</button><p><label><input id="profileSharing" type="checkbox" style="width:auto"> Share my listening activity with friends</label></p><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Cancel</button><button type="submit">Save</button></div></form></dialog>
+    <dialog class="friends-overlay-dialog" id="friendInviteDialog"><h2>Add a friend</h2><p>Paste a Mindinguflac profile invitation, or scan their QR code.</p><form id="friendInviteForm"><textarea id="friendInviteInput" placeholder="Mindinguflac invitation link" required></textarea><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Cancel</button><button type="button" class="secondary" id="friendScan">Scan</button><button type="submit">Add friend</button></div></form></dialog>
+    <dialog class="friends-overlay-dialog" id="friendShareDialog"><div class="friends-head"><h2>Share with a friend</h2><button type="button" class="friends-close" data-close-dialog aria-label="Close">×</button></div><p id="friendShareSong"></p><div id="friendShareList" class="friend-share-list"></div><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Cancel</button></div></dialog>
+    <dialog class="friends-overlay-dialog" id="friendLinkSettingsDialog"><h2>Open friend invitations</h2><p>To open invitations from WhatsApp, enable “Open supported links” and add <strong>mindinguflac.example.com</strong> in Android settings. This is a placeholder address; MindinguNet does not use a website or server.</p><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Not now</button><button type="button" id="friendLinkSettingsOpen">Open settings</button></div></dialog>
     <dialog class="friends-overlay-dialog" id="nearbyRequestDialog"><h2>Friend request</h2><p id="nearbyRequestText"></p><div class="friends-dialog-actions"><button type="button" class="secondary" id="nearbyDecline">Decline</button><button type="button" id="nearbyAccept">Accept</button></div></dialog>
     <dialog class="friends-overlay-dialog jam-join-dialog" id="jamJoinDialog"><div class="jam-join-avatar friends-avatar" id="jamJoinAvatar">?</div><h2 id="jamJoinTitle">Join Mindingu Jam?</h2><p><i class="bi bi-headphones"></i> Listen on this device</p><p class="friends-muted">Everyone plays the same queue from their own music sources.</p><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Cancel</button><button type="button" id="jamJoinConfirm">Join</button></div></dialog>
     <dialog class="friends-overlay-dialog" id="jamInviteDialog"><div class="friends-head"><h2>Invite friends to your Jam</h2><button type="button" class="friends-close" data-close-dialog aria-label="Close">×</button></div><div id="jamInviteFriends"></div><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Done</button></div></dialog>
@@ -44,6 +47,27 @@
   };
   const initials = name => String(name || '?').trim().charAt(0).toUpperCase() || '?';
   const safePhoto = value => /^data:image\/webp;base64,[A-Za-z0-9+/=]+$/.test(value || '') ? value : '';
+  function compactProfileWebp(value){
+    if(!value.startsWith('data:image/webp;base64,'))return value;
+    try {
+      const raw=atob(value.slice(value.indexOf(',')+1)),bytes=Uint8Array.from(raw,c=>c.charCodeAt(0));
+      const input=new DataView(bytes.buffer),parts=[];let size=12;
+      for(let offset=12;offset+8<=bytes.length;){
+        const length=input.getUint32(offset+4,true),end=offset+8+length+(length&1);
+        if(end>bytes.length)throw Error('Invalid WebP');
+        const type=String.fromCharCode(...bytes.subarray(offset,offset+4));
+        if(type!=='ICCP'){
+          const part=bytes.slice(offset,end);
+          if(type==='VP8X' && length>=1)part[8]&=~0x20;
+          parts.push(part);size+=part.length;
+        }
+        offset=end;
+      }
+      const result=new Uint8Array(size);result.set(bytes.subarray(0,12));new DataView(result.buffer).setUint32(4,size-8,true);
+      let offset=12;for(const part of parts){result.set(part,offset);offset+=part.length;}
+      return 'data:image/webp;base64,'+btoa(String.fromCharCode(...result));
+    }catch(_){return value;}
+  }
   function setAvatar(element,name,photo){const url=safePhoto(photo);element.textContent=url?'':initials(name);element.style.backgroundImage=url?`url('${url}')`:'';}
   function avatarMarkup(name,photo){const url=safePhoto(photo);return `<span class="friends-avatar"${url ? ` style="background-image:url('${url}')"` : ''}>${url?'':esc(initials(name))}</span>`;}
   function loadCardImage(src){return new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image);image.onerror=()=>reject(new Error('Could not prepare profile card.'));image.src=src;});}
@@ -148,6 +172,32 @@
       renderChat();
     });
   }
+  function messageTrack(track){
+    return {title:track?.title || track?.name || track?.metadata?.title || '',
+      artist:track?.artist || track?.metadata?.artist || '', album:track?.album || track?.metadata?.album || '',
+      spotify_id:String(trackIdentityValue(track,'spotify_id') || '').split(':').pop(),
+      artwork_url:track?.artwork_url || track?.metadata?.artwork_url || ''};
+  }
+  async function shareTrack(track){
+    const song=messageTrack(track);
+    if(!song.title || !song.artist){showToast('Song title and artist are needed to share.');return;}
+    closePanels();
+    const dialog=$f('friendShareDialog'),list=$f('friendShareList');
+    $f('friendShareSong').textContent=`${song.title} · ${song.artist}`;
+    list.innerHTML='<p class="friends-muted">Loading friends…</p>';
+    if(!dialog.open)dialog.showModal();
+    try {
+      snapshot=await api('/api/friends');render();
+      const people=snapshot?.friends || [];
+      list.innerHTML=people.length ? people.map(friend=>`<button type="button" class="friends-person" data-share-friend="${esc(friend.id)}">${avatarMarkup(friend.name,friend.photo)}<span class="friends-info"><strong>${esc(friend.name)}</strong></span><i class="bi bi-send"></i></button>`).join('') : '<p class="friends-muted">No friends yet. Add a friend to share songs.</p>';
+      list.onclick=async event=>{
+        const button=event.target.closest('[data-share-friend]');if(!button || button.disabled)return;
+        list.querySelectorAll('button').forEach(item=>item.disabled=true);
+        try {snapshot=await post('message',{friend_id:button.dataset.shareFriend,track:song});dialog.close();render();openChat(button.dataset.shareFriend);showToast('Song sent or queued for delivery.');}
+        catch(error){list.querySelectorAll('button').forEach(item=>item.disabled=false);showToast(error.message || 'Could not share song.');}
+      };
+    }catch(error){list.innerHTML='<p class="friends-muted">Could not load friends. Try again.</p>';showToast(error.message || 'Could not load friends.');}
+  }
   function showFriendProfile(friendId){
     const friend=snapshot?.friends?.find(item=>item.id===friendId);if(!friend)return;
     currentChat=friendId;
@@ -169,6 +219,7 @@
     $f('profileNameInput').value=snapshot?.name || '';
     $f('profileBioInput').value=snapshot?.bio || '';
     draftPhoto=snapshot?.photo || '';
+    setAvatar($f('profilePhotoPreview'),snapshot?.name,draftPhoto);
     $f('profilePhotoInput').value='';
     $f('profileSharing').checked=snapshot?.share_activity !== false;
     showDialog('profileDialog');
@@ -289,26 +340,36 @@
   node.querySelectorAll('[data-close-friends]').forEach(el=>el.onclick=closePanels);
   node.querySelectorAll('[data-close-dialog]').forEach(el=>el.onclick=()=>el.closest('dialog').close());
   $f('profileEdit').onclick=editProfile;
-  $f('profilePhotoRemove').onclick=()=>{draftPhoto='';$f('profilePhotoInput').value='';showToast('Photo removed when you save.');};
+  $f('profilePhotoRemove').onclick=()=>{draftPhoto='';$f('profilePhotoInput').value='';setAvatar($f('profilePhotoPreview'),$f('profileNameInput').value,'');showToast('Photo removed when you save.');};
   $f('profilePhotoInput').onchange=async event=>{
     const file=event.target.files?.[0];if(!file)return;
     try {
       if(file.size>10_000_000)throw Error('Choose an image under 10 MB.');
       const image=await createImageBitmap(file),canvas=document.createElement('canvas'),context=canvas.getContext('2d');
       let result='';
-      for(const size of [64,48,40,32,24]){
+      for(const size of [64,48,40,32,24,20,16,12,8]){
         canvas.width=size;canvas.height=size;const crop=Math.min(image.width,image.height);
         context.drawImage(image,(image.width-crop)/2,(image.height-crop)/2,crop,crop,0,0,size,size);
-        result=canvas.toDataURL('image/webp',0.28);
+        for(const quality of [0.28,0.18,0.1,0.05]){
+          result=compactProfileWebp(canvas.toDataURL('image/webp',quality));
+          if(result.startsWith('data:image/webp;base64,') && Math.floor((result.length-result.indexOf(',')-1)*3/4)<=420)break;
+        }
         if(result.startsWith('data:image/webp;base64,') && Math.floor((result.length-result.indexOf(',')-1)*3/4)<=420)break;
       }
       image.close();
       if(!result.startsWith('data:image/webp;base64,') || Math.floor((result.length-result.indexOf(',')-1)*3/4)>420)throw Error('Could not prepare photo for the peer network.');
-      draftPhoto=result;showToast('Photo ready. Save your profile.');
+      draftPhoto=result;setAvatar($f('profilePhotoPreview'),$f('profileNameInput').value,draftPhoto);showToast('Photo ready. Save your profile.');
     }catch(error){showToast(error.message || 'Could not use that image.');event.target.value='';}
   };
   $f('profileActivity').onclick=()=>openPanel('activityPanel');
   $f('profileSettings').onclick=()=>{closePanels();pushPage(renderSettings);};
+  $f('profileLinkSettings').hidden=!IS_ANDROID;
+  $f('profileLinkSettings').onclick=()=>showDialog('friendLinkSettingsDialog');
+  $f('friendLinkSettingsOpen').onclick=()=>{ $f('friendLinkSettingsDialog').close();window.MindinguflacAndroid?.openFriendLinkSettings(); };
+  function maybePromptFriendLinks(){
+    if(!IS_ANDROID || !window.MindinguflacAndroid?.openFriendLinkSettings || !snapshot?.name || localStorage.getItem('friend-link-setup-prompted') || document.querySelector('dialog[open]'))return;
+    localStorage.setItem('friend-link-setup-prompted','1');showDialog('friendLinkSettingsDialog');
+  }
   $f('profileAdd').onclick=()=>{ $f('friendInviteInput').value='';showDialog('friendInviteDialog'); };
   $f('profileNearby').onclick=()=>{ $f('nearbyFriends').scrollIntoView({behavior:'smooth',block:'center'}); };
   $f('nearbyFriends').onclick=async event=>{
@@ -322,7 +383,7 @@
     catch(error){showToast(error.message || 'Could not respond to friend request.');}
   };
   $f('friendScan').hidden=!IS_ANDROID;
-  $f('friendScan').onclick=()=>{ $f('friendInviteDialog').close();window.MindinguflacAndroid?.scanDevicePairingQr(); };
+  $f('friendScan').onclick=()=>{ $f('friendInviteDialog').close();window.MindinguflacAndroid?.scanFriendQr(); };
   $f('profileShare').onclick=async()=>{
     try { const {link,qr_data}=await post('invite',{}),canvas=await makeProfileCard(qr_data);closePanels();
       if(window.MindinguflacAndroid?.shareProfileCard)window.MindinguflacAndroid.shareProfileCard(snapshot?.name || 'Friend',link,canvas.toDataURL('image/png'));
@@ -337,7 +398,7 @@
     snapshot=await post('profile',{name:$f('profileNameInput').value,bio:$f('profileBioInput').value,photo:draftPhoto,share_activity:$f('profileSharing').checked});
     if(state.settings)state.settings.profile_name=snapshot.name;
     post('recovery',{}).catch(error=>console.warn('Recovery credential unavailable:',error));
-    $f('profileDialog').close();render();processPendingFriendLink();
+    $f('profileDialog').close();render();processPendingFriendLink();maybePromptFriendLinks();
   }catch(error){showToast(error.message || 'Could not save profile');}};
   $f('friendInviteForm').onsubmit=event=>{event.preventDefault();const link=$f('friendInviteInput').value;$f('friendInviteDialog').close();void addInvite(link);};
   $f('profileBackup').onclick=async()=>{
@@ -372,10 +433,11 @@
   });
   const pairingHandler=window.handleDevicePairingUrl;
   window.handleDevicePairingUrl=value=>{
-    if(String(value || '').startsWith('mindinguflac://friend/')){pendingFriendLink=value;processPendingFriendLink();if(!snapshot)void refresh();return true;}
+    const link=String(value || '');
+    if(link.startsWith('mindinguflac://friend/') || link.startsWith('https://mindinguflac.example.com/friend#')){pendingFriendLink=link;processPendingFriendLink();if(!snapshot)void refresh();return true;}
     return pairingHandler?.(value) || false;
   };
-  window.MindinguflacFriends={updateBanner:renderJam,enqueueGuestTracks(tracks){
+  window.MindinguflacFriends={updateBanner:renderJam,shareTrack,enqueueGuestTracks(tracks){
     if(!snapshot?.jam_joined)return false;
     Promise.all(tracks.map(track=>post('jam/add',{track:{title:track.title || track.name,artist:track.artist,album:track.album,spotify_id:track.spotify_id || ''}})))
       .then(()=>showToast('Added to Mindingu Jam queue.')).catch(error=>showToast(error.message || 'Could not add to Jam queue.'));
@@ -385,6 +447,6 @@
     const key=trackKey(track);if(key===lastPublished)return;lastPublished=key;
     post('activity',{track:{title:track.title || track.name,artist:track.artist,album:track.album,spotify_id:track.spotify_id || ''}}).catch(()=>{lastPublished='';});
   }};
-  refresh().then(()=>{if(snapshot && !snapshot.name && !$f('profileDialog').open)editProfile();renderJam();});
+  refresh().then(()=>{if(snapshot && !snapshot.name && !$f('profileDialog').open)editProfile();else maybePromptFriendLinks();renderJam();});
   setInterval(async()=>{await refresh();renderJam();if(snapshot?.jam_host)void publishJam();if(snapshot?.jam_joined)void followJam();},8000);
 })();
