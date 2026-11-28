@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 import requests
 from packaging.version import InvalidVersion, Version
 
-APP_VERSION = "1.4.4"
+APP_VERSION = "1.4.5"
 API_URL = "https://api.github.com/repos/mindingulove/MindinguFlac/releases/latest"
 RELEASE_PREFIX = "/mindingulove/MindinguFlac/releases/tag/"
 

@@ -3,6 +3,10 @@
 All notable changes to Mindinguflac are documented here.
 
 ---
+## [1.4.5] — 2026-11-28
+
+- Make track titles select songs on an album page while retaining album links everywhere else.
+
 ## [1.4.4] — 2026-11-28
 
 - Update Mornye to 2.2.5 and the Tidal provider, with the required utilities extension.

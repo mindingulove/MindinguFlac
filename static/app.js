@@ -2423,7 +2423,8 @@ function renderTrackList(containerId, items, context = "general", playbackContex
     const col6 = isTrack ? makeLibraryBtn(idx, item.offline ? { in_library: true } : null) : "";
     const playsValue = trackPlaysValue(item);
 
-    let col2 = `<strong>${isTrack ? albumLinkHtml(item, item.title || item.name || item.artist) : esc(item.title || item.name || item.artist)}</strong>`;
+    const title = item.title || item.name || item.artist;
+    let col2 = `<strong>${isTrack && context !== "album" ? albumLinkHtml(item, title) : esc(title)}</strong>`;
     let col3 = "", col4 = "";
     
     // Ensure duration is always formatted if missing but duration_ms is present
