@@ -3539,6 +3539,7 @@ async function selectMusicItem(item, mode = "stream", contextList = null, playba
       { ...item, source: "Recently Played" },
       ...state.catalog.recent_tracks.filter(t => recentTrackKey(t) !== incomingKey)
     ].slice(0, 100);
+    refreshRecentTracksView();
   }
 
   if (contextList && contextList.length) {
@@ -6669,10 +6670,18 @@ async function removeFromRecentlyPlayed(track) {
     state.catalog.recent_tracks = state.catalog.recent_tracks.filter(t => recentTrackKey(t) !== removedKey);
   }
 
+  refreshRecentTracksView();
+}
+
+// Update only the visible history surfaces, preserving the rest of the page.
+function refreshRecentTracksView() {
   if ($("recentTracksGrid")) {
     const recentTracks = uniqueRecentTracks(state.catalog.recent_tracks || []).slice(0, 6);
     renderCards("recentTracksGrid", recentTracks, "track", state.catalog.recent_tracks);
     bindRecentTrackContextMenus("recentTracksGrid", recentTracks);
+  } else if (state.viewStack[state.viewStack.length - 1]?.render === renderHomePage) {
+    // Home initially has no section when history is empty.
+    redrawCatalogPage();
   }
   if ($("fullRecentTracks")) {
     const tracks = uniqueRecentTracks(state.catalog.recent_tracks || []);
