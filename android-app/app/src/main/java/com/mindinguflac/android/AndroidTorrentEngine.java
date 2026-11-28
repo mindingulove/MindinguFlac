@@ -10,6 +10,7 @@ import com.frostwire.jlibtorrent.TorrentHandle;
 import com.frostwire.jlibtorrent.TorrentInfo;
 import com.frostwire.jlibtorrent.TorrentStatus;
 import com.frostwire.jlibtorrent.TorrentFlags;
+import com.frostwire.jlibtorrent.Entry;
 import com.frostwire.jlibtorrent.swig.torrent_flags_t;
 
 import org.json.JSONObject;
@@ -17,6 +18,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.text.Normalizer;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
@@ -119,6 +121,25 @@ public final class AndroidTorrentEngine {
             sharedSession = session;
         }
         return sharedSession;
+    }
+
+    /** Small signed mutable DHT records used by the decentralized friends layer. */
+    public static String friendsDhtGet(String publicKey, String salt, int timeout) throws Exception {
+        byte[] key = Base64.getUrlDecoder().decode(publicKey);
+        byte[] saltBytes = Base64.getUrlDecoder().decode(salt);
+        if (key.length != 32 || saltBytes.length > 64) throw new IllegalArgumentException("Invalid DHT key");
+        SessionManager.MutableItem item = sharedSession().dhtGetItem(key, saltBytes, Math.max(1, Math.min(timeout, 30)));
+        if (item == null || item.item.swig().type() != com.frostwire.jlibtorrent.swig.entry.data_type.string_t) return "";
+        return item.item.string();
+    }
+
+    public static void friendsDhtPut(String publicKey, String secretKey, String salt, String value) throws Exception {
+        byte[] key = Base64.getUrlDecoder().decode(publicKey);
+        byte[] secret = Base64.getUrlDecoder().decode(secretKey);
+        byte[] saltBytes = Base64.getUrlDecoder().decode(salt);
+        if (key.length != 32 || secret.length != 64 || saltBytes.length > 64 || value.getBytes("UTF-8").length > 900)
+            throw new IllegalArgumentException("Invalid DHT record");
+        sharedSession().dhtPutItem(key, secret, new Entry(value), saltBytes);
     }
 
     /**

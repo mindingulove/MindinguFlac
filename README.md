@@ -6,12 +6,18 @@ Built with a Python backend and a Vanilla JS/CSS frontend, it functions as a loc
 
 Mindinguflac 1.4 embeds [Mornye](https://github.com/mornyeapp/Mornye-Python) locally on desktop and Android. It uses the versioned REST API for supported operations and Mornye artist-profile and lyrics functions where available, with local compatibility fallbacks. Provider downloads use installed extensions; Monochrome, YouTube and torrent engines remain independent.
 
+Mindinguflac 1.5 introduces **MindinguNet**, a peer network for friends. Share a profile card or find nearby friends, exchange messages and songs, and see listening activity when friends choose to share it. Profiles and conversation history are kept locally. Messages wait on the sender's device until delivery; peers also hold encrypted records temporarily, so delivery requires devices to come online within the retention window or the sender to reconnect.
+
+**Mindingu Jam** lets friends share a queue and synchronize playback. Each person plays the song from their own source on their own device; audio is not transmitted between participants. Network conditions and source availability can affect synchronization.
+
+MindinguNet uses public BitTorrent DHT infrastructure for discovery and encrypted exchange, without a Mindinguflac account or a Mindinguflac-hosted server. Nearby discovery works on the local network. Identity data is kept in local application storage, and its recovery password uses the device's credential store where available. Cloud synchronization across different credential providers is not guaranteed. Keep an encrypted identity backup and its recovery password if you need to restore an identity on another device.
+
 Release history lives in [CHANGELOG.md](CHANGELOG.md).
 
 ## Core Philosophy
 
 - **Metadata Centralization**: Aggregates data from MusicBrainz, Discogs, and other open databases to provide a comprehensive view of musical history.
-- **Privacy First**: Operates entirely locally. No user accounts, no tracking, and no external subscriptions required.
+- **Privacy First**: Library and profile data stay local. No user accounts, tracking, or external subscriptions required; optional online services and MindinguNet connect to external networks.
 - **High Fidelity**: Supports FLAC and high-bitrate audio management with automatic quality-tiering.
 - **Interoperability**: Seamlessly bridges web technologies with native desktop capabilities (Media Sessions, System Integrations).
 

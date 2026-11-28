@@ -847,6 +847,11 @@ def main() -> None:
     global webview
     # Set desktop mode immediately before any other imports
     os.environ["MINDINGUFLAC_DESKTOP"] = "1"
+    import desktop_friend_links
+    friend_link_stop = threading.Event()
+    for value in sys.argv[1:]:
+        if desktop_friend_links.valid_friend_link(value):
+            desktop_friend_links.queue_link(get_runtime_dir(), value)
     if not acquire_single_instance_lock():
         return
     try:
@@ -881,6 +886,10 @@ def main() -> None:
                 log_step(f"Unable to prepare WebView2 data folder: {exc}")
 
         log_step(f"startup log: {log_path}")
+        try:
+            desktop_friend_links.register_windows_protocol()
+        except Exception as exc:
+            log_step(f"Friend link registration unavailable: {exc}")
         log_step("importing pywebview")
         import webview as _webview
         webview = _webview
@@ -924,6 +933,11 @@ def main() -> None:
         install_youtube_login(window)
         install_system_notifications(window)
         install_macos_dock_menu(window, app.get_dock_recent_items)
+        try:
+            friend_url_handler = desktop_friend_links.install_macos_handler(get_runtime_dir())
+            desktop_friend_links.start_dispatcher(get_runtime_dir(), window, friend_link_stop)
+        except Exception as exc:
+            log_step(f"Friend links unavailable: {exc}")
 
         if sys.platform == "darwin":
             def _hide_on_close():
@@ -964,6 +978,7 @@ def main() -> None:
             import time
             time.sleep(5)
     finally:
+        friend_link_stop.set()
         try:
             if "_log_path" in globals() and _log_path is not None:
                 log_step("shutting down desktop server")

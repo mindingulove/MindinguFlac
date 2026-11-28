@@ -59,8 +59,9 @@ req_tops = sorted({n.split("/")[0] for n in reqs.namelist()})
 def app_has(prefix):
     return any(n == prefix or n.startswith(prefix) for n in app_names)
 
-check("Mornye 1.0.4 source packaged",
-      app_has("mornye/__init__.py") and app_has("mornye/core/spotify_metadata.py"),
+check("Mornye service source packaged",
+      app_has("mornye/__init__.py") and app_has("mornye/application/metadata_service.py")
+      and app_has("mornye/webapi/routes.py"),
       f"{sum(1 for n in app_names if n.startswith('mornye/'))} Mornye files")
 check("RapidFuzz packaged (full source distribution, not the shim)",
       app_has("rapidfuzz/__init__.py") and app_has("rapidfuzz/process.py")
@@ -72,7 +73,7 @@ check("Mindinguflac backend modules packaged",
       all(app_has(f"{m}.py") for m in
           ("app", "remote_playback", "service_downloader", "backend_torrent", "backend_ytpdl",
            "backend_spotiflac", "music_metadata", "ai_reranker", "torrent_sources",
-           "catalog", "db", "config")))
+           "catalog", "db", "config", "friends", "nearby", "recovery_secret")))
 check("Android runtime package packaged",
       all(app_has(f"android_runtime/{m}.py") for m in
           ("bootstrap", "capabilities", "torrent_backend")))
@@ -81,13 +82,15 @@ check("HTML/CSS/JS interface packaged",
       and app_has("android_runtime/static/app.js")
       and app_has("android_runtime/static/styles.css")
       and app_has("android_runtime/static/remote_playback.js")
-      and app_has("android_runtime/static/album_controls.js"))
+      and app_has("android_runtime/static/album_controls.js")
+      and app_has("android_runtime/static/friends_ui.js")
+      and app_has("android_runtime/static/friends.css"))
 
 for dist, label in (("yt_dlp", "yt-dlp"), ("requests", "Requests"), ("mutagen", "Mutagen"),
                     ("socks.pyc", "PySocks"), ("httpx", "httpx"), ("Crypto", "pycryptodome"),
                     ("cryptography", "cryptography"), ("PIL", "Pillow"),
                     ("aiofiles", "aiofiles"), ("tenacity", "tenacity"), ("tqdm", "tqdm"),
-                    ("packaging", "packaging"), ("dotenv", "python-dotenv"), ("pydantic", "Pydantic"), ("pydantic_core", "native Pydantic core"), ("fastapi", "FastAPI"), ("uvicorn", "Uvicorn"),
+                    ("packaging", "packaging"), ("qrcode", "QR code"), ("dotenv", "python-dotenv"), ("pydantic", "Pydantic"), ("pydantic_core", "native Pydantic core"), ("fastapi", "FastAPI"), ("uvicorn", "Uvicorn"),
                     ("urllib3", "urllib3"), ("certifi", "certifi")):
     check(f"{label} wheel installed into the APK", dist in req_tops)
 

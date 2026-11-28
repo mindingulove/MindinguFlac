@@ -106,8 +106,8 @@ android {
         applicationId = "com.mindinguflac.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.4.5"
+        versionCode = 44
+        versionName = "1.5"
 
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }
@@ -127,6 +127,10 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            // Optional isolated package for device tests without replacing user data.
+            if (providers.environmentVariable("MINDINGUFLAC_TEST_ISOLATED").orNull == "1") {
+                applicationIdSuffix = ".test"
+            }
         }
         release {
             isMinifyEnabled = true

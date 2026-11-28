@@ -103,11 +103,13 @@ class MusicIndexerConfig:
 
 @dataclass
 class AppConfig:
+    profile_name: str = ""
     cache_dir: Path = field(default_factory=default_cache_dir)
     music_dir: Path = field(default_factory=default_music_dir)
     default_quality: str = "best"
     download_service: str = "youtube"
     cache_cleanup_frequency: str = "never"
+    cache_videos: bool = False
     last_cache_cleanup: float = 0
     strict_title_match: bool = False
     demo_music_indexer: bool = True
@@ -143,6 +145,7 @@ class AppConfig:
                 return str(p)
 
         return {
+            "profile_name": self.profile_name,
             "cache_dir": _safe_path(self.cache_dir),
             "music_dir": _safe_path(self.music_dir),
             "default_quality": self.default_quality,
@@ -161,6 +164,7 @@ class AppConfig:
             "tour_state": self.tour_state,
             "tour_country": self.tour_country,
             "cache_cleanup_frequency": self.cache_cleanup_frequency,
+            "cache_videos": self.cache_videos,
             "last_cache_cleanup": self.last_cache_cleanup,
             "strict_title_match": self.strict_title_match,
             "demo_music_indexer": self.demo_music_indexer,
@@ -212,11 +216,13 @@ class AppConfig:
         except (ValueError, TypeError, OverflowError):
             metadata_timeout = 60
         return cls(
+            profile_name=str(value.get("profile_name", "") or "").strip()[:40],
             cache_dir=_to_path(cache_dir_str, default_cache_dir),
             music_dir=_to_path(music_dir_str, default_music_dir),
             default_quality=value.get("default_quality", "best"),
             download_service=value.get("download_service", cls.download_service),
             cache_cleanup_frequency=str(value.get("cache_cleanup_frequency", "never") or "never"),
+            cache_videos=bool(value.get("cache_videos", False)),
             last_cache_cleanup=float(value.get("last_cache_cleanup", 0) or 0),
             strict_title_match=bool(value.get("strict_title_match", False)),
             demo_music_indexer=bool(value.get("demo_music_indexer", True)),

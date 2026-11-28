@@ -467,12 +467,16 @@ window.MindinguflacRemote = (() => {
     observeRemoteLayout(document.querySelector('.player'));
     el.replaceChildren(); el.hidden = !route && !receiving;
     document.body.classList.toggle('has-remote-playback', !el.hidden);
-    if (el.hidden) return;
+    if (el.hidden) { window.MindinguflacFriends?.updateBanner(); return; }
     const label = document.createElement('span');
-    label.textContent = route ? `${route.status === 'connecting' ? 'Connecting to' : 'Listening on'} ${route.name}${route.status === 'disconnected' ? ' · Disconnected' : ''}${route.status === 'failed' ? ' · Connection failed' : ''}`
+    label.className='remote-playback-label';
+    const text = route ? `${route.status === 'connecting' ? 'Connecting to' : 'Listening on'} ${route.name}${route.status === 'disconnected' ? ' · Disconnected' : ''}${route.status === 'failed' ? ' · Connection failed' : ''}`
       : `Controlled by ${receiving.controller_name}`;
+    const icon=document.createElement('i');icon.className=route?'bi bi-speaker-fill':'bi bi-phone-fill';icon.setAttribute('aria-hidden','true');
+    const textNode=document.createElement('span');textNode.textContent=text;label.appendChild(icon);label.appendChild(textNode);
     el.appendChild(label);
-    el.setAttribute('aria-label',`${label.textContent}. Open Devices`);
+    window.MindinguflacFriends?.updateBanner();
+    el.setAttribute('aria-label',`${text}. Open Devices`);
   }
   function renderRemoteSeek() {
     if (!route || remoteSeekDragging) return;

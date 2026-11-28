@@ -3,18 +3,19 @@ from types import SimpleNamespace
 from release_updates import check_release, valid_release_url
 
 
-def response(tag='v1.4.6', **extra):
+def response(tag='v1.5.1', **extra):
     data = {'tag_name': tag, 'html_url': 'https://github.com/mindingulove/MindinguFlac/releases/tag/' + tag, **extra}
     return SimpleNamespace(get=lambda *args, **kwargs: SimpleNamespace(raise_for_status=lambda: None, json=lambda: data))
 
 
 def test_only_newer_stable_release_is_announced():
-    assert check_release(response('v1.4.6'))['available']
+    assert check_release(response('v1.5.1'))['available']
+    assert not check_release(response('v1.5'))['available']
     assert not check_release(response('v1.4.5'))['available']
     assert not check_release(response('v1.4.3'))['available']
-    assert not check_release(response('v1.4.6', prerelease=True))['available']
-    assert not check_release(response('v1.4.6', draft=True))['available']
-    assert not check_release(response('v1.4.6-beta'))['available']
+    assert not check_release(response('v1.5.1', prerelease=True))['available']
+    assert not check_release(response('v1.5.1', draft=True))['available']
+    assert not check_release(response('v1.5.1-beta'))['available']
 
 
 def test_release_link_is_exactly_the_public_project_tag():

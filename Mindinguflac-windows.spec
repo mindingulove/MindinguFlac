@@ -38,6 +38,7 @@ hiddenimports = [
     'catalog',
     'service_downloader',
     'device_sync',
+    'friends', 'nearby', 'recovery_secret', 'desktop_friend_links',
     'ai_reranker',
     'duck_proxy',
     'codex_proxy',

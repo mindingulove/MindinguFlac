@@ -742,6 +742,64 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
             });
         }
 
+        /** Share an invitation card only to installed messaging and email apps. */
+        @JavascriptInterface
+        public void shareProfileCard(String title, String link, String dataUrl) {
+            Uri invite = Uri.parse(link == null ? "" : link);
+            if (!"mindinguflac".equals(invite.getScheme()) || !"friend".equals(invite.getHost())
+                    || invite.getPath() == null || invite.getPath().length() > 2000
+                    || dataUrl == null || !dataUrl.startsWith("data:image/png;base64,") || dataUrl.length() > 8_000_000) return;
+            startupExecutor.execute(() -> {
+                try {
+                    byte[] bytes = android.util.Base64.decode(dataUrl.substring(22), android.util.Base64.DEFAULT);
+                    android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                    if (bounds.outWidth != 720 || bounds.outHeight != 1080) throw new IllegalArgumentException("Invalid profile card");
+                    File directory = new File(getCacheDir(), "share_cards");
+                    if (!directory.isDirectory() && !directory.mkdirs()) throw new java.io.IOException("Could not create share cache");
+                    File card = new File(directory, "profile-" + UUID.randomUUID() + ".png");
+                    try (java.io.FileOutputStream output = new java.io.FileOutputStream(card)) { output.write(bytes); }
+                    Uri image = androidx.core.content.FileProvider.getUriForFile(MainActivity.this, getPackageName() + ".share", card);
+                    runOnUiThread(() -> {
+                        Intent send = new Intent(Intent.ACTION_SEND).setType("image/png")
+                                .putExtra(Intent.EXTRA_STREAM, image).putExtra(Intent.EXTRA_SUBJECT, "MindinguNet profile")
+                                .putExtra(Intent.EXTRA_TEXT, title + " invited you to MindinguNet\n" + link)
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        send.setClipData(android.content.ClipData.newRawUri("MindinguNet profile", image));
+                        java.util.Set<String> allowed = new java.util.HashSet<>(java.util.Arrays.asList(
+                                "com.whatsapp", "com.whatsapp.w4b", "org.thoughtcrime.securesms", "org.telegram.messenger",
+                                "com.facebook.orca", "com.discord", "com.google.android.apps.messaging", "com.google.android.gm",
+                                "com.microsoft.office.outlook", "me.proton.android.mail", "com.fsck.k9", "com.viber.voip",
+                                "jp.naver.line.android", "org.thunderdog.challegram", "com.skype.raider",
+                                "org.telegram.messenger.web", "it.belloworld.mercurygram"));
+                        PackageManager pm = getPackageManager();
+                        for (String scheme : new String[]{"mailto:", "smsto:"}) {
+                            Intent probe = new Intent(Intent.ACTION_SENDTO, Uri.parse(scheme));
+                            for (android.content.pm.ResolveInfo info : pm.queryIntentActivities(probe, 0))
+                                if (info.activityInfo != null) allowed.add(info.activityInfo.packageName);
+                        }
+                        java.util.ArrayList<android.content.ComponentName> excluded = new java.util.ArrayList<>();
+                        boolean hasTarget = false;
+                        for (android.content.pm.ResolveInfo info : pm.queryIntentActivities(send, 0)) {
+                            if (info.activityInfo == null) continue;
+                            if (allowed.contains(info.activityInfo.packageName)) hasTarget = true;
+                            else excluded.add(new android.content.ComponentName(info.activityInfo.packageName, info.activityInfo.name));
+                        }
+                        if (!hasTarget) {
+                            android.widget.Toast.makeText(MainActivity.this, "No messaging or email app can share this card.", android.widget.Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        Intent chooser = Intent.createChooser(send, "Share profile");
+                        chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, excluded.toArray(new android.content.ComponentName[0]));
+                        startActivity(chooser);
+                    });
+                } catch (Exception error) {
+                    runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Could not prepare profile card.", android.widget.Toast.LENGTH_LONG).show());
+                }
+            });
+        }
+
         @JavascriptInterface
         public void scanDevicePairingQr() {
             runOnUiThread(() -> {

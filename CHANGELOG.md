@@ -3,6 +3,13 @@
 All notable changes to Mindinguflac are documented here.
 
 ---
+## [1.5] — 2026-11-28
+
+- Introduce MindinguNet profiles, friend invitations, nearby requests, listening activity and direct messages.
+- Add Mindingu Jam shared queues and playback synchronization using each participant's own music source.
+- Add profile cards and Android sharing through messaging and email apps.
+- Keep video caching optional, with offline saves retained separately.
+
 ## [1.4.5] — 2026-11-28
 
 - Make track titles select songs on an album page while retaining album links everywhere else.

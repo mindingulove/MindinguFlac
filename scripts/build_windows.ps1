@@ -377,7 +377,7 @@ if (-not (Test-Path $appExe)) {
 }
 
 # Keep the release version while assigning each replacement bundle its own cache.
-$buildVersion = (& $python -c "import re; m = re.search(r'SpotiFLACStreamer/([^\x22]+)', open('app.py').read()); print(m.group(1) if m else 'unknown')")
+$buildVersion = (& $python -c "from release_updates import APP_VERSION; print(APP_VERSION)")
 
 # Zip the onedir app with portable separators and Windows-reserved path names
 # sanitized. The launcher repeats this validation defensively at extraction.

@@ -363,7 +363,7 @@ public final class MediaPlaybackService extends MediaBrowserService {
 
     private Notification buildNotification() {
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher)
+                .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title.isEmpty() ? "Mindinguflac" : title)
                 .setContentText(artist)
                 .setSubText(album)

@@ -119,7 +119,7 @@ public final class ReleaseUpdateJob extends JobService {
         PendingIntent tap = PendingIntent.getActivity(context, NOTIFICATION_ID, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(context, CHANNEL)
-                .setSmallIcon(R.drawable.ic_launcher)
+                .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle("Mindinguflac " + tag.replaceFirst("^v", "") + " is available")
                 .setContentText("Tap to view the release and downloads.")
                 .setContentIntent(tap).setAutoCancel(true).build();

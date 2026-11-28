@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="assets/vendor/bootstrap-icons/bootstrap-icons.css">
   <link rel="stylesheet" href="assets/vendor/tippy/tippy.css">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="friends.css">
 </head>
 <body>
   <aside class="sidebar">
@@ -50,7 +51,8 @@
         <input id="searchInput" type="search" placeholder="Artist, album, or track">
         <div id="suggestions" class="suggestions hidden"></div>
       </div>
-      <button class="settings-shortcut" type="button" data-view-jump="settings" aria-label="Settings" data-tooltip="Settings"><i class="bi bi-gear"></i></button>
+      <button id="friendsActivityButton" class="settings-shortcut friends-activity-shortcut" type="button" aria-label="Listening activity" title="Listening activity"><i class="bi bi-people-fill"></i></button>
+      <button id="profileButton" class="profile-shortcut" type="button" aria-label="Profile" title="Profile"><i class="bi bi-person-fill"></i></button>
     </header>
 
     <section id="home" class="view active">
@@ -319,6 +321,18 @@
             <h2 class="settings-section-title">Maintenance</h2>
             <div class="settings-row">
               <div class="settings-info">
+                <label for="cacheVideos"><strong>Keep video cache</strong></label>
+                <span>Keep watched videos for later. When off, videos are deleted after playback; offline downloads are kept.</span>
+              </div>
+              <div class="settings-control">
+                <label class="settings-toggle">
+                  <input id="cacheVideos" type="checkbox" role="switch">
+                  <span class="settings-toggle-track" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-info">
                 <strong>Cache cleanup</strong>
                 <span id="cacheUsage">Calculating cache usage...</span>
               </div>
@@ -364,7 +378,7 @@
 
           <div class="settings-footer" style="display: flex; justify-content: space-between; align-items: center;">
             <div style="font-size: 12px; color: var(--muted);">
-              Mindingulove © 2026 | Version 1.4.5
+              Mindingulove © 2026 | Version 1.5
             </div>
             <button class="primary" type="submit">Save settings</button>
           </div>
@@ -399,6 +413,7 @@
         <strong>Connect to a device</strong>
         <button id="connectPanelClose" class="connect-panel-close" type="button" aria-label="Close"><i class="bi bi-x-lg"></i></button>
       </div>
+      <button id="startJamFromDevices" class="start-jam-device" type="button"><i class="bi bi-people-fill"></i> Start a Mindingu Jam</button>
       <ul id="connectDeviceList" class="connect-device-list"></ul>
       <p class="connect-hint">Audio from this app will play on the selected device only.</p>
     </div>
@@ -555,6 +570,7 @@
         <button id="ctxCopyMusicBrainz" class="context-menu-item"><i class="bi bi-globe" style="color:var(--muted);"></i> Copy MusicBrainz URL</button>
       </div>
     </div>
+    <button id="ctxShareTrackAndroid" class="context-menu-item" type="button" style="display:none"><i class="bi bi-share" style="color:var(--muted);"></i> Share</button>
   </div>
 
   <!-- Album Context Menu -->
@@ -584,6 +600,7 @@
         <button id="ctxAlbumCopyMusicBrainz" class="context-menu-item"><i class="bi bi-globe" style="color:var(--muted);"></i> Copy MusicBrainz URL</button>
       </div>
     </div>
+    <button id="ctxShareAlbumAndroid" class="context-menu-item" type="button" style="display:none"><i class="bi bi-share" style="color:var(--muted);"></i> Share</button>
   </div>
 
   <!-- Artist Context Menu (statistics page only) -->
@@ -601,6 +618,7 @@
     <button id="ctxArtistRemoveFromStats" class="context-menu-item"><i class="bi bi-graph-down" style="color:var(--muted);"></i> Remove from statistics</button>
     <div class="context-menu-separator"></div>
     <button id="ctxArtistCopySpotify" class="context-menu-item hidden"><i class="bi bi-spotify" style="color:var(--muted);"></i> Copy Spotify URL</button>
+    <button id="ctxShareArtistAndroid" class="context-menu-item" type="button" style="display:none"><i class="bi bi-share" style="color:var(--muted);"></i> Share</button>
   </div>
 
   <dialog id="pairingConfirmation" class="pairing-dialog" aria-labelledby="pairingConfirmTitle" aria-describedby="pairingConfirmMessage">
@@ -657,5 +675,6 @@
   <script src="remote_playback.js"></script>
   <script src="album_controls.js"></script>
   <script src="app.js"></script>
+  <script src="friends_ui.js"></script>
 </body>
 </html>

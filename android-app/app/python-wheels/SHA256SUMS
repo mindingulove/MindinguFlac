@@ -1,4 +1,5 @@
 abe311e527c862958650f9438e859c1fa7568a141b22abcd015e120e86a85695  android-app/app/python-wheels/aiofiles-25.1.0-py3-none-any.whl
+16e64e0716c14960108e85d853062c9e8bba5ca8252c0b4d0231b9df4060ff4f  android-app/app/python-wheels/qrcode-8.2-py3-none-any.whl
 6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101  android-app/app/python-wheels/anyio-4.15.1-py3-none-any.whl
 62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775  android-app/app/python-wheels/certifi-2026.7.22-py3-none-any.whl
 fd1f4eeb3217fe2aea9b8f027122d7e4baf11d227d9438f2a41828136a125f0a  android-app/app/python-wheels/cffi-2.0.0-1-cp312-cp312-android_24_arm64_v8a.whl

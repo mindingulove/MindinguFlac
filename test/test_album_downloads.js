@@ -15,7 +15,7 @@ function setup(stored='[]',remote=null){
   serviceDownloadPayload:t=>({title:t.title,engine:state.settings.download_engine,quality:state.settings.default_quality}),
   api:async(path,options)=>{if(path==='/api/library/album_queue') { let snapshot=[];try { snapshot=JSON.parse(saved.get('queue')||'[]'); } catch (_) {} return options?{ok:true}:(remote || (Array.isArray(snapshot)?{updated_at:0,batches:snapshot}:snapshot)); } const body=options?.body?JSON.parse(options.body):{};calls.push({path,body});if(path==='/api/library/toggle' && context.timeoutOnce){context.timeoutOnce=false;context.requestId=body.client_request_id;const error=new Error('Timeout');error.code='REQUEST_TIMEOUT';throw error;}if(path==='/api/library/status')return {active_job_id:'recovered',in_library:false};if(path==='/api/service/downloads')return {jobs:[{id:'recovered',client_request_id:context.requestId}]};return path==='/api/service/cancel'?{ok:true}:{ok:true,action:context.joinExisting?'queued':'started',job:{id:body.title,mode:'download'}};},
   waitForLibraryToggle:(track,id,btn,options)=>new Promise((resolve,reject)=>waits.push({track,options,resolve,reject})),
-  showToast:msg=>messages.push(msg),progressButtonMarkup:()=>'',prefetchLyricsForTrack:()=>{},loadPlaylists:()=>{},
+  showToast:msg=>messages.push(msg),progressButtonMarkup:()=>'',prefetchLyricsForTrack:()=>{},saveTrackVideoOffline:()=>{},loadPlaylists:()=>{},
   refreshLibraryButtonState:async()=>{},findLiveLibraryButtonForTrack:()=>null,
   selectMusicItem:(...args)=>selected.push(args),
  });

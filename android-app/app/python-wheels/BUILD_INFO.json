@@ -16,6 +16,7 @@
   },
   "phone_runtime_verification": "Previous Pillow 12.3.0 build: Verified on Nothing A065: cryptography 50.0.2, OpenSSL 3.5.9, CFFI 2.0.0, Pillow 12.3.0; no missing dependencies; native jlibtorrent probe passed",
   "wheel_sha256": {
+    "qrcode-8.2-py3-none-any.whl": "16e64e0716c14960108e85d853062c9e8bba5ca8252c0b4d0231b9df4060ff4f",
     "anyio-4.15.1-py3-none-any.whl": "6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101",
     "sniffio-1.3.1-py3-none-any.whl": "2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2",
     "exceptiongroup-1.3.1-py3-none-any.whl": "a7a39a3bd276781e98394987d3a5701d0c4edffb633bb7a5144577f82c773598",

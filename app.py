@@ -280,6 +280,8 @@ album_download_queue_lock = threading.Lock()
 LYRICS_DIR = DATA / "lyrics"
 VIDEO_CACHE_PATH = DATA / "video_cache.json"
 VIDEO_FILES_DIR = DATA / "video_files"
+VIDEO_TEMP_DIR = VIDEO_FILES_DIR / "temporary"
+OFFLINE_VIDEO_DIR = DATA / "offline_videos"
 VIDEO_CACHE_VERSION = 2
 
 config_lock = threading.Lock()
@@ -289,6 +291,8 @@ video_cache_lock = threading.Lock()
 _video_fetch_jobs: dict[str, str] = {}   # cache_key -> "downloading"|"ready"|"failed"
 _video_fetch_errors: dict[str, str] = {}
 _video_fetch_lock = threading.Lock()
+_video_fetch_discard: set[str] = set()
+_video_fetch_offline: dict[str, Path] = {}
 
 
 def _is_writable_directory(path: Path) -> bool:
@@ -1195,6 +1199,9 @@ def directory_stats(path: Path) -> dict:
 
 def cache_stats() -> dict:
     stats = directory_stats(app_config.cache_dir)
+    video_stats = directory_stats(VIDEO_FILES_DIR)
+    stats["bytes"] += video_stats["bytes"]
+    stats["files"] += video_stats["files"]
     stats["frequency"] = app_config.cache_cleanup_frequency
     stats["last_cleanup"] = app_config.last_cache_cleanup
     return stats
@@ -1538,6 +1545,7 @@ def _video_identity(payload: dict) -> dict:
         "tidal_id": _lyrics_field(payload, "tidal_id"),
         "video_path": _lyrics_field(payload, "video_path"),
         "offline": _lyrics_field(payload, "offline").lower() in {"1", "true"},
+        "save_offline": _lyrics_field(payload, "save_offline").lower() in {"1", "true"},
         # A paired controller asks for the exact clip its receiver matched, so
         # the receiver's audio-to-video offset applies to the same picture.
         "youtube_id": (lambda value: value if re.fullmatch(r"[A-Za-z0-9_-]{11}", value) else "")(
@@ -1564,6 +1572,36 @@ def _video_cache_key(identity: dict) -> str:
             "album": _video_norm(identity.get("album") or ""),
         }
     return hashlib.sha1(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _offline_video_path(identity: dict) -> Path:
+    # Offline playlist entries may have a different track_key than the source.
+    fields = [_video_norm(identity.get(name) or "") for name in ("artist", "title", "album")]
+    key = hashlib.sha1(json.dumps(fields, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return OFFLINE_VIDEO_DIR / f"{key}.mp4"
+
+
+def _save_offline_video(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".copying")
+    try:
+        shutil.copy2(source, temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _release_video(identity: dict) -> None:
+    key = _video_cache_key(identity)
+    with _video_fetch_lock:
+        if _video_fetch_jobs.get(key) == "downloading":
+            _video_fetch_discard.add(key)
+            return
+        (VIDEO_TEMP_DIR / f"{key}.mp4").unlink(missing_ok=True)
+        if not getattr(app_config, "cache_videos", False):
+            (VIDEO_FILES_DIR / f"{key}.mp4").unlink(missing_ok=True)
+        _video_fetch_jobs.pop(key, None)
+        _video_fetch_errors.pop(key, None)
 
 
 def _load_video_cache() -> dict:
@@ -1984,8 +2022,10 @@ def _try_votify_video_fetch(identity: dict, mp4_path: Path) -> bool:
 
 
 def _download_youtube_video_bg(identity: dict, key: str) -> None:
-    mp4_path = VIDEO_FILES_DIR / f"{key}.mp4"
-    tmp_path = VIDEO_FILES_DIR / f"{key}.tmp.mp4"
+    directory = VIDEO_FILES_DIR if getattr(app_config, "cache_videos", False) else VIDEO_TEMP_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    mp4_path = directory / f"{key}.mp4"
+    tmp_path = directory / f"{key}.tmp.mp4"
     try:
         import backend_video
         from video_motion import StaticVideoError, VideoPreviewError
@@ -1999,6 +2039,14 @@ def _download_youtube_video_bg(identity: dict, key: str) -> None:
         except VideoPreviewError as exc:
             status, error = "failed", str(exc)
         with _video_fetch_lock:
+            target = _video_fetch_offline.pop(key, None)
+            if status == "ready" and target:
+                _save_offline_video(mp4_path, target)
+            if key in _video_fetch_discard:
+                _video_fetch_discard.discard(key)
+                if directory == VIDEO_TEMP_DIR or not getattr(app_config, "cache_videos", False):
+                    mp4_path.unlink(missing_ok=True)
+                    status = "released"
             _video_fetch_jobs[key] = status
             if error:
                 _video_fetch_errors[key] = error
@@ -2008,6 +2056,8 @@ def _download_youtube_video_bg(identity: dict, key: str) -> None:
         with _video_fetch_lock:
             _video_fetch_jobs[key] = "failed"
             _video_fetch_errors[key] = "Video preview or download failed. Try again."
+            _video_fetch_offline.pop(key, None)
+            _video_fetch_discard.discard(key)
 
 
 _video_clip_details_cache: dict = {}
@@ -2064,17 +2114,33 @@ def _get_video_fetch(identity: dict, force: bool = False) -> dict:
     if not identity.get("title") or not identity.get("artist"):
         return {"status": "not_found"}
     key = _video_cache_key(identity)
-    mp4_path = VIDEO_FILES_DIR / f"{key}.mp4"
+    offline_path = _offline_video_path(identity)
+    persistent_path = VIDEO_FILES_DIR / f"{key}.mp4"
+    temporary_path = VIDEO_TEMP_DIR / f"{key}.mp4"
+    mp4_path = next((p for p in (offline_path, persistent_path, temporary_path) if p.exists()), persistent_path)
+    save_offline = bool(identity.get("save_offline"))
+    with _video_fetch_lock:
+        if not save_offline:
+            _video_fetch_discard.discard(key)
+        if save_offline and not offline_path.exists():
+            _video_fetch_offline[key] = offline_path
+            if _video_fetch_jobs.get(key) != "downloading":
+                _video_fetch_discard.add(key)
+    if save_offline and mp4_path.exists() and mp4_path != offline_path:
+        _save_offline_video(mp4_path, offline_path)
+        with _video_fetch_lock:
+            _video_fetch_offline.pop(key, None)
+        mp4_path = offline_path
     # A library MP4 can itself be an album-cover upload. Check its frames too;
     # a video container alone is not proof that a music clip exists.
     if identity.get("video_path"):
         local = Path(str(identity["video_path"]))
-        roots = (app_config.music_dir, app_config.cache_dir, VIDEO_FILES_DIR)
+        roots = (app_config.music_dir, app_config.cache_dir, VIDEO_FILES_DIR, OFFLINE_VIDEO_DIR)
         if (local.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"} and local.is_file()
                 and any(local.resolve().is_relative_to(Path(root).resolve()) for root in roots)):
             mp4_path = local
     if force:
-        if mp4_path == VIDEO_FILES_DIR / f"{key}.mp4":
+        if mp4_path in (persistent_path, temporary_path):
             mp4_path.unlink(missing_ok=True)
         with video_cache_lock:
             cache = _load_video_cache()
@@ -2107,9 +2173,13 @@ def _get_video_fetch(identity: dict, force: bool = False) -> dict:
         return {"status": "not_found"}
     with _video_fetch_lock:
         job_status = _video_fetch_jobs.get(key)
-    if job_status == "ready":
-        return ({"status": "ready", "path": str(mp4_path), "motion_verified": True, **_video_clip_details(mp4_path, identity)}
-                if mp4_path.exists() else {"status": "not_found"})
+    if job_status in ("ready", "released"):
+        if job_status == "released":
+            with _video_fetch_lock:
+                _video_fetch_jobs.pop(key, None)
+        else:
+            return ( {"status": "ready", "path": str(mp4_path), "motion_verified": True, **_video_clip_details(mp4_path, identity)}
+                    if mp4_path.exists() else {"status": "not_found"})
     if job_status == "downloading":
         return {"status": "downloading"}
     if job_status == "failed":
@@ -2681,6 +2751,22 @@ class Handler(BaseHTTPRequestHandler):
                 settings_dict["native_now_playing_active"] = bool(_np_update_fn)
                 self.send_json(settings_dict)
                 return
+            if path == "/api/friends":
+                if not self.trusted_local_origin():
+                    self.send_error_json("Untrusted request origin", HTTPStatus.FORBIDDEN)
+                    return
+                import friends
+                friends.sync_name(app_config.profile_name)
+                friends.start()
+                self.send_json(friends.status())
+                return
+            if path == "/api/friends/nearby":
+                if not self.trusted_local_origin():
+                    self.send_error_json("Untrusted request origin", HTTPStatus.FORBIDDEN)
+                    return
+                import nearby
+                self.send_json(nearby.service().status())
+                return
             if path in ("/api/remote/status", "/api/remote/offline"):
                 if not self.trusted_local_origin():
                     self.send_error_json("Untrusted request origin", HTTPStatus.FORBIDDEN)
@@ -3074,6 +3160,73 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = read_body(self)
         try:
+            if path.startswith("/api/friends/"):
+                if not self.trusted_local_origin():
+                    self.send_error_json("Untrusted request origin", HTTPStatus.FORBIDDEN)
+                    return
+                import friends
+                if path == "/api/friends/profile":
+                    result = friends.update_profile(body.get("name"), body.get("share_activity", True), body.get("bio"), body.get("photo"))
+                    with config_lock:
+                        if app_config.profile_name != result["name"]:
+                            app_config.profile_name = result["name"]
+                            save_config(CONFIG_PATH, app_config)
+                            import device_sync
+                            device_sync.mark_settings_changed()
+                elif path == "/api/friends/invite":
+                    friends.start()
+                    import base64
+                    import io
+                    import qrcode
+                    link = friends.create_invite()
+                    image = qrcode.make(link)
+                    buffer = io.BytesIO()
+                    image.save(buffer, format="PNG")
+                    result = {"link": link, "qr_data": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")}
+                elif path == "/api/friends/add":
+                    result = friends.add_friend(body.get("link"))
+                elif path == "/api/friends/message":
+                    result = friends.send_message(body.get("friend_id"), body.get("text"), body.get("track"))
+                elif path == "/api/friends/message/delete":
+                    result = friends.delete_message(body.get("friend_id"), body.get("message_id"))
+                elif path == "/api/friends/jam/start":
+                    result = friends.start_jam(body.get("friend_id"))
+                elif path == "/api/friends/jam/update":
+                    result = friends.update_jam(body.get("id"), body.get("track"), body.get("position"), body.get("playing"), body.get("queue"), body.get("current_id"))
+                elif path == "/api/friends/jam/join":
+                    result = friends.join_jam(body.get("friend_id"), body.get("id"))
+                elif path == "/api/friends/jam/add":
+                    result = friends.add_to_jam(body.get("track"))
+                elif path == "/api/friends/jam/leave":
+                    result = friends.leave_jam()
+                elif path == "/api/friends/nearby/request":
+                    import nearby
+                    result = nearby.service().request(body.get("friend_id"))
+                elif path == "/api/friends/nearby/reply":
+                    import nearby
+                    result = nearby.service().reply(body.get("request_id"), bool(body.get("accept")))
+                elif path == "/api/friends/activity":
+                    friends.set_activity(body.get("track"))
+                    result = {"ok": True}
+                elif path == "/api/friends/remove":
+                    result = friends.remove_friend(body.get("friend_id"))
+                elif path == "/api/friends/backup":
+                    result = friends.export_backup(body.get("password") or "")
+                elif path == "/api/friends/recovery":
+                    import recovery_secret
+                    result = recovery_secret.get_or_create()
+                elif path == "/api/friends/restore":
+                    result = friends.import_backup(body.get("backup"), body.get("password") or "")
+                    with config_lock:
+                        app_config.profile_name = result["name"]
+                        save_config(CONFIG_PATH, app_config)
+                        import device_sync
+                        device_sync.mark_settings_changed()
+                else:
+                    self.send_error_json("Not found", HTTPStatus.NOT_FOUND)
+                    return
+                self.send_json(result)
+                return
             if path.startswith("/api/playlists") and (
                 body.get("id") == OFFLINE_PLAYLIST_ID
                 or body.get("playlist_id") == OFFLINE_PLAYLIST_ID
@@ -3643,6 +3796,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/library/toggle":
                 self.send_json(service_downloader.toggle_library({**body, "_defer_metadata": True}))
                 return
+            if path == "/api/video/release":
+                if not self.trusted_local_origin():
+                    self.send_error_json("Untrusted request origin", HTTPStatus.FORBIDDEN)
+                    return
+                _release_video(_video_identity(body))
+                self.send_json({"ok": True})
+                return
             if path == "/api/playback/source":
                 self.send_json(service_downloader.playback_source(enrich_download_payload(body)))
                 return
@@ -3964,6 +4124,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def create_server(host: str = "0.0.0.0", port: int = 8888) -> ThreadingHTTPServer:
     DATA.mkdir(parents=True, exist_ok=True)
+    # Temporary videos can remain after a crash or a forced app shutdown.
+    shutil.rmtree(VIDEO_TEMP_DIR, ignore_errors=True)
     app_config.cache_dir.mkdir(parents=True, exist_ok=True)
     app_config.music_dir.mkdir(parents=True, exist_ok=True)
     apply_scheduled_cache_cleanup()

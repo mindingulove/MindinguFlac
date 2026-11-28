@@ -3517,6 +3517,7 @@ async function selectMusicItem(item, mode = "stream", contextList = null, playba
     pushPage(() => renderAlbumPage(item));
     return;
   }
+  if (state.currentTrack && trackKey(state.currentTrack) !== incomingKey) releaseTrackVideo(state.currentTrack);
 
   // Cancel the active stream job immediately.
   if (state.activeJobId) {
@@ -4320,11 +4321,6 @@ function localMediaStreamUrl(filePath) {
 async function fetchVideoForTrack(track, { force = false } = {}) {
   const localVideo = track && state.currentTrack && trackKey(track) === trackKey(state.currentTrack)
     && isVideoLibraryPath(state.currentLibraryPath || "") ? state.currentLibraryPath : "";
-  if (track?.offline && !localVideo) {
-    state.videoFetch = { trackKey: trackKey(track), status: "not_found", path: "" };
-    renderSideVideoButton();
-    return state.videoFetch;
-  }
   const key = trackKey(track || {});
   if (!track) return state.videoFetch;
   if (!force && state.videoFetch.trackKey === key) {
@@ -6928,7 +6924,24 @@ async function prefetchNextTracks() {
 
 const _videoPrefetchInflight = new Set();
 
+function videoIdentityParams(track) {
+  return { artist: track.artist || "", title: track.title || "", album: track.album || "",
+    track_key: trackKey(track), ...(track.youtube_id ? {youtube_id: track.youtube_id} : {}) };
+}
+
+function releaseTrackVideo(track) {
+  if (!track) return;
+  api("/api/video/release", {method: "POST", body: JSON.stringify(videoIdentityParams(track))}).catch(() => {});
+}
+
+function saveTrackVideoOffline(track) {
+  const params = new URLSearchParams({...videoIdentityParams(track), save_offline: "1",
+    ...(track.duration_ms ? {duration_ms: String(track.duration_ms)} : {})});
+  api(`/api/video/fetch?${params}`).catch(() => {});
+}
+
 function _triggerVideoFetchForTrack(track) {
+  if (!state.settings?.cache_videos) return;
   if (track?.offline) return;
   const key = trackKey(track);
   if (_videoPrefetchInflight.has(key)) return;
@@ -6948,6 +6961,7 @@ function _triggerVideoFetchForTrack(track) {
 }
 
 function prefetchNextVideos() {
+  if (!state.settings?.cache_videos) return;
   // Walk the entire queue in batches of 2 staggered by 500 ms so we don't
   // slam the backend with dozens of simultaneous torrent/YouTube searches.
   if (!state.queue.length) return;
@@ -7039,6 +7053,7 @@ async function toggleTrackLibrary(track, button, refresh, options = {}) {
       if (!status) return {ok:false, cancelled:!!options.isCancelled?.()};
     } else if (status.in_library) exportLibraryDownloadToPhone(status.library_path);
     options.onStatus?.(status);
+    if (ensureDownload && status.in_library) saveTrackVideoOffline(track);
     if (payload.use_playback_source && status.in_library) {
       const provider = {monochrome:"Monochrome", "ytp-dl":"YouTube"}[status.library_engine] || "Playback";
       showToast(`Saved ${provider} audio${status.library_format ? ` (${status.library_format.toUpperCase()})` : ""}`);
@@ -7855,6 +7870,7 @@ async function renderSettings() {
   $("trackMaxRetries").value = (state.settings.track_max_retries !== undefined) ? state.settings.track_max_retries : 1;
 
   $("cacheCleanupFrequency").value = state.settings.cache_cleanup_frequency || "never";
+  $("cacheVideos").checked = !!state.settings.cache_videos;
 
   const demoMusicIndexer = $("demoMusicIndexer");
   if (demoMusicIndexer) demoMusicIndexer.checked = !!state.settings.demo_music_indexer;
@@ -8261,6 +8277,7 @@ async function saveSettings(e) {
     track_max_retries: parseInt($("trackMaxRetries").value),
 
     cache_cleanup_frequency: $("cacheCleanupFrequency").value,
+    cache_videos: $("cacheVideos").checked,
 
     demo_music_indexer: $("demoMusicIndexer") ? $("demoMusicIndexer").checked : !!state.settings.demo_music_indexer,
     normalize_volume: $("normalizeVolume").checked,
@@ -8543,6 +8560,7 @@ function startNativeAudioPolling(requestId) {
       _refreshConnectPanel().catch(() => {});
     }
     if (status.playing) {
+      window.MindinguflacFriends?.recordListening(state.currentTrack);
       const wasBuffering = state.audioBuffering;
       state.audioBuffering = false;
       if (isMonochromeDirectStreamUrl(state.nativeAudio.stream_url)) setPlayerStatusIcon("ready");
@@ -8563,6 +8581,7 @@ function startNativeAudioPolling(requestId) {
     // ontimeupdate never fires on the native path, so trigger it here too.
     maybePrefetchUpcomingTracks(state.nativeAudio.position);
     if (status.ended && !state.manualPauseRequested) {
+      releaseTrackVideo(state.currentTrack);
       await finalizeListeningSession("complete", "native_audio_ended").catch(() => {});
       await stopNativeAudio();
       clearMediaSessionBetweenTracks();
@@ -9162,6 +9181,7 @@ function bindPlayer() {
       if (endedRequestId !== state.playbackRequestId || state.activeJobId !== endedJobId) return;
     }
     finalizeListeningSession("complete", "audio_ended").catch(() => {});
+    releaseTrackVideo(state.currentTrack);
     clearMediaSessionBetweenTracks();
     const playlistCtx = currentPlaylistContext();
     if (playlistCtx && state.queueIndex >= state.queue.length - 1) {
@@ -9273,6 +9293,7 @@ function bindPlayer() {
     }
   };
   audio.onplaying = () => {
+    window.MindinguflacFriends?.recordListening(state.currentTrack);
     if (state.nativeAudioStarting || state.nativeAudio.active) return;
     // Do NOT clear manualPauseRequested here. This event also fires on buffer
     // recovery; clearing the user's pause intent would let other auto-play
@@ -12090,6 +12111,17 @@ document.querySelectorAll(".queue-tab").forEach(tab => {
 // Context Menu
 // ---------------------------------------------------------------------------
 let contextMenuTargetTrack = null;
+
+async function shareContextLink(title, url) {
+  if (!url) { showToast("No public link available to share."); return; }
+  try {
+    if (window.MindinguflacAndroid?.share) window.MindinguflacAndroid.share(`${title}\n${url}`);
+    else if (navigator.share) await navigator.share({title, url});
+    else { await navigator.clipboard.writeText(url); showToast("Link copied"); }
+  } catch (error) {
+    if (error.name !== "AbortError") showToast("Could not share the link.");
+  }
+}
 // The row's own library button, so the sheet's Download acts on the real
 // element instead of a detached one whose class changes nobody ever sees.
 let contextMenuTargetLibraryBtn = null;
@@ -12617,6 +12649,27 @@ function showTrackContextMenu(event, track, contextInfo = {}) {
   }
 
   // Share buttons
+  const trackShareMenu = $("ctxShareMenuItem"), trackShare = $("ctxShareTrackAndroid");
+  if (trackShareMenu) trackShareMenu.style.display = IS_ANDROID ? "none" : "";
+  if (trackShare) {
+    trackShare.style.display = IS_ANDROID ? "flex" : "none";
+    trackShare.onclick = () => {
+      const spotifyId = String(trackIdentityValue(track, "spotify_id") || "").split(":").pop();
+      const youtubeId = trackIdentityValue(track, "youtube_id") || trackIdentityValue(track, "yt_id");
+      const spotifyUrl = String(trackIdentityValue(track, "spotify_url") || track.external_urls?.spotify || "");
+      const youtubeUrl = String(trackIdentityValue(track, "youtube_url") || "");
+      const mbId = trackIdentityValue(track, "musicbrainz_recording_id") || trackIdentityValue(track, "musicbrainz_track_id") ||
+        trackIdentityValue(track, "musicbrainz_id") || trackIdentityValue(track, "musicbrainz_trackid") ||
+        trackIdentityValue(track, "musicbrainz_recordingid") || trackIdentityValue(track, "mbid");
+      const url = /^https:\/\/open\.spotify\.com\/track\/[A-Za-z0-9]+(?:[/?#]|$)/.test(spotifyUrl) ? spotifyUrl :
+        /^[A-Za-z0-9]+$/.test(spotifyId) ? `https://open.spotify.com/track/${spotifyId}` :
+        /^https:\/\/(?:www\.)?(?:youtube\.com|youtu\.be)\//.test(youtubeUrl) ? youtubeUrl :
+        youtubeId ? `https://www.youtube.com/watch?v=${encodeURIComponent(youtubeId)}` :
+        mbId ? `https://musicbrainz.org/recording/${encodeURIComponent(String(mbId).split("/").pop())}` : "";
+      menu.hidden = true;
+      void shareContextLink(track.title || track.name || "Track", url);
+    };
+  }
   const btnCopySpotify = $("ctxCopySpotify");
   if (btnCopySpotify) {
     let spId = trackIdentityValue(track, "spotify_id");
@@ -12687,6 +12740,7 @@ function queueInsertionPoint(list, start, lastKey) {
 
 function enqueueNext(tracks) {
   if (!tracks.length) return;
+  if (window.MindinguflacFriends?.enqueueGuestTracks(tracks)) return;
   let current = getQueueIndex();
   if (current < 0 && state.currentTrack) {
     // Playing something outside the queue (or with none): the queue panel
@@ -12752,6 +12806,12 @@ function showAlbumContextMenu(event, album, contextInfo = {}) {
 
   $("ctxAlbumCopySpotify")?.classList.toggle("hidden", !spotifyAlbumUrl(target));
   $("ctxAlbumCopyMusicBrainz")?.classList.toggle("hidden", !musicBrainzReleaseUrl(target));
+  const albumShareMenu = $("ctxAlbumShareMenuItem"), albumShare = $("ctxShareAlbumAndroid");
+  if (albumShareMenu) albumShareMenu.style.display = IS_ANDROID ? "none" : "";
+  if (albumShare) {
+    albumShare.style.display = IS_ANDROID ? "flex" : "none";
+    albumShare.onclick = () => { menu.hidden = true; void shareAlbumLink(album); };
+  }
 
   // Remove from statistics (stats page only — contextInfo.kind === "stats")
   const btnRemoveFromStats = $("ctxAlbumRemoveFromStats");
@@ -12802,7 +12862,12 @@ function showArtistContextMenu(event, artist, contextInfo = {}) {
     };
   }
 
-  $("ctxArtistCopySpotify")?.classList.toggle("hidden", !spotifyArtistUrl(target));
+  $("ctxArtistCopySpotify")?.classList.toggle("hidden", IS_ANDROID || !spotifyArtistUrl(target));
+  const artistShare = $("ctxShareArtistAndroid");
+  if (artistShare) {
+    artistShare.style.display = IS_ANDROID ? "flex" : "none";
+    artistShare.onclick = () => { menu.hidden = true; void shareContextLink(target.name || target.artist || "Artist", spotifyArtistUrl(target)); };
+  }
 
   const btnRemoveFromStats = $("ctxArtistRemoveFromStats");
   if (btnRemoveFromStats) {

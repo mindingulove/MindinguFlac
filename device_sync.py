@@ -21,6 +21,7 @@ from pathlib import Path
 DISCOVERY_PORT = 37643
 PROTOCOL = 1
 SHARED_SETTINGS = (
+    "profile_name",
     "volume", "track_max_retries", "cache_cleanup_frequency",
     "strict_title_match", "demo_music_indexer", "tour_source",
     "tour_city", "tour_lat", "tour_lon", "tour_state", "tour_country",
@@ -158,8 +159,10 @@ def _local_snapshot(local_id: str, statistics_since: float = 0, desktop_cursor: 
                 "hidden_from_recent": bool(job.get("hidden_from_recent")),
             })
     jobs.sort(key=lambda item: item["created_at"], reverse=True)
+    import friends
     return {
         "schema": PROTOCOL,
+        "friends_profile": friends.paired_export(),
         "device_id": local_id,
         "settings": settings,
         "settings_revision": settings_revision,
@@ -245,6 +248,8 @@ def _apply_snapshot(snapshot: dict, remote_id: str, local_id: str = "") -> dict:
         incoming_revision = float(snapshot.get("settings_revision") or 0) if snapshot.get("settings_revision_mode") == 1 else 0.0
         current = {key: getattr(app.app_config, key) for key in SHARED_SETTINGS}
         values = {key: incoming[key] for key in SHARED_SETTINGS if key in incoming}
+        if not str(values.get("profile_name") or "").strip():
+            values.pop("profile_name", None)
         initial_desktop_snapshot = (
             os.environ.get("MINDINGUFLAC_ANDROID") == "1"
             and incoming_revision == current_revision
@@ -259,6 +264,15 @@ def _apply_snapshot(snapshot: dict, remote_id: str, local_id: str = "") -> dict:
                 app.save_config(app.CONFIG_PATH, updated)
                 app.service_downloader.update_config(updated)
             _save_settings_revision(incoming_revision)
+        elif not current.get("profile_name") and values.get("profile_name"):
+            # A new paired device should adopt the existing name even when
+            # its unrelated settings revision is newer.
+            with app.config_lock:
+                app.app_config.profile_name = str(values["profile_name"]).strip()[:40]
+                app.save_config(app.CONFIG_PATH, app.app_config)
+    if isinstance(snapshot.get("friends_profile"), dict):
+        import friends
+        friends.paired_import(snapshot["friends_profile"], from_desktop=os.environ.get("MINDINGUFLAC_ANDROID") == "1")
     imported_playlists = 0
     if "playlists" in snapshot:
         with app.playlists_lock:

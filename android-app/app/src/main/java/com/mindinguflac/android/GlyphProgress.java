@@ -167,7 +167,7 @@ final class GlyphProgress {
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         Notification.Builder builder = new Notification.Builder(context, LIVE_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher)
+                .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title.isEmpty() ? "Mindinguflac" : title)
                 .setContentText(artist)
                 .setOngoing(true)

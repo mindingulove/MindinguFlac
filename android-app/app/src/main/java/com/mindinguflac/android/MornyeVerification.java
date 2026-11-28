@@ -297,7 +297,7 @@ public final class MornyeVerification {
         PendingIntent tap = PendingIntent.getActivity(context, NOTIFICATION_ID, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher)
+                .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle("Mornye verification needed")
                 .setContentText("Tap to review and complete the provider check in Mindinguflac.")
                 .setContentIntent(tap)
