@@ -2692,6 +2692,18 @@ class Handler(BaseHTTPRequestHandler):
                 import device_sync
                 self.send_json(device_sync.status())
                 return
+            if path == "/api/pairing/recent":
+                import device_sync
+                revision = device_sync.recent_revision()
+                try:
+                    since = int(query.get("since", ["0"])[0])
+                except ValueError:
+                    since = -1
+                result = {"revision": revision}
+                if since != revision:
+                    result["recent_tracks"] = discover_catalog(app_config, refresh_global=False)["recent_tracks"]
+                self.send_json(result)
+                return
             if path == "/api/library/album_queue":
                 if not self.trusted_local_origin():
                     self.send_error_json("Untrusted request origin", HTTPStatus.FORBIDDEN)

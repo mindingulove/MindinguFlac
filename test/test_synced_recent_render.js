@@ -1,0 +1,12 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(require('node:path').join(__dirname, '../static/app.js'), 'utf8');
+const start = source.indexOf('let recentSyncRevision = 0;');
+const end = source.indexOf('\nasync function enrichBatch(', start);
+assert(start >= 0 && end > start);
+let count = 0;
+const state = {catalog:{recent_tracks:[]}};
+const ctx = vm.createContext({state, api: async path => { assert(path.includes('since=0')); return {revision:1,recent_tracks:[{title:'Song from phone'}]}; }, refreshRecentTracksView:()=>{ count++; }});
+vm.runInContext(source.slice(start,end),ctx);
+(async()=>{ await ctx.refreshSyncedRecentTracks(); assert.equal(state.catalog.recent_tracks[0].title,'Song from phone'); assert.equal(count,1); console.log('Incoming paired-device history refreshes visible recent tracks'); })().catch(e=>{console.error(e);process.exitCode=1;});

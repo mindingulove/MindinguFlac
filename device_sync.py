@@ -30,6 +30,19 @@ _desktop: "DesktopPairingService | None" = None
 _android: "AndroidPairingClient | None" = None
 _settings_revision_lock = threading.RLock()
 _settings_revision_value: float | None = None
+_recent_revision_lock = threading.Lock()
+_recent_revision = 0
+
+
+def recent_revision() -> int:
+    with _recent_revision_lock:
+        return _recent_revision
+
+
+def _mark_recent_changed() -> None:
+    global _recent_revision
+    with _recent_revision_lock:
+        _recent_revision += 1
 
 
 # Sync messages carry the full playlist store, recent rows and listening
@@ -201,6 +214,7 @@ def _apply_snapshot(snapshot: dict, remote_id: str, local_id: str = "") -> dict:
                 if row.get("hidden_from_recent") and not manager.jobs[job_id].get("hidden_from_recent"):
                     manager.jobs[job_id]["hidden_from_recent"] = True
                     imported_recent += 1
+                    save_recent = True
                 continue
             manager.jobs[job_id] = {
                 "id": job_id,
@@ -223,6 +237,7 @@ def _apply_snapshot(snapshot: dict, remote_id: str, local_id: str = "") -> dict:
             save_recent = True
     if save_recent:
         manager._save_jobs()
+        _mark_recent_changed()
 
     incoming = snapshot.get("settings")
     if isinstance(incoming, dict):

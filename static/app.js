@@ -1452,6 +1452,25 @@ async function loadCatalog() {
   state.catalogRefreshTimer = setInterval(refreshCatalog, CATALOG_REFRESH_MS);
 }
 
+let recentSyncRevision = 0;
+let recentSyncCheckPending = false;
+async function refreshSyncedRecentTracks() {
+  if (recentSyncCheckPending) return;
+  recentSyncCheckPending = true;
+  try {
+    const result = await api(`/api/pairing/recent?since=${recentSyncRevision}`);
+    if (Array.isArray(result?.recent_tracks)) {
+      state.catalog.recent_tracks = result.recent_tracks;
+      refreshRecentTracksView();
+    }
+    if (Number.isInteger(result?.revision)) recentSyncRevision = result.revision;
+  } catch (_) {
+    // Retry on the next poll when the local backend is available.
+  } finally {
+    recentSyncCheckPending = false;
+  }
+}
+
 async function enrichBatch(items, containerId) {
   const toEnrich = items.filter(t => (!t.artwork_url || t.artwork_url === "") || (t.type === "artist" && !t.monthly_listeners));
   if (toEnrich.length === 0) return;
@@ -10820,6 +10839,11 @@ async function boot() {
   await restorePlaybackState(bootRequestId);
   
   replacePage(renderHomePage);
+  setInterval(refreshSyncedRecentTracks, 5000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshSyncedRecentTracks();
+  });
+  refreshSyncedRecentTracks();
   setTimeout(checkForReleaseUpdate, 3000);
   setInterval(checkForReleaseUpdate, 6 * 60 * 60 * 1000);
   await window.MindinguflacRemote?.initialize();

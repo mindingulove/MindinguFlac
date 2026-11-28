@@ -8,7 +8,7 @@ All notable changes to Mindinguflac are documented here.
 - Update Mornye to 2.2.5 and the Tidal provider, with the required utilities extension.
 - Use YouTube directly for playback when Mornye fails, without trying Monochrome.
 - Show provider verification in Mindinguflac on macOS and Android, with an Android notification and themed confirmation.
-- Refresh Recently Played immediately when selecting a track.
+- Refresh Recently Played when selecting a track or receiving listening history from a paired device.
 - Notify about new GitHub releases on macOS, Windows and Android.
 
 ## [1.4.3] — 2026-11-25

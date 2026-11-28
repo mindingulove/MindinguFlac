@@ -22,10 +22,20 @@ class RecentEchoTests(unittest.TestCase):
 
     def test_own_rows_sent_back_are_not_imported_again(self):
         manager = self.manager({"job1": {"id": "job1", "status": "finished", "title": "Song"}})
+        before = device_sync.recent_revision()
         self.apply(manager, [{"sync_id": "desk:job1", "title": "Song"},
                              {"sync_id": "phone:j9", "title": "Phone song"}])
+        self.assertGreater(device_sync.recent_revision(), before)
         titles = sorted(job["title"] for job in manager.jobs.values())
         self.assertEqual(titles, ["Phone song", "Song"])
+
+    def test_remote_hide_is_saved_and_notifies_recent_revision(self):
+        manager = self.manager({})
+        self.apply(manager, [{"sync_id": "phone:j9", "title": "Phone song"}])
+        before = device_sync.recent_revision()
+        self.apply(manager, [{"sync_id": "phone:j9", "title": "Phone song", "hidden_from_recent": True}])
+        self.assertTrue(next(iter(manager.jobs.values()))["hidden_from_recent"])
+        self.assertGreater(device_sync.recent_revision(), before)
 
     def test_earlier_echoes_are_removed_and_hiding_still_syncs(self):
         manager = self.manager({
