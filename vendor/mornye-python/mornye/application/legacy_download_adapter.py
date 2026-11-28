@@ -34,6 +34,21 @@ class LegacyDownloadAdapter(ProviderExecutor):
         self._options = options
         self._last_result: DownloadResult | None = None
         self._forward_metadata = forward_metadata
+        #: (tier, allow_fallback) for the next provider runs, set by
+        #: DownloadService while it walks the quality tiers; None keeps the
+        #: options' own quality.
+        self._quality: tuple[str, bool] | None = None
+
+    @property
+    def can_scope_quality(self) -> bool:
+        """Whether each provider run can be given its own quality tier: only
+        when the adapter builds a fresh engine per provider from options."""
+        return self._options is not None
+
+    def use_quality(self, tier: str | None, allow_fallback: bool = True) -> None:
+        """Run the next providers at `tier` (strict unless `allow_fallback`),
+        or with the options' own quality again when `tier` is None."""
+        self._quality = (tier, allow_fallback) if tier else None
 
     @property
     def downloader(self) -> Any:
@@ -94,13 +109,21 @@ class LegacyDownloadAdapter(ProviderExecutor):
             filename_format=config.output.filename_format,
             use_artist_subfolders=config.output.artist_subfolders,
             use_album_subfolders=config.output.album_subfolders,
+            album_folder_year=config.output.album_folder_year,
             create_playlist_subfolders=config.output.playlist_subfolders,
             quality=config.download.quality,
             allow_fallback=config.download.allow_fallback,
+            preferred_service=config.download.preferred_service,
+            fallback_services=config.download.fallback_services,
             max_concurrent_downloads=config.download.max_concurrent,
             track_max_retries=config.download.retries,
             timeout_s=config.download.timeout,
             resume=config.download.resume,
+            metadata_delay_min_s=config.download.metadata_delay_min_s,
+            metadata_delay_max_s=config.download.metadata_delay_max_s,
+            provider_delay_min_s=config.download.provider_delay_min_s,
+            provider_delay_max_s=config.download.provider_delay_max_s,
+            auto_rate_limit_cooldown=config.download.auto_rate_limit_cooldown,
             embed_lyrics=config.lyrics.enabled,
             lyrics_providers=config.lyrics.providers,
             save_lrc=config.lyrics.save_lrc,
@@ -118,9 +141,11 @@ class LegacyDownloadAdapter(ProviderExecutor):
         options: object,
         prefetched: dict[str, TrackMetadata] | None = None,
         forward_metadata: bool = True,
-    ) -> "LegacyDownloadAdapter":
+    ) -> LegacyDownloadAdapter:
         from mornye.downloader import MornyeDownloader
+        from mornye.extensions.provider import apply_legacy_endpoint_options
 
+        apply_legacy_endpoint_options(options)
         return cls(
             MornyeDownloader(cast("DownloadOptions", options)),
             prefetched=prefetched,
@@ -154,13 +179,22 @@ class LegacyDownloadAdapter(ProviderExecutor):
 
         scoped_options = cast("DownloadOptions", copy.copy(self._options))
         scoped_options.services = [self._service_name(provider)]
+        if self._quality is not None:
+            scoped_options.quality, scoped_options.allow_fallback = self._quality
         return MornyeDownloader(scoped_options)
 
     async def execute(self, provider: str, source: str) -> None:
         self._last_result = None
         downloader = self._provider_downloader(provider)
         batch_runner = getattr(downloader, "run_tracks_async", None)
-        if self._prefetched and callable(batch_runner):
+        # Only a source that *is* one of the prefetched tracks goes through the
+        # track runner. A whole album/playlist link arrives here alongside the
+        # metadata of every track in it (DownloadService resolves the request
+        # up front), and run_tracks_async() downloads whatever it is handed as
+        # loose tracks — so the playlist subfolder was never created and the
+        # files landed straight in the download folder (issue #265). The
+        # collection link needs run_async(), which knows it is a playlist.
+        if source in self._prefetched and callable(batch_runner):
             result = await batch_runner([source], prefetched=self._prefetched)
             if isinstance(result, DownloadResult):
                 self._last_result = result

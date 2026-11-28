@@ -14,6 +14,9 @@ class MornyeRateLimited(RuntimeError):
 
 def rate_limit_remaining() -> float:
     """Seconds the provider gateway still refuses requests (0 when unknown)."""
+    if not os.environ.get("MORNYE_EXT_DIR"):
+        from mornye_runtime import configure
+        configure()
     try:
         from mornye.core.signed_session_mobile import rate_limited_seconds
     except ImportError:

@@ -9,5 +9,10 @@ Source: the Mornye project, https://github.com/mornyeapp/Mornye (formerly
 zarzet/SpotiFLAC-Mobile), licensed LGPL-3.0. `spotify-web` comes from
 https://github.com/zarzet/spotify-web. Versions are in each `manifest.json`.
 
+`utilities` 1.1.8 and `tidal-web` 1.2.17 come from the upstream
+https://github.com/mornyeapp/Mornye-Extension registry. Mornye 2.2.5 requires
+the Python utilities extension for metadata and signed sessions. Desktop
+builds seed these two extensions as well, without replacing newer versions.
+
 To update: install or update the extensions in the desktop app, then copy
 `~/Library/Application Support/Mindinguflac/mornye/extensions/` here.

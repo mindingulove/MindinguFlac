@@ -52,7 +52,7 @@ class SeedExtensionsTests(unittest.TestCase):
         names = {p.name for p in bundled.iterdir() if (p / "manifest.json").is_file()}
         self.assertTrue({"deezer", "tidal-web", "qobuz-web", "amazon"} <= names)
         for name in names:
-            self.assertTrue((bundled / name / "index.js").is_file(), name)
+            self.assertTrue((bundled / name / ("utilities.py" if name == "utilities" else "index.js")).is_file(), name)
 
 
 class SolverShimTests(unittest.TestCase):

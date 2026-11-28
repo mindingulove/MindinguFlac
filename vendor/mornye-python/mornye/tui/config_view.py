@@ -40,13 +40,13 @@ from ..core.transcode import TRANSCODE_CHOICES
 from .branding import glyph, quality_badge
 from ..extensions.catalog import installed_service_ids
 from .config_state import (
-    ATMOS_PROVIDER,
     ENRICH_PROVIDERS,
     CANVAS_PROVIDERS,
-    LYRICS_PROVIDERS,
+    lyrics_provider_choices,
     POST_DOWNLOAD_ACTIONS,
     TRANSCODE_BITRATES,
     ConfigState,
+    atmos_services,
 )
 
 _FIELD_PREFIX = "cfg-"
@@ -63,23 +63,52 @@ _PROFILE_STATUS_ID = "profile-status"
 QUALITY_LABELS: dict[str, str] = {
     "HI_RES_LOSSLESS": "HI_RES_LOSSLESS — best available anywhere",
     "LOSSLESS": "LOSSLESS — CD quality FLAC/ALAC",
-    "DOLBY_ATMOS": "DOLBY_ATMOS — Tidal only",
+    "DOLBY_ATMOS": "DOLBY_ATMOS — services whose extension serves Atmos",
 }
+_FLOAT_FIELDS = {
+    "metadata_delay_min_s": 0.0,
+    "metadata_delay_max_s": 0.0,
+    "provider_delay_min_s": 0.0,
+    "provider_delay_max_s": 0.0,
+}
+
+
+#: Ids of the per-service quality menus. Not `cfg-`: one menu writes one key
+#: of the `extension_quality` dict, not a field of its own.
+_EXT_QUALITY_PREFIX = "extq-"
+
+
+def _services_with_quality_choices() -> list[dict]:
+    """Installed services whose primary extension offers several qualities."""
+    try:
+        from ..extensions.catalog import installed_download_services
+
+        def has_multiple_quality_options(row: dict) -> bool:
+            options = row.get("quality_options")
+            return isinstance(options, list) and len(options) > 1
+
+        return [
+            row
+            for row in installed_download_services()
+            if has_multiple_quality_options(row)
+        ]
+    except Exception:
+        return []
 
 
 def quality_choices(services: list[str]) -> list[tuple[str, str]]:
     """The tiers to offer, given the providers currently picked.
 
-    Atmos is dropped when Tidal is not among them: no other provider serves
-    it, so offering it would promise something nothing can deliver. With
-    Tidal present it stays, and the providers alongside Tidal quietly get
-    their best lossless instead — which is what the command line already
-    does, in `core.quality.quality_for_provider`.
+    Atmos is dropped when none of them has an extension that declares an
+    Atmos quality: offering it would promise something nothing can deliver.
+    With one present it stays, and the other providers quietly get their
+    best lossless instead.
     """
+    atmos = bool(atmos_services() & set(services))
     return [
         (QUALITY_LABELS[tier], tier)
         for tier in ("HI_RES_LOSSLESS", "LOSSLESS", "DOLBY_ATMOS")
-        if tier != "DOLBY_ATMOS" or ATMOS_PROVIDER in services
+        if tier != "DOLBY_ATMOS" or atmos
     ]
 
 
@@ -90,6 +119,11 @@ _INT_FIELDS = {
     "track_max_retries": 0,
     "max_concurrent_downloads": 2,
     "timeout_s": 180,
+    "metadata_delay_min_s": 0.0,
+    "metadata_delay_max_s": 0.0,
+    "provider_delay_min_s": 0.0,
+    "provider_delay_max_s": 0.0,
+    "auto_rate_limit_cooldown": True,
 }
 _OPTIONAL_INT_FIELDS = ("loop", "watch")
 
@@ -314,6 +348,31 @@ class ConfigPanel(VerticalScroll):
                 Switch(value=state.allow_fallback, id=_field_id("allow_fallback")),
             )
 
+        # One menu per service whose extension declares more than one
+        # quality: the extension's own choices, or the global tier above.
+        per_service = _services_with_quality_choices()
+        if per_service:
+            with Collapsible(title="Quality per service", collapsed=True):
+                for service in per_service:
+                    options = [("Use global quality", "")] + [
+                        (str(o.get("label") or o["id"]), str(o["id"]))
+                        for o in service["quality_options"]
+                    ]
+                    current = (state.extension_quality or {}).get(
+                        str(service["id"]), ""
+                    )
+                    if current not in {value for _l, value in options}:
+                        current = ""
+                    yield Row(
+                        str(service["label"]),
+                        Select(
+                            options,
+                            value=current,
+                            allow_blank=False,
+                            id=f"{_EXT_QUALITY_PREFIX}{service['id']}",
+                        ),
+                    )
+
         with Collapsible(title="Transcoding", collapsed=True):
             yield Row(
                 "Convert to",
@@ -339,6 +398,19 @@ class ConfigPanel(VerticalScroll):
                 Switch(
                     value=state.transcode_keep_original,
                     id=_field_id("transcode_keep_original"),
+                ),
+            )
+            # Dolby Digital Plus → Dolby Digital, for a receiver on S/PDIF
+            # (coaxial or optical). Independent of the conversion above.
+            yield Row(
+                "Dolby Digital copy (S/PDIF)",
+                Switch(value=state.dolby_to_ac3, id=_field_id("dolby_to_ac3")),
+            )
+            yield Row(
+                "Keep the Dolby Digital Plus file",
+                Switch(
+                    value=state.dolby_ac3_keep_original,
+                    id=_field_id("dolby_ac3_keep_original"),
                 ),
             )
 
@@ -380,6 +452,13 @@ class ConfigPanel(VerticalScroll):
                 ),
             )
             yield Row(
+                "Year in album folder name",
+                Switch(
+                    value=state.album_folder_year,
+                    id=_field_id("album_folder_year"),
+                ),
+            )
+            yield Row(
                 "Playlist subfolders",
                 Switch(
                     value=state.create_playlist_subfolders,
@@ -418,7 +497,7 @@ class ConfigPanel(VerticalScroll):
             yield SelectionList[str](
                 *[
                     (provider, provider, provider in state.lyrics_providers)
-                    for provider in LYRICS_PROVIDERS
+                    for provider in lyrics_provider_choices(state.lyrics_providers)
                 ],
                 id=_field_id("lyrics_providers"),
             )
@@ -514,6 +593,46 @@ class ConfigPanel(VerticalScroll):
                 hint="1 = sequential",
             )
             yield Row(
+                "Metadata delay min/max (s)",
+                Horizontal(
+                    Input(
+                        value=str(state.metadata_delay_min_s),
+                        type="number",
+                        id=_field_id("metadata_delay_min_s"),
+                    ),
+                    Input(
+                        value=str(state.metadata_delay_max_s),
+                        type="number",
+                        id=_field_id("metadata_delay_max_s"),
+                    ),
+                ),
+                hint="Random spacing between metadata requests",
+            )
+            yield Row(
+                "Provider delay min/max (s)",
+                Horizontal(
+                    Input(
+                        value=str(state.provider_delay_min_s),
+                        type="number",
+                        id=_field_id("provider_delay_min_s"),
+                    ),
+                    Input(
+                        value=str(state.provider_delay_max_s),
+                        type="number",
+                        id=_field_id("provider_delay_max_s"),
+                    ),
+                ),
+                hint="Random spacing between provider attempts",
+            )
+            yield Row(
+                "Automatic cooldown after HTTP 429",
+                Switch(
+                    value=state.auto_rate_limit_cooldown,
+                    id=_field_id("auto_rate_limit_cooldown"),
+                ),
+                hint="Pauses all requests for Retry-After (or 60s)",
+            )
+            yield Row(
                 "Timeout per attempt (s)",
                 Input(
                     value=str(state.timeout_s),
@@ -564,22 +683,28 @@ class ConfigPanel(VerticalScroll):
                 hint="forever",
             )
 
-        with Collapsible(title="Custom endpoints", collapsed=True):
+        # Self-hosted download endpoints: for each run they set tidal-web's /
+        # qobuz-web's "customEndpoint" setting (extensions/provider.py,
+        # apply_legacy_endpoint_options). The other provider settings, and a
+        # saved endpoint or API key, live in the Extensions panel.
+        with Collapsible(title="Advanced", collapsed=True):
             yield Row(
-                "Qobuz local API",
-                Input(
-                    value=state.qobuz_local_api_url or "",
-                    placeholder="blank to skip",
-                    id=_field_id("qobuz_local_api_url"),
-                ),
-            )
-            yield Row(
-                "Custom Tidal API",
+                "Tidal custom endpoint",
                 Input(
                     value=state.tidal_custom_api or "",
-                    placeholder="blank to skip",
+                    placeholder="http://192.168.1.10:8000 (hifi-api)",
                     id=_field_id("tidal_custom_api"),
                 ),
+                hint="tried first",
+            )
+            yield Row(
+                "Qobuz custom endpoint",
+                Input(
+                    value=state.qobuz_local_api_url or "",
+                    placeholder="http://127.0.0.1:8000 (qobuz-rest-api)",
+                    id=_field_id("qobuz_local_api_url"),
+                ),
+                hint="tried first",
             )
             yield Row(
                 "Verbose logging",
@@ -707,6 +832,11 @@ class ConfigPanel(VerticalScroll):
             # A half-typed number is not an error worth reporting; the field
             # simply keeps its default until there is something to read.
             self._assign(name, int(raw) if raw.strip().isdigit() else _INT_FIELDS[name])
+        elif name in _FLOAT_FIELDS:
+            try:
+                self._assign(name, max(0.0, float(raw)))
+            except ValueError:
+                self._assign(name, _FLOAT_FIELDS[name])
         elif name in {
             "output_path",
             "artist_separator",
@@ -742,6 +872,17 @@ class ConfigPanel(VerticalScroll):
             if event.value == self.state.profile_loaded:
                 return
             self.run_worker(self._apply_profile(event.value), exclusive=False)
+            return
+
+        select_id = event.select.id or ""
+        if select_id.startswith(_EXT_QUALITY_PREFIX):
+            service = select_id[len(_EXT_QUALITY_PREFIX) :]
+            choices = dict(self.state.extension_quality or {})
+            if isinstance(event.value, str) and event.value:
+                choices[service] = event.value
+            else:
+                choices.pop(service, None)
+            self._assign("extension_quality", choices)
             return
 
         name = _field_name(event.select.id)
@@ -792,6 +933,7 @@ class ConfigPanel(VerticalScroll):
         for name in (
             "use_artist_subfolders",
             "use_album_subfolders",
+            "album_folder_year",
             "first_artist_only",
         ):
             self._set_enabled(name, state.subfolders_apply)

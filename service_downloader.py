@@ -2150,31 +2150,23 @@ class ServiceDownloadManager:
                     pass
 
     def _fallback_engine_after_mornye(self, job: dict, exc: Exception) -> str:
-        """Where a failed Mornye job goes next: Monochrome, or YouTube when
-        Monochrome is cooling down after a 403/429 (Monochrome's own failure
-        then falls back to YouTube for playback). "" keeps the Mornye error:
-        cancellations, network drops (retried once the network is back) and
-        lossless downloads Monochrome cannot serve."""
+        """Use YouTube for playback after Mornye fails; retain download errors."""
         import network_status
 
         if str(exc) == "Download cancelled" or str(job.get("id") or "") in self._cancel_flags:
             return ""
         if network_status.is_network_error(exc):
             return ""
-        import backend_monochrome
-
         streaming = job.get("mode", "stream") == "stream"
-        blocked = backend_monochrome.stream_block_reason()
-        if blocked and not streaming:
+        if not streaming:
             return ""
-        engine, service, quality = (("ytp-dl", "youtube", "best") if blocked
-                                    else ("monochrome", "monochrome", "LOSSLESS"))
+        engine, service, quality = "ytp-dl", "youtube", "best"
         detail = f"Mornye failed ({str(exc)[:120]})"
-        self._append_cache_event(job, "provider", f"{detail}; trying {'YouTube (Monochrome is cooling down)' if blocked else 'Monochrome'}")
+        self._append_cache_event(job, "provider", f"{detail}; trying YouTube")
         with self._lock:
             job["mornye_error"] = str(exc)
             job.update(engine=engine, service=service, quality=quality, status="running",
-                       last_status=f"{detail}; trying {'YouTube' if blocked else 'Monochrome'}")
+                       last_status=f"{detail}; trying YouTube")
             job.pop("resolved_url", None)
         return engine
 

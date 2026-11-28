@@ -28,6 +28,15 @@ class ToastManager {
     this.recent = new Map();
   }
 
+  setSoundEnabled(enabled) {
+    this.soundEnabled = enabled !== false;
+    try {
+      localStorage.setItem('mornye-sound-enabled', String(this.soundEnabled));
+    } catch (e) {
+      // Storage can be unavailable in some environments; ignore silently.
+    }
+  }
+
   // Repeats of the same message inside this window update the existing
   // toast with an "xN" counter instead of stacking identical copies. A
   // retry loop or a per-track log line that fires twenty times is one
@@ -170,7 +179,7 @@ class ToastManager {
     const toast = document.createElement('div');
     // Determiniamo l'animazione in base alla posizione
     const animationClass = opts.position.includes('left') ? 'slideInLeft' : 'slideInRight';
-    toast.className = `toast ${opts.type} ${animationClass}`;
+    toast.className = `toast ${opts.type} ${animationClass}${opts.className ? ' ' + opts.className : ''}`;
     toast.id = id;
     toast.setAttribute('role', 'alert');
 
@@ -186,7 +195,7 @@ class ToastManager {
     // data (exception text, server responses, filenames) and must always
     // render as plain text, never as HTML.
     let titleHtml = opts.title ? `<div class="toast-title">${escapeHtml(opts.title)}</div>` : '';
-    let dismissHtml = opts.dismissible ? `<button class="toast-close" onclick="toastMgr.dismiss('${id}')">×</button>` : '';
+    let dismissHtml = opts.dismissible ? `<button class="toast-close" data-onclick="toastMgr.dismiss('${id}')">×</button>` : '';
     let progressHtml = opts.duration > 0 ? `<div class="toast-progress" style="animation-duration: ${opts.duration}ms;"></div>` : '';
 
     toast.innerHTML = `
@@ -220,7 +229,7 @@ class ToastManager {
   error(message, options = {}) { return this.show(message, { ...options, type: 'error' }); }
   warning(message, options = {}) { return this.show(message, { ...options, type: 'warning' }); }
   info(message, options = {}) { return this.show(message, { ...options, type: 'info' }); }
-  loading(message, options = {}) { return this.show(message, { ...options, type: 'loading', dismissible: false }); }
+  loading(message, options = {}) { return this.show(message, { dismissible: false, ...options, type: 'loading' }); }
 
   dismiss(id) {
     const toast = document.getElementById(id);

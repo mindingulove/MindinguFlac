@@ -28,7 +28,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Callable
+import threading
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -74,6 +75,12 @@ class DownloadRunner:
         self._events: asyncio.Queue[Event | None] = asyncio.Queue()
         self._loop: asyncio.AbstractEventLoop | None = None
         self.outcome = RunOutcome()
+        # Set by request_finish(): the tracks already downloading complete,
+        # nothing further is started, and the run then ends on its own.
+        self.finish_event = threading.Event()
+
+    def request_finish(self) -> None:
+        self.finish_event.set()
 
     # ------------------------------------------------------------------
     # Producing
@@ -109,7 +116,7 @@ class DownloadRunner:
     # Consuming
     # ------------------------------------------------------------------
 
-    async def events(self) -> AsyncIterator[Event]:
+    async def events(self) -> AsyncGenerator[Event, None]:
         """Runs the download, yielding UI events until it ends.
 
         An async generator rather than callbacks because the consumer is a
@@ -183,7 +190,9 @@ class DownloadRunner:
         from ..launcher import run_download_from_cfg
 
         try:
-            await run_download_from_cfg(self._cfg, self._log_level)
+            await run_download_from_cfg(
+                self._cfg, self._log_level, finish_event=self.finish_event
+            )
         except asyncio.CancelledError:
             raise
         except SystemExit as exc:
@@ -218,6 +227,11 @@ def make_status_line(stats: dict) -> str:
         parts.append(f"{int(stats['skipped'])} skipped")
     if speed > 0:
         parts.append(f"{speed:.1f} MB/s")
+    from ..core.progress import format_eta
+
+    eta = format_eta(stats.get("eta_seconds"))
+    if eta:
+        parts.append(f"{eta} left")
     total = float(stats.get("total_downloaded", 0.0) or 0.0)
     if total > 0:
         parts.append(f"{total:.1f} MB")

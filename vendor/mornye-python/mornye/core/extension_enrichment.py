@@ -10,10 +10,12 @@ what the public iTunes search carries.
 
 So enrichment now asks both. Each service in the enrichment list gets its
 built-in lookup (which uses the Python extensions where it needs a
-service's API) and then its own JavaScript extensions; after those, every
-other installed JavaScript extension that implements enrichTrack is asked
-too — always, whether or not its service is in the list. Each fills only
-the fields still blank.
+service's API) and then its own JavaScript extensions. Services outside the
+list are not asked: they used to be, always, and for the zarz-backed
+extensions every one of them meant a signed session of its own (a captcha
+in a hidden browser) plus a search per track. The extension the file was
+downloaded from is skipped too — its answer is already in hand. Each source
+fills only the fields still blank.
 
 Two things keep that from costing more than it gives:
 
@@ -64,7 +66,7 @@ _LIST_TTL_S = 60.0
 
 
 def extension_enrichment_enabled() -> bool:
-    return env_value(ENABLE_ENV, "1").strip().lower() not in {
+    return (env_value(ENABLE_ENV, "1") or "").strip().lower() not in {
         "0",
         "false",
         "no",
@@ -209,6 +211,23 @@ def close_extension_providers() -> None:
                 close()
             except Exception:
                 pass
+
+
+def close_extension_provider(ext_name: str) -> None:
+    """Stop one kept runtime, so the next call starts it with fresh settings.
+
+    An extension's settings reach its Node process when that process
+    starts; after they are saved the long-lived runtime here would keep
+    the old ones until restart.
+    """
+    with _providers_lock:
+        provider = _providers.pop(ext_name, None)
+    close = getattr(provider, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:
+            pass
 
 
 atexit.register(close_extension_providers)

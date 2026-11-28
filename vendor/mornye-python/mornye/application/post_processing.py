@@ -7,10 +7,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from mornye.core.models import DownloadResult, TrackMetadata
-from mornye.core.models import sanitize
+from mornye.core.models import fit_name_bytes, sanitize
 from mornye.core.transcode import (
     already_in_target_format,
+    convert_dolby_to_ac3_async,
     result_format_for,
+    exceeds_caps,
     transcode_file_async,
 )
 
@@ -60,6 +62,8 @@ async def apply_post_processing(
         result = await _transcode_result(result, options)
         if not result.success:
             return result
+    if getattr(options, "dolby_to_ac3", True) and result.success and not result.skipped:
+        result = await _dolby_ac3_result(result, options)
     if result.success and not result.skipped:
         await _write_lrc_sidecars(result, metadata, options)
     if result.success:
@@ -75,7 +79,13 @@ async def _transcode_result(result: DownloadResult, options: Any) -> DownloadRes
     if not isinstance(target_format, str):
         return result
     source = Path(result.file_path)
-    if await asyncio.to_thread(already_in_target_format, source, target_format):
+    max_rate = int(getattr(options, "transcode_max_sample_rate", 0) or 0)
+    max_depth = int(getattr(options, "transcode_max_bit_depth", 0) or 0)
+    if await asyncio.to_thread(
+        already_in_target_format, source, target_format
+    ) and not await asyncio.to_thread(
+        exceeds_caps, source, max_sample_rate=max_rate, max_bit_depth=max_depth
+    ):
         return result
     try:
         destination = await transcode_file_async(
@@ -83,6 +93,9 @@ async def _transcode_result(result: DownloadResult, options: Any) -> DownloadRes
             fmt=target_format,
             bitrate=options.transcode_bitrate,
             keep_original=options.transcode_keep_original,
+            max_sample_rate=max_rate,
+            max_bit_depth=max_depth,
+            dither=getattr(options, "transcode_dither", "tpdf") or "tpdf",
         )
     except Exception as exc:
         logger.warning("[transcode] %s: %s", source.name, exc)
@@ -90,11 +103,39 @@ async def _transcode_result(result: DownloadResult, options: Any) -> DownloadRes
             result.provider,
             f"Downloaded, but transcode to {target_format.upper()} failed: {exc}",
         )
+    if Path(destination) == Path(source):
+        # Kept as it arrived (Dolby Atmos, see transcode_file_async): it is
+        # not in the target format, so it is not labelled as being in it.
+        return result
     return DownloadResult.ok(
         result.provider,
         str(destination),
         cast(Any, result_format_for(target_format) or "flac"),
     )
+
+
+async def _dolby_ac3_result(result: DownloadResult, options: Any) -> DownloadResult:
+    """A Dolby Digital copy of a Dolby Digital Plus download, for S/PDIF.
+
+    On by default, and a no-op for anything but E-AC-3 (see
+    transcode.convert_dolby_to_ac3_async). A failure keeps the download as
+    it is: the E-AC-3 file is still a good file, only not one an optical
+    link can carry.
+    """
+    if not result.file_path:
+        return result
+    source = Path(result.file_path)
+    try:
+        destination = await convert_dolby_to_ac3_async(
+            source,
+            keep_original=getattr(options, "dolby_ac3_keep_original", True),
+        )
+    except Exception as exc:
+        logger.warning("[ac3] %s: %s", source.name, exc)
+        return result
+    if destination is None:
+        return result
+    return DownloadResult.ok(result.provider, str(destination), cast(Any, "m4a"))
 
 
 async def _write_lrc_sidecars(
@@ -126,7 +167,9 @@ async def _write_lrc_sidecars(
             )
             library = Path(options.lrc_library_dir).expanduser()
             library.mkdir(parents=True, exist_ok=True)
-            collected = library / f"{sanitize(artist)} - {sanitize(metadata.title)}.lrc"
+            collected = library / fit_name_bytes(
+                f"{sanitize(artist)} - {sanitize(metadata.title)}", suffix=".lrc"
+            )
             collected.write_text(lyrics + "\n", encoding="utf-8")
             written.append(str(collected))
         return written
@@ -153,7 +196,7 @@ async def _write_canvas_sidecars(
 
     audio = Path(result.file_path)
     artist = metadata.first_artist if options.first_artist_only else metadata.artists
-    stem = f"{sanitize(artist)} - {sanitize(metadata.title)}"
+    stem = fit_name_bytes(f"{sanitize(artist)} - {sanitize(metadata.title)}")
 
     def destinations(suffix: str) -> list[Path]:
         output: list[Path] = []
@@ -216,7 +259,17 @@ async def _write_animated_artwork_sidecar(
 
     try:
         if destination.exists():
+            logger.info(
+                "[animated-artwork] already saved for %s — %s",
+                metadata.first_album_artist,
+                metadata.album,
+            )
             return
+        logger.info(
+            "[animated-artwork] looking for %s — %s",
+            metadata.first_album_artist,
+            metadata.album,
+        )
         written = await download_animated_artwork_async(
             metadata.first_album_artist,
             metadata.album,
@@ -224,7 +277,13 @@ async def _write_animated_artwork_sidecar(
             api_url=getattr(options, "animated_artwork_api_url", None),
         )
         if written:
-            logger.info("[animated-artwork] wrote %s", destination)
+            logger.info("[animated-artwork] found and saved %s", destination)
+        else:
+            logger.info(
+                "[animated-artwork] none found for %s — %s",
+                metadata.first_album_artist,
+                metadata.album,
+            )
     except (AnimatedArtworkError, OSError) as exc:
         logger.warning(
             "[animated-artwork] could not save artwork for %s: %s",

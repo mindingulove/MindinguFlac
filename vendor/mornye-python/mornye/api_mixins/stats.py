@@ -14,14 +14,20 @@ own — never a view of everybody's downloads.
 from __future__ import annotations
 
 import threading
+from typing import TYPE_CHECKING, Any
 
 
 class StatsMixin:
+    if TYPE_CHECKING:
+        log: Any
+        _push: Any
+
     def get_stats(
         self,
         year: int | None = None,
         days: int | None = None,
         top: int = 10,
+        existing_files: bool = False,
     ) -> dict:
         """Totals, rankings and activity for one period.
 
@@ -41,19 +47,20 @@ class StatsMixin:
                 owner=self.stats_owner,
                 window=window,
                 top=max(1, min(100, int(top or stats.DEFAULT_TOP))),
+                existing_files=bool(existing_files),
             )
         except Exception as e:
             return {"error": str(e)}
 
     def scan_smb_library(self, profile_id: str) -> dict:
-        """Scan a saved SMB destination and push the read-only stats report."""
+        """Scan a saved network destination and push the read-only stats report."""
         from ..core.network_destinations import DESTINATIONS, DestinationError
 
         profile = DESTINATIONS.get(str(profile_id or ""))
         if profile is None:
             return {
                 "status": "error",
-                "error": "That SMB destination no longer exists.",
+                "error": "That network destination no longer exists.",
             }
         try:
             password = DESTINATIONS.credentials(
@@ -84,7 +91,7 @@ class StatsMixin:
                 progress=progress,
             )
         except Exception as exc:
-            self.log(f"[stats] SMB library scan failed: {exc}", "error")
+            self.log(f"[stats] Network library scan failed: {exc}", "error")
             self._push("app_smb_library_error", str(exc))
             return
         self._push("app_smb_library_results", report)

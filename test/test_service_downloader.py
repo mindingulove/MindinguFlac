@@ -1144,7 +1144,7 @@ class NetworkRetryTests(unittest.TestCase):
 
 
 class MornyeFallbackTests(unittest.TestCase):
-    """Mornye failure → Monochrome → YouTube (playback); downloads stay lossless."""
+    """Mornye playback falls back to YouTube; downloads retain the error."""
 
     def _run(self, mornye_error, mode="stream", mono_error=None, mono_blocked=""):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1179,24 +1179,15 @@ class MornyeFallbackTests(unittest.TestCase):
 
     LIMIT = RuntimeError("All providers failed after 1 attempt(s) — ext:amazon: Download API failed for ASIN: B076Q9K833")
 
-    def test_mornye_failure_tries_monochrome(self):
+    def test_mornye_failure_tries_youtube(self):
         job, ran, events = self._run(self.LIMIT)
-        self.assertEqual(ran[0], ("monochrome", "monochrome"))
-        self.assertTrue(any("trying Monochrome" in message for _, message in events))
+        self.assertEqual(ran, [("youtube", "ytp-dl")])
+        self.assertTrue(any("trying YouTube" in message for _, message in events))
         self.assertIn("Download API failed", job["mornye_error"])
 
-    def test_monochrome_failure_then_plays_from_youtube(self):
-        job, ran, _ = self._run(self.LIMIT, mono_error=RuntimeError("Monochrome official instances failed: 522"))
-        self.assertEqual([engine for engine, _ in ran], ["monochrome", "youtube"])
-
-    def test_monochrome_cooling_down_goes_straight_to_youtube(self):
-        job, ran, _ = self._run(self.LIMIT, mono_blocked="Monochrome is rate-limiting this IP")
-        self.assertEqual(ran, [("youtube", "ytp-dl")])
-
     def test_lossless_download_never_becomes_youtube(self):
-        job, ran, _ = self._run(self.LIMIT, mode="download",
-                                mono_error=RuntimeError("Monochrome official instances failed: 522"))
-        self.assertEqual([engine for engine, _ in ran], ["monochrome"])
+        job, ran, _ = self._run(self.LIMIT, mode="download")
+        self.assertEqual(ran, [])
         self.assertEqual(job["status"], "error")
 
     def test_network_drop_keeps_mornye_for_the_network_retry(self):

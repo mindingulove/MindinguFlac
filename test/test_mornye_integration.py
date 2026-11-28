@@ -77,6 +77,20 @@ class MornyeRoutingTests(unittest.TestCase):
                 self.assertEqual(destination.read_text(), "newer app copy")
                 self.assertEqual((old / "index.js").read_text(), "existing installed provider")
 
+    def test_desktop_seeds_missing_and_updates_older_extensions(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            tidal = target / "tidal-web"
+            tidal.mkdir()
+            (tidal / "manifest.json").write_text(json.dumps({"version": "1.0.0"}))
+            mornye_runtime._seed_desktop_extensions(target)
+            self.assertTrue((target / "utilities" / "utilities.py").is_file())
+            self.assertEqual(json.loads((tidal / "manifest.json").read_text())["version"], "1.2.17")
+            (tidal / "manifest.json").write_text(json.dumps({"version": "999.0.0"}))
+            mornye_runtime._seed_desktop_extensions(target)
+            self.assertEqual(json.loads((tidal / "manifest.json").read_text())["version"], "999.0.0")
+
     def test_existing_artist_endpoint_prefers_mornye_profile_fields(self):
         import music_metadata
         client = SimpleNamespace(get_artist_profile_async=AsyncMock(return_value={

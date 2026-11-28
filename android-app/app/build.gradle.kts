@@ -106,8 +106,8 @@ android {
         applicationId = "com.mindinguflac.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 39
-        versionName = "1.4.3"
+        versionCode = 41
+        versionName = "1.4.4"
 
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }
@@ -199,8 +199,8 @@ tasks.configureEach {
 
 dependencies {
     implementation("androidx.core:core:1.13.1")
-    // Custom Tabs for the Mornye provider check (MornyeVerification), as in Mornye's app.
-    implementation("androidx.browser:browser:1.8.0")
+    // Restrict verification messages and document-start scripts to the provider origin.
+    implementation("androidx.webkit:webkit:1.11.0")
     // jlibtorrent is the real native torrent engine used by the Android FLAC
     // backend. Only the Java/SWIG bindings go on the classpath; the arm64 JNI
     // library is repacked into jniLibs by extractJlibtorrentNative above, so

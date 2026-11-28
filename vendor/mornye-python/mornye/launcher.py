@@ -28,6 +28,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+import threading
 import time
 import warnings
 from collections.abc import Awaitable, Callable
@@ -43,7 +44,11 @@ from .core.animated_artwork import (
 from .core.notifiers import EVENTS as NOTIFY_EVENTS
 from .core.notifiers import KINDS as NOTIFY_KINDS
 from .core.notifiers import NOTIFY_TOKEN_ENV, NOTIFY_URL_ENV
+from .core.notifiers import resolve_chat_id as resolve_notify_chat_id
+from .core.notifiers import resolve_kind as resolve_notify_kind
+from .core.notifiers import resolve_on as resolve_notify_on
 from .core.output_sink import sink_active
+from .core.playlist_sync import library_scan_dirs_from
 from .core.report import RunReport
 from .core.transcode import LOSSLESS_FORMATS, SUPPORTED_FORMATS
 from .downloader import DownloadOptions
@@ -55,6 +60,38 @@ from .extensions.trust import TRUST_TIERS
 # Test and embedding compatibility hook. Normal CLI construction goes through
 # LegacyDownloadAdapter; hosts may still inject the historical factory.
 MornyeDownloader: Any | None = None
+
+
+#: Lyrics providers built in (core/lyrics.py). An installed extension of type
+#: lyrics_provider is named ext:<name> (core/extension_lyrics.py).
+_BUILTIN_LYRICS_PROVIDERS = (
+    "spotify",
+    "apple",
+    "deezer",
+    "genius",
+    "netease",
+    "qq",
+    "youtube",
+    "kugou",
+    "musixmatch",
+    "amazon",
+    "lrclib",
+    "binilyrics",
+    "unison",
+    "jiosaavn",
+)
+
+
+def _lyrics_provider_arg(value: str) -> str:
+    value = str(value).strip()
+    if value in _BUILTIN_LYRICS_PROVIDERS:
+        return value
+    if value.startswith("ext:") and len(value) > len("ext:"):
+        return value
+    raise argparse.ArgumentTypeError(
+        f"invalid choice: {value!r} (choose from "
+        f"{', '.join(_BUILTIN_LYRICS_PROVIDERS)}, or ext:<extension name>)"
+    )
 
 
 def _legacy_adapter(options: DownloadOptions) -> LegacyDownloadAdapter:
@@ -432,7 +469,9 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         "ISRC — are matched against the catalogue. Exports from Exportify, "
         "Soundiiz, TuneMyMusic and a plain one-link-per-line file are all "
         "understood without configuration: the delimiter is detected and the "
-        "columns are matched by name. The whole file is treated as one "
+        "columns are matched by name. An M3U/M3U8 playlist works too: links "
+        "are kept, local files are identified by their tags, and other "
+        "entries by their #EXTINF line or file name. The whole file is treated as one "
         "playlist (see --playlist): duplicated rows are downloaded once, "
         "tracks already in DEST are skipped, and an M3U named after the file "
         "is written next to them (--m3u none disables it).",
@@ -521,20 +560,23 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         help="Exact output file path for single track downloads",
     )
     parser.add_argument(
+        "--network-destination",
         "--smb-destination",
-        default=pd.get("smb_destination", None),
+        default=pd.get("network_destination", pd.get("smb_destination", None)),
         metavar="ID",
-        help="Send completed files to a saved SMB destination. The password is "
+        help="Send completed files to a saved SMB, WebDAV or HTTP(S) upload destination. The password is "
         "prompted securely and is never accepted as a command-line argument.",
+        dest="smb_destination",
     )
     parser.add_argument(
         "--quality",
         "-q",
         default=pd.get("quality", "LOSSLESS"),
         help="Quality: HI_RES_LOSSLESS (best available) or LOSSLESS. "
-        "DOLBY_ATMOS is also accepted but is Tidal-exclusive — any other "
-        "provider falls back to HI_RES_LOSSLESS instead of using it. "
-        "Legacy provider-specific values remain accepted. Default: LOSSLESS",
+        "DOLBY_ATMOS is also accepted: services whose extension offers an "
+        "Atmos quality use it, the others fall back to HI_RES_LOSSLESS. "
+        "Each extension maps the tier onto its own quality options "
+        "(see --ext-quality). Default: LOSSLESS",
     )
     # A pair rather than a lone --no-fallback: a profile can set
     # allow_fallback=False, and without --fallback there would be no way to
@@ -545,14 +587,19 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         dest="allow_fallback",
         default=pd.get("allow_fallback", True),
         help="Let a provider serve a lower tier when the requested --quality "
-        "is unavailable for a track (default: enabled).",
+        "is unavailable for a track; a Dolby Atmos HTTP 502 also tries "
+        "HI_RES_LOSSLESS, then LOSSLESS (default: enabled).",
     )
     parser.add_argument(
         "--no-fallback",
         action="store_false",
         dest="allow_fallback",
-        help="Fail a track outright when the requested --quality is not "
-        "available, instead of accepting a lower tier.",
+        help="Never accept a lower tier than --quality: a provider that "
+        "serves less (e.g. 16-bit for a Hi-Res request) has its file "
+        "discarded and the next provider is tried at the same quality; the "
+        "track fails only when none has it. With DOLBY_ATMOS only providers "
+        "whose extension offers Atmos (e.g. Tidal, Amazon) are tried, and a "
+        "stereo file is rejected.",
     )
     parser.add_argument(
         "--use-track-numbers",
@@ -579,6 +626,13 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         default=pd.get("use_album_subfolders", False),
     )
     parser.add_argument(
+        "--album-folder-year",
+        action="store_true",
+        dest="album_folder_year",
+        default=pd.get("album_folder_year", False),
+        help='Name album subfolders "Album [2017]" when the year is known.',
+    )
+    parser.add_argument(
         "--playlist-subfolders",
         action="store_true",
         dest="create_playlist_subfolders",
@@ -590,6 +644,17 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         action="store_false",
         dest="create_playlist_subfolders",
         help="Keep playlist downloads in the output directory.",
+    )
+    parser.add_argument(
+        "--library-scan-dir",
+        action="append",
+        dest="library_scan_dirs",
+        default=None,
+        metavar="DIR",
+        help="A folder that already holds music (an older library, another "
+        "downloader's output); repeat for several. Playlist tracks and single "
+        "tracks found there are not downloaded again, and the playlist's M3U "
+        "links to them where they are. Also MORNYE_LIBRARY_SCAN_DIRS.",
     )
     parser.add_argument(
         "--first-artist-only",
@@ -620,14 +685,36 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         default=pd.get("qobuz_local_api_url", None),
         dest="qobuz_local_api_url",
         metavar="URL",
+        help="Custom Qobuz download endpoint (qobuz-rest-api compatible) for "
+        "this run: sets qobuz-web's customEndpoint without saving it. Use "
+        "--ext-set qobuz-web.customEndpoint=URL to save it.",
     )
     parser.add_argument(
         "--tidal-api",
         default=pd.get("tidal_custom_api", None),
         dest="tidal_custom_api",
         metavar="URL",
-        help="URL of a self-hosted hifi-api instance (https://github.com/binimum/hifi-api). "
-        "Takes priority over built-in API pool.",
+        help="Custom Tidal download endpoint (hifi-api compatible) for this "
+        "run: sets tidal-web's customEndpoint without saving it. Use "
+        "--ext-set tidal-web.customEndpoint=URL to save it.",
+    )
+    parser.add_argument(
+        "--qobuz-api-key",
+        default=None,
+        dest="qobuz_api_key",
+        metavar="KEY",
+        help="X-API-Key for the custom Qobuz endpoint (--qobuz-local-api) for "
+        "this run. Use --ext-set qobuz-web.customEndpointApiKey=KEY to save it.",
+    )
+    parser.add_argument(
+        "--ext-quality",
+        action="append",
+        default=None,
+        dest="ext_quality",
+        metavar="SERVICE=ID",
+        help="Use one of an extension's own quality options for a service, "
+        "e.g. --ext-quality amazon=ac4. Repeatable. The ids are listed by "
+        "--ext-settings <extension>. Overrides --quality for that service.",
     )
     parser.add_argument(
         "--registries",
@@ -811,22 +898,12 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         nargs="+",
         default=pd.get("lyrics_providers", ["apple", "binilyrics", "lrclib"]),
         dest="lyrics_providers",
-        choices=[
-            "spotify",
-            "apple",
-            "deezer",
-            "genius",
-            "netease",
-            "qq",
-            "youtube",
-            "kugou",
-            "musixmatch",
-            "amazon",
-            "lrclib",
-            "binilyrics",
-            "unison",
-            "jiosaavn",
-        ],
+        type=_lyrics_provider_arg,
+        metavar="PROVIDER",
+        help=(
+            f"in order of preference: {', '.join(_BUILTIN_LYRICS_PROVIDERS)}, "
+            "or ext:<name> for an installed extension that supplies lyrics"
+        ),
     )
     lyrics_grp.add_argument(
         "--apple-lyrics-line-synced",
@@ -904,15 +981,9 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
     enrich_grp.add_argument(
         "--enrich-providers",
         nargs="+",
-        default=pd.get(
-            "enrich_providers",
-            ["deezer", "apple", "qobuz", "tidal"],
-        ),
+        default=pd.get("enrich_providers", ["deezer", "apple"]),
         dest="enrich_providers",
-        # SoundCloud isn't in the default above but stays a valid choice —
-        # pass it explicitly (--enrich-providers deezer apple qobuz tidal
-        # soundcloud) if you want it.
-        choices=["deezer", "apple", "qobuz", "tidal", "soundcloud"],
+        choices=["deezer", "apple"],
     )
     enrich_grp.add_argument(
         "--animated-artwork",
@@ -978,6 +1049,63 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         default=pd.get("transcode_keep_original", False),
         help="Keep the original downloaded file next to the transcoded one "
         "(default: the source is deleted after a successful conversion)",
+    )
+    transcode_grp.add_argument(
+        "--dolby-ac3",
+        action="store_true",
+        dest="dolby_to_ac3",
+        default=pd.get("dolby_to_ac3", True),
+        help="Also save Dolby Digital Plus (E-AC-3) downloads as Dolby Digital "
+        "5.1 (AC-3, 640k), for a receiver on a coaxial or optical S/PDIF "
+        "link. Only E-AC-3 files are touched; Atmos heights and objects are "
+        "not kept. Saved beside the original as '… (AC-3).m4a'. "
+        "On by default; see --no-dolby-ac3.",
+    )
+    transcode_grp.add_argument(
+        "--no-dolby-ac3",
+        action="store_false",
+        dest="dolby_to_ac3",
+        help="Do not make the Dolby Digital (AC-3) copy of Dolby Digital Plus "
+        "downloads.",
+    )
+    transcode_grp.add_argument(
+        "--dolby-ac3-replace",
+        action="store_false",
+        dest="dolby_ac3_keep_original",
+        default=pd.get("dolby_ac3_keep_original", True),
+        help="With --dolby-ac3, replace the E-AC-3 original with the AC-3 "
+        "copy instead of keeping both.",
+    )
+    transcode_grp.add_argument(
+        "--transcode-max-rate",
+        type=int,
+        default=pd.get("transcode_max_sample_rate", 0),
+        dest="transcode_max_sample_rate",
+        metavar="HZ",
+        help="Cap the converted file's sample rate (e.g. 48000 or 44100). "
+        "Higher sources are resampled within their family (192k → 48k, "
+        "176.4k → 44.1k), with SoXR when ffmpeg has it. Applies even when "
+        "the download is already in the --transcode format. Default: no cap.",
+    )
+    transcode_grp.add_argument(
+        "--transcode-max-depth",
+        type=int,
+        choices=[16, 24],
+        default=pd.get("transcode_max_bit_depth", 0) or None,
+        dest="transcode_max_bit_depth",
+        metavar="BITS",
+        help="Cap a lossless conversion's bit depth to 16 or 24, with "
+        "TPDF dither (see --transcode-dither). Default: no cap.",
+    )
+    transcode_grp.add_argument(
+        "--transcode-dither",
+        choices=["tpdf", "tpdf_hp"],
+        default=pd.get("transcode_dither", "tpdf") or "tpdf",
+        dest="transcode_dither",
+        help="The dither added when --transcode-max-depth drops bits: tpdf "
+        "spreads the noise evenly across all frequencies; tpdf_hp (high-pass "
+        "TPDF) moves it to high frequencies where it is harder to hear. "
+        "Default: tpdf.",
     )
 
     # ── Quality Verification ────────────────────────────────────────────────
@@ -1062,7 +1190,8 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         choices=list(NOTIFY_KINDS),
         default=None,
         help="Send run results to a webhook, Discord, Telegram or ntfy. "
-        "Off unless given; nothing is built in.",
+        "Falls back to $MORNYE_NOTIFY (which also covers GUI and --web "
+        "downloads). Off unless one is given; nothing is built in.",
     )
     notify_grp.add_argument(
         "--notify-url",
@@ -1079,15 +1208,20 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         f"back to ${NOTIFY_TOKEN_ENV}.",
     )
     notify_grp.add_argument(
-        "--notify-chat-id", dest="notify_chat_id", default="", metavar="ID"
+        "--notify-chat-id",
+        dest="notify_chat_id",
+        default="",
+        metavar="ID",
+        help="Telegram chat id. Falls back to $MORNYE_NOTIFY_CHAT_ID.",
     )
     notify_grp.add_argument(
         "--notify-on",
         dest="notify_on",
         choices=list(NOTIFY_EVENTS),
-        default="summary",
+        default=None,
         help="'summary' (default) sends one message for the whole run; "
-        "'success'/'failure'/'both' send one per track.",
+        "'success'/'failure'/'both' send one per track. Falls back to "
+        "$MORNYE_NOTIFY_ON.",
     )
 
     output_grp = parser.add_argument_group("Output")
@@ -1148,6 +1282,43 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         "tries its providers in order/fallback on its own — this only "
         "controls how many tracks run at the same time. Use 1 for fully "
         "sequential downloads with no interleaved console output.",
+    )
+
+    rate_limit_grp = parser.add_argument_group("Rate limiting")
+    rate_limit_grp.add_argument(
+        "--metadata-delay-min",
+        type=float,
+        default=pd.get("metadata_delay_min_s", 0.0),
+        metavar="SECONDS",
+        help="Minimum random spacing between metadata requests (default: 0).",
+    )
+    rate_limit_grp.add_argument(
+        "--metadata-delay-max",
+        type=float,
+        default=pd.get("metadata_delay_max_s", 0.0),
+        metavar="SECONDS",
+        help="Maximum random spacing between metadata requests (default: 0).",
+    )
+    rate_limit_grp.add_argument(
+        "--provider-delay-min",
+        type=float,
+        default=pd.get("provider_delay_min_s", 0.0),
+        metavar="SECONDS",
+        help="Minimum random spacing between provider attempts (default: 0).",
+    )
+    rate_limit_grp.add_argument(
+        "--provider-delay-max",
+        type=float,
+        default=pd.get("provider_delay_max_s", 0.0),
+        metavar="SECONDS",
+        help="Maximum random spacing between provider attempts (default: 0).",
+    )
+    rate_limit_grp.add_argument(
+        "--auto-rate-limit-cooldown",
+        action=argparse.BooleanOptionalAction,
+        default=pd.get("auto_rate_limit_cooldown", True),
+        help="Pause all download requests after a 429; disable with "
+        "--no-auto-rate-limit-cooldown (default: enabled).",
     )
 
     # ── Timeout ──────────────────────────────────────────────────────────────
@@ -1419,7 +1590,9 @@ def _subscription_downloader(profile_defaults: dict, output_dir_override: str | 
             use_album_track_numbers=pd.get("use_album_track_numbers", False),
             use_artist_subfolders=pd.get("use_artist_subfolders", False),
             use_album_subfolders=pd.get("use_album_subfolders", False),
+            album_folder_year=pd.get("album_folder_year", False),
             create_playlist_subfolders=pd.get("create_playlist_subfolders", True),
+            library_scan_dirs=library_scan_dirs_from(pd.get("library_scan_dirs")),
             loop=None,
             quality=pd.get("quality", "LOSSLESS"),
             first_artist_only=pd.get("first_artist_only", False),
@@ -1442,8 +1615,7 @@ def _subscription_downloader(profile_defaults: dict, output_dir_override: str | 
             canvas_library_dir=pd.get("canvas_library_dir") or None,
             canvas_providers=pd.get("canvas_providers") or ["spotify", "paxsenix"],
             enrich_metadata=pd.get("enrich_metadata", True),
-            enrich_providers=pd.get("enrich_providers")
-            or ["deezer", "apple", "qobuz", "tidal"],
+            enrich_providers=pd.get("enrich_providers") or ["deezer", "apple"],
             qobuz_local_api_url=pd.get("qobuz_local_api_url"),
             tidal_custom_api=pd.get("tidal_custom_api"),
             track_max_retries=pd.get("track_max_retries", 0),
@@ -1455,7 +1627,17 @@ def _subscription_downloader(profile_defaults: dict, output_dir_override: str | 
             transcode_to=pd.get("transcode_to"),
             transcode_bitrate=pd.get("transcode_bitrate", "320k"),
             transcode_keep_original=pd.get("transcode_keep_original", False),
+            dolby_to_ac3=pd.get("dolby_to_ac3", True),
+            dolby_ac3_keep_original=pd.get("dolby_ac3_keep_original", True),
+            transcode_max_sample_rate=pd.get("transcode_max_sample_rate", 0),
+            transcode_max_bit_depth=pd.get("transcode_max_bit_depth", 0),
+            transcode_dither=pd.get("transcode_dither", "tpdf"),
             max_concurrent_downloads=pd.get("max_concurrent_downloads", 2),
+            metadata_delay_min_s=pd.get("metadata_delay_min_s", 0.0),
+            metadata_delay_max_s=pd.get("metadata_delay_max_s", 0.0),
+            provider_delay_min_s=pd.get("provider_delay_min_s", 0.0),
+            provider_delay_max_s=pd.get("provider_delay_max_s", 0.0),
+            auto_rate_limit_cooldown=pd.get("auto_rate_limit_cooldown", True),
             verify_hires=pd.get("verify_hires", False),
             redownload_fake_hires=pd.get("redownload_fake_hires", False),
         )
@@ -1606,6 +1788,88 @@ async def _resolve_csv_async(
     return resolution
 
 
+def _parse_ext_quality(values: list[str] | None) -> dict[str, str]:
+    """``["amazon=ac4", "tidal=LOSSLESS"]`` → ``{"amazon": "ac4", ...}``."""
+    choices: dict[str, str] = {}
+    for item in values or []:
+        service, sep, quality_id = str(item).partition("=")
+        if not sep or not service.strip() or not quality_id.strip():
+            print(
+                f"Ignoring --ext-quality {item!r}: expected SERVICE=ID",
+                file=sys.stderr,
+            )
+            continue
+        choices[service.strip().removeprefix("ext:")] = quality_id.strip()
+    return choices
+
+
+def _ext_settings_command(show: str | None, assignments: list[str]) -> int:
+    """``--ext-settings NAME`` lists an extension's settings and qualities;
+    ``--ext-set NAME.KEY=VALUE`` (repeatable) validates and saves them.
+
+    Returns the process exit code.
+    """
+    from .extensions.catalog import extension_id
+    from .extensions.manager import ExtensionManager
+
+    manager = ExtensionManager(auto_install_downloads=False)
+
+    updates: dict[str, dict[str, str]] = {}
+    for item in assignments:
+        target, sep, value = str(item).partition("=")
+        name, dot, key = target.partition(".")
+        if not sep or not dot or not name or not key:
+            print(
+                f"Error: --ext-set expects NAME.KEY=VALUE, got {item!r}",
+                file=sys.stderr,
+            )
+            return 2
+        updates.setdefault(extension_id(name, manager), {})[key] = value
+
+    for name, values in updates.items():
+        try:
+            manager.update_settings(name, values)
+        except ValueError as e:
+            print(f"Error ({name}): {e}", file=sys.stderr)
+            return 1
+        with contextlib.suppress(Exception):
+            from .core.extension_enrichment import close_extension_provider
+
+            close_extension_provider(name)
+        print(f"Saved settings for {name}: {', '.join(sorted(values))}")
+
+    if show is None:
+        return 0
+
+    ext = manager.get_installed(extension_id(show, manager))
+    if ext is None:
+        print(f"Error: extension '{show}' is not installed.", file=sys.stderr)
+        return 1
+    values = manager.load_settings(ext.name)
+    print(f"{ext.display_name or ext.name} ({ext.name} v{ext.version}, {ext.runtime})")
+    if not ext.settings_schema:
+        print("  No settings.")
+    for entry in ext.settings_schema:
+        if entry["type"] == "button":
+            print(f"  {entry['key']}  [action: {entry.get('action') or '-'}]")
+            continue
+        setting_value: Any = values.get(entry["key"], entry.get("default"))
+        if entry.get("secret") and setting_value:
+            setting_value = "(set)"
+        choices = ""
+        if entry["options"]:
+            choices = "  {" + ", ".join(o["value"] for o in entry["options"]) + "}"
+        print(f"  {entry['key']} = {setting_value!r}  ({entry['type']}){choices}")
+        if entry.get("description"):
+            print(f"      {entry['description']}")
+    if ext.quality_options:
+        print("Quality options (for --ext-quality):")
+        for option in ext.quality_options:
+            kind = f" [{option['kind']}]" if option.get("kind") else ""
+            print(f"  {option['id']}{kind} — {option.get('label') or ''}")
+    return 0
+
+
 async def _run_download_async(
     url: str | list[str],
     *,
@@ -1621,6 +1885,7 @@ async def _run_download_async(
     quality: str,
     first_artist_only: bool,
     artist_separator: str | None = None,
+    album_folder_year: bool = False,
     include_featuring: bool,
     log_level: int,
     output_path: str | None,
@@ -1639,6 +1904,11 @@ async def _run_download_async(
     transcode_to: str | None = None,
     transcode_bitrate: str = "320k",
     transcode_keep_original: bool = False,
+    dolby_to_ac3: bool = True,
+    dolby_ac3_keep_original: bool = True,
+    transcode_max_sample_rate: int = 0,
+    transcode_max_bit_depth: int = 0,
+    transcode_dither: str = "tpdf",
     playlist_urls: list[str] | None = None,
     csv_path: str | None = None,
     csv_min_score: float = 0.62,
@@ -1646,7 +1916,14 @@ async def _run_download_async(
     csv_delimiter: str | None = None,
     csv_unresolved: str | None = None,
     m3u_format: str = "m3u8",
+    library_scan_dirs: list[str] | None = None,
     max_concurrent_downloads: int = 2,
+    metadata_delay_min_s: float = 0.0,
+    metadata_delay_max_s: float = 0.0,
+    provider_delay_min_s: float = 0.0,
+    provider_delay_max_s: float = 0.0,
+    auto_rate_limit_cooldown: bool = True,
+    extension_quality: dict[str, str] | None = None,
     verify_hires: bool = False,
     redownload_fake_hires: bool = False,
     save_lrc: bool = False,
@@ -1744,15 +2021,15 @@ async def _run_download_async(
             )
         from .core.network_destinations import (
             DESTINATIONS,
-            SMBBackend,
+            create_backend,
             create_staging_directory,
         )
 
         profile = DESTINATIONS.get(smb_destination_id)
         if profile is None:
-            raise SystemExit("The selected SMB destination was not found.")
+            raise SystemExit("The selected network destination was not found.")
         password = DESTINATIONS.credentials(profile)
-        smb_backend = SMBBackend(profile, profile.username, password)
+        smb_backend = create_backend(profile, profile.username, password)
         smb_backend.test_connection()
         smb_staging_dir = create_staging_directory()
         output_dir = str(smb_staging_dir)
@@ -1775,8 +2052,11 @@ async def _run_download_async(
         use_artist_subfolders=use_artist_subfolders,
         allow_fallback=allow_fallback,
         use_album_subfolders=use_album_subfolders,
+        album_folder_year=album_folder_year,
         create_playlist_subfolders=create_playlist_subfolders,
+        library_scan_dirs=library_scan_dirs_from(library_scan_dirs),
         quality=quality,
+        extension_quality=dict(extension_quality or {}),
         first_artist_only=first_artist_only,
         artist_separator=artist_separator,
         output_path=output_path,
@@ -1796,7 +2076,17 @@ async def _run_download_async(
         transcode_to=transcode_to,
         transcode_bitrate=transcode_bitrate,
         transcode_keep_original=transcode_keep_original,
+        dolby_to_ac3=dolby_to_ac3,
+        dolby_ac3_keep_original=dolby_ac3_keep_original,
+        transcode_max_sample_rate=transcode_max_sample_rate,
+        transcode_max_bit_depth=transcode_max_bit_depth,
+        transcode_dither=transcode_dither,
         max_concurrent_downloads=max(1, max_concurrent_downloads),
+        metadata_delay_min_s=metadata_delay_min_s,
+        metadata_delay_max_s=metadata_delay_max_s,
+        provider_delay_min_s=provider_delay_min_s,
+        provider_delay_max_s=provider_delay_max_s,
+        auto_rate_limit_cooldown=auto_rate_limit_cooldown,
         verify_hires=verify_hires,
         redownload_fake_hires=redownload_fake_hires,
         save_lrc=save_lrc,
@@ -1858,8 +2148,12 @@ async def _run_download_async(
                 adapter = _legacy_adapter(opts)
                 await adapter.run_async(url, loop_minutes=loop)
             else:
+                from .application.metadata_service import MetadataService
+
                 service = DownloadService(
-                    provider_executor=LegacyDownloadAdapter.from_options(opts)
+                    provider_executor=LegacyDownloadAdapter.from_options(opts),
+                    # Real metadata, not the compatibility stub (see app.py).
+                    metadata_service=MetadataService(compatibility_fallback=False),
                 )
                 await service.download(
                     DownloadRequest(
@@ -1868,14 +2162,16 @@ async def _run_download_async(
                     )
                 )
         if smb_backend is not None and smb_staging_dir is not None:
-            logger.info("Delivering completed files to the selected SMB destination.")
+            logger.info(
+                "Delivering completed files to the selected network destination."
+            )
             staged_files = sorted(
                 path for path in smb_staging_dir.rglob("*") if path.is_file()
             )
             remote_paths = smb_backend.upload_tree(
                 smb_staging_dir,
                 progress=lambda name, sent, total: logger.info(
-                    "SMB transfer %s: %d/%d bytes", name, sent, total
+                    "Network transfer %s: %d/%d bytes", name, sent, total
                 ),
             )
             remote_by_local = dict(zip(staged_files, remote_paths, strict=True))
@@ -1893,7 +2189,7 @@ async def _run_download_async(
                         from .core.network_destinations import DestinationError
 
                         raise DestinationError(
-                            "A completed file was not found in SMB staging; "
+                            "A completed file was not found in network staging; "
                             "the staged files were retained."
                         )
                     result.file_path = remote_path
@@ -1924,11 +2220,11 @@ async def _run_download_async(
             import shutil
 
             shutil.rmtree(smb_staging_dir)
-            logger.info("SMB delivery completed and verified.")
+            logger.info("Network delivery completed and verified.")
     except KeyboardInterrupt:
         if smb_staging_dir is not None and smb_staging_dir.exists():
             logger.warning(
-                "SMB transfer was interrupted; staged files remain at %s",
+                "Network transfer was interrupted; staged files remain at %s",
                 smb_staging_dir,
             )
     except Exception as e:
@@ -1981,7 +2277,12 @@ def _split_positionals(args: argparse.Namespace) -> tuple[list[str], str | None]
     return playlists, args.output_dir or args.url
 
 
-async def run_download_from_cfg(cfg: dict, log_level: int) -> None:
+async def run_download_from_cfg(
+    cfg: dict,
+    log_level: int,
+    *,
+    finish_event: threading.Event | None = None,
+) -> None:
     """Runs one guided-mode configuration, `--loop`/`--watch` included.
 
     The single place a `cfg` dict becomes a download. Both guided frontends
@@ -2007,7 +2308,9 @@ async def run_download_from_cfg(cfg: dict, log_level: int) -> None:
             use_album_track_numbers=cfg.get("use_album_track_numbers", False),
             use_artist_subfolders=cfg.get("use_artist_subfolders", False),
             use_album_subfolders=cfg.get("use_album_subfolders", False),
+            album_folder_year=cfg.get("album_folder_year", False),
             create_playlist_subfolders=cfg.get("create_playlist_subfolders", True),
+            library_scan_dirs=library_scan_dirs_from(cfg.get("library_scan_dirs")),
             quality=cfg.get("quality", "LOSSLESS"),
             first_artist_only=cfg.get("first_artist_only", False),
             artist_separator=cfg.get("artist_separator"),
@@ -2027,8 +2330,7 @@ async def run_download_from_cfg(cfg: dict, log_level: int) -> None:
             canvas_library_dir=cfg.get("canvas_library_dir") or None,
             canvas_providers=cfg.get("canvas_providers") or ["spotify", "paxsenix"],
             enrich_metadata=cfg.get("enrich_metadata", True),
-            enrich_providers=cfg.get("enrich_providers")
-            or ["deezer", "apple", "qobuz", "tidal"],
+            enrich_providers=cfg.get("enrich_providers") or ["deezer", "apple"],
             qobuz_local_api_url=cfg.get("qobuz_local_api_url"),
             tidal_custom_api=cfg.get("tidal_custom_api") or None,
             track_max_retries=cfg.get("track_max_retries", 0),
@@ -2037,10 +2339,22 @@ async def run_download_from_cfg(cfg: dict, log_level: int) -> None:
             resume=cfg.get("resume", True),
             post_download_hooks=cfg.get("post_download_hooks", []),
             timeout_s=cfg.get("timeout_s"),
+            finish_event=finish_event,
             transcode_to=cfg.get("transcode_to"),
             transcode_bitrate=cfg.get("transcode_bitrate", "320k"),
             transcode_keep_original=cfg.get("transcode_keep_original", False),
+            dolby_to_ac3=cfg.get("dolby_to_ac3", True),
+            dolby_ac3_keep_original=cfg.get("dolby_ac3_keep_original", True),
+            transcode_max_sample_rate=cfg.get("transcode_max_sample_rate", 0),
+            transcode_max_bit_depth=cfg.get("transcode_max_bit_depth", 0),
+            transcode_dither=cfg.get("transcode_dither", "tpdf"),
             max_concurrent_downloads=cfg.get("max_concurrent_downloads", 2),
+            metadata_delay_min_s=cfg.get("metadata_delay_min_s", 0.0),
+            metadata_delay_max_s=cfg.get("metadata_delay_max_s", 0.0),
+            provider_delay_min_s=cfg.get("provider_delay_min_s", 0.0),
+            provider_delay_max_s=cfg.get("provider_delay_max_s", 0.0),
+            auto_rate_limit_cooldown=cfg.get("auto_rate_limit_cooldown", True),
+            extension_quality=dict(cfg.get("extension_quality") or {}),
             verify_hires=cfg.get("verify_hires", False),
             redownload_fake_hires=cfg.get("redownload_fake_hires", False),
         )
@@ -2055,6 +2369,725 @@ async def run_download_from_cfg(cfg: dict, log_level: int) -> None:
 
     if cfg.get("watch"):
         await watch_forever(_run_once, cfg["watch"])
+
+
+def _cli_gui() -> None:
+    """The --gui command, as amain runs it (split out of amain, M2)."""
+    from .app import run_gui
+
+    run_gui()
+
+
+async def _cli_tui() -> None:
+    """The --tui, --interactive command, as amain runs it (split out of amain, M2)."""
+    from .core.ffmpeg_check import print_ffmpeg_warning
+    from .core.node_check import print_node_warning
+
+    if "--interactive" in sys.argv and "--tui" not in sys.argv:
+        # A warning rather than a silent redirect: the two are not the
+        # same shape, and somebody driving the wizard from a script
+        # deserves to be told before the screen changes under them.
+        warnings.warn(
+            "--interactive is deprecated and now opens --tui, the "
+            "terminal UI. It will be removed in a future release; use "
+            "--tui, or the command line for a scripted run.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        print(
+            "--interactive now opens the terminal UI (--tui). "
+            "For a scripted or piped run, use the command line instead: "
+            "mornye --help",
+            file=sys.stderr,
+        )
+
+    print_ffmpeg_warning()
+    print_node_warning()
+
+    from .tui.app import run_tui_async
+
+    await run_tui_async(min_trust_tier=_early_min_trust_from_argv())
+    return
+
+
+async def _cli_web() -> None:
+    """The --web command, as amain runs it (split out of amain, M2)."""
+    # --host/--port need the parsed args (argparse), not a raw sys.argv
+    # scan like the flags above, since they take a value.
+    # allow_abbrev=False is load-bearing, not tidiness: argparse expands
+    # unambiguous prefixes by default, and `--web` — the flag that got us
+    # into this branch and is therefore always present — is a prefix of
+    # both --web-token and --web-multiuser. With abbreviation on, argparse
+    # calls that ambiguous and exits(2), so plain `mornye --web` could
+    # never start the server at all.
+    web_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    web_parser.add_argument("--host", default="127.0.0.1")
+    web_parser.add_argument("--port", type=int, default=8000)
+    web_parser.add_argument("--web-token", dest="token", default=None)
+    web_parser.add_argument("--web-multiuser", dest="multiuser", action="store_true")
+    web_args, _ = web_parser.parse_known_args(sys.argv[1:])
+
+    try:
+        from .webapp import resolve_web_token
+        from .webapp import run_async as run_web
+    except ImportError as exc:
+        # webapp.py imports FastAPI at module level. FastAPI and uvicorn
+        # are base dependencies now — they used to sit in a `web` extra,
+        # which meant `pip install Mornye && mornye --web` died on
+        # an ImportError — so reaching here means a broken environment
+        # rather than a missing extra. Say so instead of handing over a
+        # bare traceback.
+        print(
+            f"--web could not import its server dependencies ({exc}).\n"
+            "FastAPI and uvicorn ship with Mornye, so this environment "
+            "looks incomplete. Try:\n"
+            "    pip install --force-reinstall fastapi 'uvicorn[standard]'",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+
+    await run_web(
+        host=web_args.host,
+        port=web_args.port,
+        token=resolve_web_token(web_args.token),
+        multiuser=web_args.multiuser,
+    )
+
+
+def _cli_web_user_add() -> None:
+    """The --web-user-add command, as amain runs it (split out of amain, M2)."""
+    user_parser = argparse.ArgumentParser(add_help=False)
+    user_parser.add_argument(
+        "--web-user-add", dest="creds", nargs=2, metavar=("USERNAME", "PASSWORD")
+    )
+    user_parser.add_argument(
+        "--role",
+        choices=list(WEB_USER_ROLES),
+        default="user",
+        help="'admin' may see instance-wide metrics and manage other "
+        "accounts' quotas; 'user' (default) may not.",
+    )
+    user_parser.add_argument(
+        "--daily-tracks",
+        type=int,
+        default=0,
+        help="Tracks this account may download per rolling 24h. "
+        "0 (default) is unlimited.",
+    )
+    user_parser.add_argument(
+        "--daily-mb",
+        type=int,
+        default=0,
+        help="Megabytes per rolling 24h. 0 (default) is unlimited.",
+    )
+    user_args, _ = user_parser.parse_known_args(sys.argv[1:])
+
+    from .core.web_users import WebUserError, create_user
+
+    try:
+        create_user(
+            *user_args.creds,
+            role=user_args.role,
+            daily_track_quota=user_args.daily_tracks,
+            daily_byte_quota=user_args.daily_mb * 1024 * 1024,
+        )
+    except WebUserError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Web user '{user_args.creds[0]}' created ({user_args.role}).")
+    return
+
+
+def _cli_web_user_quota() -> None:
+    """The --web-user-quota command, as amain runs it (split out of amain, M2)."""
+    quota_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    quota_parser.add_argument("--web-user-quota", dest="username", metavar="USERNAME")
+    quota_parser.add_argument("--daily-tracks", type=int, default=None)
+    quota_parser.add_argument("--daily-mb", type=int, default=None)
+    quota_args, _ = quota_parser.parse_known_args(sys.argv[1:])
+
+    from .core.web_users import quota_usage, set_quota
+
+    updated = set_quota(
+        quota_args.username,
+        daily_track_quota=quota_args.daily_tracks,
+        daily_byte_quota=(
+            None if quota_args.daily_mb is None else quota_args.daily_mb * 1024 * 1024
+        ),
+    )
+    if not updated:
+        print(f"No web user named '{quota_args.username}'.", file=sys.stderr)
+        sys.exit(1)
+    usage = quota_usage(quota_args.username)
+    print(
+        f"{quota_args.username}: "
+        f"{usage['tracks_used']}/{usage['tracks_limit'] or '∞'} tracks, "
+        f"{usage['bytes_used'] // (1024 * 1024)}/"
+        f"{(usage['bytes_limit'] // (1024 * 1024)) if usage['bytes_limit'] else '∞'}"
+        f" MB in the last {int(usage['window_hours'])}h."
+    )
+
+
+def _cli_web_user_role() -> None:
+    """The --web-user-role command, as amain runs it (split out of amain, M2)."""
+    role_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    role_parser.add_argument(
+        "--web-user-role",
+        dest="pair",
+        nargs=2,
+        metavar=("USERNAME", "ROLE"),
+    )
+    role_args, _ = role_parser.parse_known_args(sys.argv[1:])
+
+    from .core.web_users import WebUserError, set_role
+
+    try:
+        updated = set_role(*role_args.pair)
+    except WebUserError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(
+        f"'{role_args.pair[0]}' is now {role_args.pair[1]}."
+        if updated
+        else f"No web user named '{role_args.pair[0]}'."
+    )
+    return
+
+
+def _cli_web_user_remove() -> None:
+    """The --web-user-remove command, as amain runs it (split out of amain, M2)."""
+    user_rm_parser = argparse.ArgumentParser(add_help=False)
+    user_rm_parser.add_argument(
+        "--web-user-remove", dest="username", metavar="USERNAME"
+    )
+    user_rm_args, _ = user_rm_parser.parse_known_args(sys.argv[1:])
+
+    from .core.web_users import delete_user
+
+    found = delete_user(user_rm_args.username)
+    print(
+        f"Web user '{user_rm_args.username}' removed."
+        if found
+        else f"No web user named '{user_rm_args.username}'."
+    )
+
+
+async def _cli_stats() -> None:
+    """The --stats command, as amain runs it (split out of amain, M2)."""
+    from .core import stats
+
+    # allow_abbrev=False: "--stats" is a prefix of every other flag in
+    # this group, and argparse would rather exit(2) than guess.
+    stats_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    stats_parser.add_argument("--stats", action="store_true")
+    stats_parser.add_argument(
+        "--stats-year", dest="year", type=int, default=None, metavar="YYYY"
+    )
+    stats_parser.add_argument(
+        "--stats-days", dest="days", type=int, default=None, metavar="N"
+    )
+    stats_parser.add_argument(
+        "--stats-user", dest="owner", default=None, metavar="USERNAME"
+    )
+    stats_parser.add_argument(
+        "--stats-top", dest="top", type=int, default=stats.DEFAULT_TOP
+    )
+    stats_parser.add_argument("--json", dest="as_json", action="store_true")
+    stats_args, _ = stats_parser.parse_known_args(sys.argv[1:])
+
+    window = stats.parse_window(year=stats_args.year, days=stats_args.days)
+    document = await asyncio.to_thread(
+        stats.wrapped,
+        owner=stats_args.owner,
+        window=window,
+        top=max(1, stats_args.top),
+    )
+    print(
+        json.dumps(document, indent=2)
+        if stats_args.as_json
+        else stats.format_wrapped(document)
+    )
+    return
+
+
+def _cli_cache_stats() -> None:
+    """The --cache-stats command, as amain runs it (split out of amain, M2)."""
+    from .core import cache_admin
+
+    cache_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    cache_parser.add_argument("--cache-stats", action="store_true")
+    cache_parser.add_argument("--cache-prune", action="store_true")
+    cache_parser.add_argument("--cache-clear", action="store_true")
+    cache_parser.add_argument(
+        "--cache-max-age-days",
+        type=float,
+        default=cache_admin.DEFAULT_MAX_AGE_S / 86400,
+    )
+    cache_parser.add_argument("--dry-run", action="store_true")
+    cache_parser.add_argument("--json", dest="as_json", action="store_true")
+    cache_args, _ = cache_parser.parse_known_args(sys.argv[1:])
+
+    if cache_args.cache_clear:
+        result = cache_admin.clear(dry_run=cache_args.dry_run)
+        if cache_args.as_json:
+            print(cache_admin.to_json(result))
+        else:
+            verb = "Would remove" if result["dry_run"] else "Removed"
+            items = ", ".join(result["removed"]) or "nothing"
+            print(f"{verb}: {items}")
+            print(f"Freed: {cache_admin.human_bytes(result['freed_bytes'])}")
+            if result["preserved"]:
+                print(f"Kept (configuration): {', '.join(result['preserved'])}")
+    elif cache_args.cache_prune:
+        # --cache-max-age-days is a float, so argparse happily accepts
+        # -1, nan and inf; prune() rejects them rather than silently
+        # deleting everything or nothing. A bad flag value is a usage
+        # error, so report it the way argparse reports every other one
+        # (message on stderr, exit 2) instead of a traceback.
+        try:
+            result = cache_admin.prune(
+                max_age_s=cache_args.cache_max_age_days * 86400,
+                dry_run=cache_args.dry_run,
+            )
+        except ValueError as exc:
+            cache_parser.error(str(exc))
+        if cache_args.as_json:
+            print(cache_admin.to_json(result))
+        else:
+            verb = "Would remove" if result["dry_run"] else "Removed"
+            print(
+                f"{verb} {result['removed_files']} cached response(s), "
+                f"{cache_admin.human_bytes(result['freed_bytes'])}"
+            )
+    else:
+        data = cache_admin.stats()
+        print(
+            cache_admin.to_json(data)
+            if cache_args.as_json
+            else cache_admin.format_stats(data)
+        )
+
+
+def _cli_web_user_list() -> None:
+    """The --web-user-list command, as amain runs it (split out of amain, M2)."""
+    from .core.web_users import list_users
+
+    users = list_users()
+    if not users:
+        print("No web users configured.")
+        return
+    for user in users:
+        tracks = user["daily_track_quota"] or "∞"
+        size = (
+            f"{user['daily_byte_quota'] // (1024 * 1024)} MB"
+            if user["daily_byte_quota"]
+            else "∞"
+        )
+        print(f"{user['username']}  [{user['role']}]  {tracks} tracks/day, {size}/day")
+    return
+
+
+def _cli_signed_sessions() -> None:
+    """The  command, as amain runs it (split out of amain, M2)."""
+    # allow_abbrev=False: otherwise a bare --signed-sessions is an
+    # "ambiguous option" between the other two.
+    # --signed-sessions is declared too, so a malformed "--signed-sessions=x"
+    # errors out instead of silently listing.
+    ss_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    ss_parser.add_argument("--signed-sessions", action="store_true")
+    ss_parser.add_argument("--signed-sessions-clear", default=None)
+    ss_parser.add_argument("--signed-sessions-prune", action="store_true")
+    ss_args, _ = ss_parser.parse_known_args(sys.argv[1:])
+
+    from .core import signed_session_status as sss
+
+    if ss_args.signed_sessions_clear is not None:
+        if not sss.clear_signed_session(ss_args.signed_sessions_clear):
+            print(f"No signed session with key '{ss_args.signed_sessions_clear}'.")
+            sys.exit(1)
+        print(f"Cleared {ss_args.signed_sessions_clear}.")
+    if ss_args.signed_sessions_prune:
+        removed = sss.prune_orphaned_sessions()
+        print(
+            f"Removed {len(removed)} orphaned session file(s)"
+            + (": " + ", ".join(removed) if removed else ".")
+        )
+    if ss_args.signed_sessions_clear is not None or ss_args.signed_sessions_prune:
+        print()
+    sss.print_signed_sessions_report(sss.list_signed_sessions())
+
+
+async def _cli_health_check() -> None:
+    """The --health-check command, as amain runs it (split out of amain, M2)."""
+    # --lyrics-providers narrows which servers get probed, same as for
+    # --host/--port above: needs the parsed value, not a raw sys.argv scan.
+    hc_parser = argparse.ArgumentParser(add_help=False)
+    hc_parser.add_argument("--lyrics-providers", nargs="+", default=None)
+    hc_args, _ = hc_parser.parse_known_args(sys.argv[1:])
+
+    from .core.health_check import (
+        print_extension_health_report,
+        print_health_report,
+        run_extension_health_check,
+        run_health_check,
+    )
+
+    # The extensions' own checks first: they are what downloads need.
+    extension_rows = await run_extension_health_check()
+    if extension_rows:
+        print("Extensions:")
+        print_extension_health_report(extension_rows)
+        print("Lyrics:")
+    results = await run_health_check(hc_args.lyrics_providers)
+    print_health_report(results)
+    if not all(r.ok for r in results) or not all(row["ok"] for row in extension_rows):
+        sys.exit(1)
+    return
+
+
+def _cli_ext_settings() -> None:
+    """The --ext-settings, --ext-set command, as amain runs it (split out of amain, M2)."""
+    settings_parser = argparse.ArgumentParser(add_help=False)
+    settings_parser.add_argument("--ext-settings", dest="show", default=None)
+    settings_parser.add_argument(
+        "--ext-set", dest="assignments", action="append", default=[]
+    )
+    settings_args, _ = settings_parser.parse_known_args(sys.argv[1:])
+    sys.exit(_ext_settings_command(settings_args.show, settings_args.assignments))
+
+
+def _cli_ext_scaffold() -> None:
+    """The --ext-scaffold command, as amain runs it (split out of amain, M2)."""
+    scaffold_parser = argparse.ArgumentParser(add_help=False)
+    scaffold_parser.add_argument("--ext-scaffold", dest="name", required=True)
+    scaffold_parser.add_argument(
+        "--runtime", choices=["python", "javascript"], default="python"
+    )
+    scaffold_parser.add_argument("--output-dir", default=None)
+    scaffold_args, _ = scaffold_parser.parse_known_args(sys.argv[1:])
+
+    from .tools.ext_scaffold import scaffold_extension
+
+    try:
+        target = scaffold_extension(
+            scaffold_args.name,
+            runtime=scaffold_args.runtime,
+            output_dir=scaffold_args.output_dir,
+        )
+    except (ValueError, FileExistsError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Created {scaffold_args.runtime} extension skeleton at: {target}")
+    print(f"Next: see {target / 'README.md'}")
+
+
+def _cli_ext_dry_run() -> None:
+    """The --ext-dry-run command, as amain runs it (split out of amain, M2)."""
+    dryrun_parser = argparse.ArgumentParser(add_help=False)
+    dryrun_parser.add_argument("--ext-dry-run", dest="path", required=True)
+    dryrun_args, _ = dryrun_parser.parse_known_args(sys.argv[1:])
+
+    from .tools.ext_dryrun import dry_run
+
+    report = dry_run(dryrun_args.path)
+    print(report.summary())
+    if not report.passed:
+        sys.exit(1)
+    return
+
+
+def _cli_trust_key_add() -> None:
+    """The --trust-key-add command, as amain runs it (split out of amain, M2)."""
+    trust_parser = argparse.ArgumentParser(add_help=False)
+    trust_parser.add_argument(
+        "--trust-key-add", dest="key", nargs=2, metavar=("NAME", "PUBLIC_KEY_B64")
+    )
+    trust_args, _ = trust_parser.parse_known_args(sys.argv[1:])
+
+    from .extensions.trust import TrustKeyError, add_trusted_key
+
+    try:
+        add_trusted_key(*trust_args.key)
+    except TrustKeyError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Trusted key '{trust_args.key[0]}' added.")
+
+
+def _cli_trust_key_remove() -> None:
+    """The --trust-key-remove command, as amain runs it (split out of amain, M2)."""
+    trust_rm_parser = argparse.ArgumentParser(add_help=False)
+    trust_rm_parser.add_argument("--trust-key-remove", dest="name", metavar="NAME")
+    trust_rm_args, _ = trust_rm_parser.parse_known_args(sys.argv[1:])
+
+    from .extensions.trust import remove_trusted_key
+
+    found = remove_trusted_key(trust_rm_args.name)
+    print(
+        f"Trusted key '{trust_rm_args.name}' removed."
+        if found
+        else f"No trusted key named '{trust_rm_args.name}'."
+    )
+    return
+
+
+def _cli_trust_key_list() -> None:
+    """The --trust-key-list command, as amain runs it (split out of amain, M2)."""
+    # Names only, by construction: signer_names() never returns key
+    # material, so this listing cannot print any. Read trusted_keys.json
+    # directly if you need the public key bytes.
+    #
+    # Labelled `signer-N` rather than `key-N` because what is on the line
+    # is the label you chose when adding the key, not the key.
+    from .extensions.trust import signer_names
+
+    names = signer_names()
+    if not names:
+        print("No trusted keys configured.")
+    for idx, name in enumerate(names, start=1):
+        print(f"signer-{idx}: {name or '(unnamed)'}")
+
+
+async def _cli_split_cue() -> None:
+    """The --split-cue command, as amain runs it (split out of amain, M2)."""
+    # Single-file album + .cue → one file per track (core/cue_split.py).
+    # The source is never modified; existing outputs are kept unless
+    # --cue-overwrite is given.
+    cue_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    cue_parser.add_argument("--split-cue", dest="path", required=True)
+    cue_parser.add_argument("--cue-output", dest="output_dir", default=None)
+    cue_parser.add_argument(
+        "--cue-format", dest="fmt", default="flac", choices=["flac", "alac", "wav"]
+    )
+    cue_parser.add_argument("--cue-encoding", dest="encoding", default=None)
+    cue_parser.add_argument("--cue-overwrite", dest="overwrite", action="store_true")
+    cue_parser.add_argument("--cue-dry-run", dest="dry_run", action="store_true")
+    cue_parser.add_argument("--no-recursive", dest="recursive", action="store_false")
+    cue_parser.add_argument("--json", dest="as_json", action="store_true")
+    cue_args, _ = cue_parser.parse_known_args(sys.argv[1:])
+
+    from .tools.cue_split_cli import run_async as run_cue_split_async
+
+    sys.exit(
+        await run_cue_split_async(
+            cue_args.path,
+            output_dir=cue_args.output_dir,
+            fmt=cue_args.fmt,
+            encoding=cue_args.encoding,
+            overwrite=cue_args.overwrite,
+            dry_run=cue_args.dry_run,
+            recursive=cue_args.recursive,
+            as_json=cue_args.as_json,
+        )
+    )
+
+
+def _cli_dedup_restore() -> None:
+    """The --dedup-restore command, as amain runs it (split out of amain, M2)."""
+    restore_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    restore_parser.add_argument("--dedup-restore", dest="manifest", required=True)
+    restore_parser.add_argument("--json", dest="as_json", action="store_true")
+    restore_parser.add_argument("--verbose", "-v", action="store_true")
+    restore_args, _ = restore_parser.parse_known_args(sys.argv[1:])
+
+    from .tools.library_dedup_cli import run_restore
+
+    run_restore(
+        restore_args.manifest,
+        as_json=restore_args.as_json,
+        verbose=restore_args.verbose,
+    )
+
+
+def _cli_dedup_library() -> None:
+    """The --dedup-library, --dedup-from-db command, as amain runs it (split out of amain, M2)."""
+    # allow_abbrev=False for the same reason the upgrade block below
+    # needs it: `--dedup-library` is a prefix of `--dedup-library-…`
+    # were one ever added, and an ambiguous flag exits(2) instead of
+    # running.
+    dd_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    # Not required: --dedup-from-db carries the library's identity in
+    # the database itself, so a resolution run needs no folder.
+    dd_parser.add_argument("--dedup-library", dest="path", default="")
+    dd_parser.add_argument(
+        "--dedup-match",
+        dest="match",
+        choices=("isrc", "tags", "both"),
+        default="both",
+        help="Which signal decides that two files are one recording "
+        "(default: both — ISRC first, artist/title+duration for the rest).",
+    )
+    dd_parser.add_argument(
+        "--dedup-tolerance", dest="tolerance", type=float, default=4.0
+    )
+    dd_parser.add_argument(
+        "--dedup-keep-version-noise",
+        dest="keep_version_noise",
+        action="store_true",
+        help="Treat '(2011 Remaster)' as part of the title, so a "
+        "remaster is not a duplicate of the original.",
+    )
+    dd_parser.add_argument(
+        "--dedup-verify",
+        dest="verify",
+        action="store_true",
+        help="Confirm each group against the audio with Chromaprint "
+        "before offering it. Needs the fpcalc binary (Chromaprint).",
+    )
+    dd_parser.add_argument(
+        "--dedup-threshold", dest="threshold", type=float, default=0.95
+    )
+    dd_parser.add_argument("--dedup-no-cache", dest="use_cache", action="store_false")
+    dd_parser.add_argument(
+        "--dedup-apply",
+        dest="apply",
+        action="store_true",
+        help="Actually resolve them. Without it the command only reports "
+        "(a scan is safe; removing files is not).",
+    )
+    dd_parser.add_argument(
+        "--dedup-delete",
+        dest="delete",
+        action="store_true",
+        help="With --dedup-apply, unlink instead of quarantining. Not undoable.",
+    )
+    dd_parser.add_argument("--dedup-trash", dest="trash_dir", default=None)
+    dd_parser.add_argument("--dedup-limit", dest="limit", type=int, default=None)
+    dd_parser.add_argument(
+        "--dedup-db",
+        dest="db_path",
+        default=None,
+        metavar="FILE.db",
+        help="Also write the scan to a SQLite database: one row per "
+        "file, duplicate groups on top of it.",
+    )
+    dd_parser.add_argument(
+        "--dedup-from-db",
+        dest="from_db",
+        default=None,
+        metavar="FILE.db",
+        help="Skip the scan and read the report back from a database a "
+        "previous run wrote.",
+    )
+    dd_parser.add_argument("--no-recursive", dest="recursive", action="store_false")
+    dd_parser.add_argument("--json", dest="as_json", action="store_true")
+    dd_parser.add_argument("--verbose", "-v", action="store_true")
+    dd_args, _ = dd_parser.parse_known_args(sys.argv[1:])
+
+    from .tools.library_dedup_cli import run as run_dedup
+
+    if not dd_args.path and not dd_args.from_db:
+        print(
+            "Error: --dedup-library needs a folder, or --dedup-from-db a "
+            "database a previous run wrote.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    run_dedup(
+        dd_args.path,
+        recursive=dd_args.recursive,
+        match=dd_args.match,
+        duration_tolerance_s=dd_args.tolerance,
+        keep_version_noise=dd_args.keep_version_noise,
+        verify=dd_args.verify,
+        threshold=dd_args.threshold,
+        use_cache=dd_args.use_cache,
+        apply=dd_args.apply,
+        delete=dd_args.delete,
+        trash_dir=dd_args.trash_dir,
+        limit=dd_args.limit,
+        db_path=dd_args.db_path,
+        from_db=dd_args.from_db,
+        as_json=dd_args.as_json,
+        verbose=dd_args.verbose,
+    )
+    return
+
+
+async def _cli_upgrade_library() -> None:
+    """The --upgrade-library command, as amain runs it (split out of amain, M2)."""
+    # allow_abbrev=False: `--upgrade-library` is a prefix of
+    # `--upgrade-library-target`, and argparse would call a bare
+    # `--upgrade-library` ambiguous and exit(2).
+    up_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    up_parser.add_argument("--upgrade-library", dest="path", required=True)
+    up_parser.add_argument(
+        "--upgrade-target",
+        dest="target",
+        default="LOSSLESS",
+        help="Quality to bring the library up to (default: LOSSLESS). "
+        "Anything normalize_quality() understands: LOSSLESS, HI_RES, …",
+    )
+    up_parser.add_argument(
+        "--upgrade-verify-hires",
+        dest="verify",
+        action="store_true",
+        help="Also reclassify files that declare Hi-Res but whose audio "
+        "stops at CD range. Needs the 'hires' extra, and decodes ~30s per "
+        "file — slow on a large library.",
+    )
+    up_parser.add_argument(
+        "--upgrade-download",
+        dest="download",
+        action="store_true",
+        help="Actually re-download what was found. Without this the "
+        "command only reports (a scan is safe; a re-download is not).",
+    )
+    up_parser.add_argument("--upgrade-limit", dest="limit", type=int, default=None)
+    up_parser.add_argument("--no-recursive", dest="recursive", action="store_false")
+    up_parser.add_argument("--verbose", "-v", action="store_true")
+    up_parser.add_argument("--json", dest="as_json", action="store_true")
+    up_parser.add_argument("--profile", dest="profile", default=None)
+    up_parser.add_argument("--output-dir", dest="output_dir", default=None)
+    up_args, _ = up_parser.parse_known_args(sys.argv[1:])
+
+    from .tools.library_upgrade_cli import run as run_upgrade_scan
+    from .tools.library_upgrade_cli import run_and_upgrade_async
+
+    if not up_args.download:
+        run_upgrade_scan(
+            up_args.path,
+            up_args.target,
+            recursive=up_args.recursive,
+            verify_hires=up_args.verify,
+            as_json=up_args.as_json,
+            verbose=up_args.verbose,
+        )
+        return
+
+    upgrade_profile_defaults = (
+        await _load_profile_into_defaults(up_args.profile) if up_args.profile else {}
+    ) or load_config()
+    # The upgraded file goes back where the library already is unless
+    # told otherwise, which is what makes this an *upgrade* rather than a
+    # second copy somewhere else.
+    destination = (
+        up_args.output_dir or upgrade_profile_defaults.get("output_dir") or up_args.path
+    )
+    downloader = _subscription_downloader(
+        {**upgrade_profile_defaults, "quality": up_args.target}, destination
+    )
+
+    async def _download(url: str) -> None:
+        await downloader(url, destination)
+
+    await run_and_upgrade_async(
+        up_args.path,
+        up_args.target,
+        _download,
+        recursive=up_args.recursive,
+        verify_hires=up_args.verify,
+        limit=up_args.limit,
+        as_json=up_args.as_json,
+        verbose=up_args.verbose,
+    )
+
+
+async def _cli_subscribe_reset() -> None:
+    """The --subscribe-reset command, as amain runs it (split out of amain, M2)."""
+    await _handle_subscriptions()
+    return
 
 
 async def amain() -> None:
@@ -2093,311 +3126,45 @@ async def amain() -> None:
             pass
 
     if "--gui" in sys.argv:
-        from .app import run_gui
-
-        run_gui()
+        _cli_gui()
         return
 
     if _argv_has("--tui", "--interactive"):
-        if "--interactive" in sys.argv and "--tui" not in sys.argv:
-            # A warning rather than a silent redirect: the two are not the
-            # same shape, and somebody driving the wizard from a script
-            # deserves to be told before the screen changes under them.
-            warnings.warn(
-                "--interactive is deprecated and now opens --tui, the "
-                "terminal UI. It will be removed in a future release; use "
-                "--tui, or the command line for a scripted run.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            print(
-                "--interactive now opens the terminal UI (--tui). "
-                "For a scripted or piped run, use the command line instead: "
-                "mornye --help",
-                file=sys.stderr,
-            )
-
-        print_ffmpeg_warning()
-        print_node_warning()
-
-        from .tui.app import run_tui_async
-
-        await run_tui_async(min_trust_tier=_early_min_trust_from_argv())
+        await _cli_tui()
         return
 
     if "--web" in sys.argv:
-        # --host/--port need the parsed args (argparse), not a raw sys.argv
-        # scan like the flags above, since they take a value.
-        # allow_abbrev=False is load-bearing, not tidiness: argparse expands
-        # unambiguous prefixes by default, and `--web` — the flag that got us
-        # into this branch and is therefore always present — is a prefix of
-        # both --web-token and --web-multiuser. With abbreviation on, argparse
-        # calls that ambiguous and exits(2), so plain `mornye --web` could
-        # never start the server at all.
-        web_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        web_parser.add_argument("--host", default="127.0.0.1")
-        web_parser.add_argument("--port", type=int, default=8000)
-        web_parser.add_argument("--web-token", dest="token", default=None)
-        web_parser.add_argument(
-            "--web-multiuser", dest="multiuser", action="store_true"
-        )
-        web_args, _ = web_parser.parse_known_args(sys.argv[1:])
-
-        try:
-            from .webapp import resolve_web_token
-            from .webapp import run_async as run_web
-        except ImportError as exc:
-            # webapp.py imports FastAPI at module level. FastAPI and uvicorn
-            # are base dependencies now — they used to sit in a `web` extra,
-            # which meant `pip install Mornye && mornye --web` died on
-            # an ImportError — so reaching here means a broken environment
-            # rather than a missing extra. Say so instead of handing over a
-            # bare traceback.
-            print(
-                f"--web could not import its server dependencies ({exc}).\n"
-                "FastAPI and uvicorn ship with Mornye, so this environment "
-                "looks incomplete. Try:\n"
-                "    pip install --force-reinstall fastapi 'uvicorn[standard]'",
-                file=sys.stderr,
-            )
-            raise SystemExit(1) from exc
-
-        await run_web(
-            host=web_args.host,
-            port=web_args.port,
-            token=resolve_web_token(web_args.token),
-            multiuser=web_args.multiuser,
-        )
+        await _cli_web()
         return
 
     if "--web-user-add" in sys.argv:
-        user_parser = argparse.ArgumentParser(add_help=False)
-        user_parser.add_argument(
-            "--web-user-add", dest="creds", nargs=2, metavar=("USERNAME", "PASSWORD")
-        )
-        user_parser.add_argument(
-            "--role",
-            choices=list(WEB_USER_ROLES),
-            default="user",
-            help="'admin' may see instance-wide metrics and manage other "
-            "accounts' quotas; 'user' (default) may not.",
-        )
-        user_parser.add_argument(
-            "--daily-tracks",
-            type=int,
-            default=0,
-            help="Tracks this account may download per rolling 24h. "
-            "0 (default) is unlimited.",
-        )
-        user_parser.add_argument(
-            "--daily-mb",
-            type=int,
-            default=0,
-            help="Megabytes per rolling 24h. 0 (default) is unlimited.",
-        )
-        user_args, _ = user_parser.parse_known_args(sys.argv[1:])
-
-        from .core.web_users import WebUserError, create_user
-
-        try:
-            create_user(
-                *user_args.creds,
-                role=user_args.role,
-                daily_track_quota=user_args.daily_tracks,
-                daily_byte_quota=user_args.daily_mb * 1024 * 1024,
-            )
-        except WebUserError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
-        print(f"Web user '{user_args.creds[0]}' created ({user_args.role}).")
+        _cli_web_user_add()
         return
 
     if _argv_has("--web-user-quota"):
-        quota_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        quota_parser.add_argument(
-            "--web-user-quota", dest="username", metavar="USERNAME"
-        )
-        quota_parser.add_argument("--daily-tracks", type=int, default=None)
-        quota_parser.add_argument("--daily-mb", type=int, default=None)
-        quota_args, _ = quota_parser.parse_known_args(sys.argv[1:])
-
-        from .core.web_users import quota_usage, set_quota
-
-        updated = set_quota(
-            quota_args.username,
-            daily_track_quota=quota_args.daily_tracks,
-            daily_byte_quota=(
-                None
-                if quota_args.daily_mb is None
-                else quota_args.daily_mb * 1024 * 1024
-            ),
-        )
-        if not updated:
-            print(f"No web user named '{quota_args.username}'.", file=sys.stderr)
-            sys.exit(1)
-        usage = quota_usage(quota_args.username)
-        print(
-            f"{quota_args.username}: "
-            f"{usage['tracks_used']}/{usage['tracks_limit'] or '∞'} tracks, "
-            f"{usage['bytes_used'] // (1024 * 1024)}/"
-            f"{(usage['bytes_limit'] // (1024 * 1024)) if usage['bytes_limit'] else '∞'}"
-            f" MB in the last {int(usage['window_hours'])}h."
-        )
+        _cli_web_user_quota()
         return
 
     if "--web-user-role" in sys.argv:
-        role_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        role_parser.add_argument(
-            "--web-user-role",
-            dest="pair",
-            nargs=2,
-            metavar=("USERNAME", "ROLE"),
-        )
-        role_args, _ = role_parser.parse_known_args(sys.argv[1:])
-
-        from .core.web_users import WebUserError, set_role
-
-        try:
-            updated = set_role(*role_args.pair)
-        except WebUserError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
-        print(
-            f"'{role_args.pair[0]}' is now {role_args.pair[1]}."
-            if updated
-            else f"No web user named '{role_args.pair[0]}'."
-        )
+        _cli_web_user_role()
         return
 
     if "--web-user-remove" in sys.argv:
-        user_rm_parser = argparse.ArgumentParser(add_help=False)
-        user_rm_parser.add_argument(
-            "--web-user-remove", dest="username", metavar="USERNAME"
-        )
-        user_rm_args, _ = user_rm_parser.parse_known_args(sys.argv[1:])
-
-        from .core.web_users import delete_user
-
-        found = delete_user(user_rm_args.username)
-        print(
-            f"Web user '{user_rm_args.username}' removed."
-            if found
-            else f"No web user named '{user_rm_args.username}'."
-        )
+        _cli_web_user_remove()
         return
 
     if _argv_has("--stats"):
-        from .core import stats
-
-        # allow_abbrev=False: "--stats" is a prefix of every other flag in
-        # this group, and argparse would rather exit(2) than guess.
-        stats_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        stats_parser.add_argument("--stats", action="store_true")
-        stats_parser.add_argument(
-            "--stats-year", dest="year", type=int, default=None, metavar="YYYY"
-        )
-        stats_parser.add_argument(
-            "--stats-days", dest="days", type=int, default=None, metavar="N"
-        )
-        stats_parser.add_argument(
-            "--stats-user", dest="owner", default=None, metavar="USERNAME"
-        )
-        stats_parser.add_argument(
-            "--stats-top", dest="top", type=int, default=stats.DEFAULT_TOP
-        )
-        stats_parser.add_argument("--json", dest="as_json", action="store_true")
-        stats_args, _ = stats_parser.parse_known_args(sys.argv[1:])
-
-        window = stats.parse_window(year=stats_args.year, days=stats_args.days)
-        document = await asyncio.to_thread(
-            stats.wrapped,
-            owner=stats_args.owner,
-            window=window,
-            top=max(1, stats_args.top),
-        )
-        print(
-            json.dumps(document, indent=2)
-            if stats_args.as_json
-            else stats.format_wrapped(document)
-        )
+        await _cli_stats()
         return
 
     if any(
         flag in sys.argv for flag in ("--cache-stats", "--cache-prune", "--cache-clear")
     ):
-        from .core import cache_admin
-
-        cache_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        cache_parser.add_argument("--cache-stats", action="store_true")
-        cache_parser.add_argument("--cache-prune", action="store_true")
-        cache_parser.add_argument("--cache-clear", action="store_true")
-        cache_parser.add_argument(
-            "--cache-max-age-days",
-            type=float,
-            default=cache_admin.DEFAULT_MAX_AGE_S / 86400,
-        )
-        cache_parser.add_argument("--dry-run", action="store_true")
-        cache_parser.add_argument("--json", dest="as_json", action="store_true")
-        cache_args, _ = cache_parser.parse_known_args(sys.argv[1:])
-
-        if cache_args.cache_clear:
-            result = cache_admin.clear(dry_run=cache_args.dry_run)
-            if cache_args.as_json:
-                print(cache_admin.to_json(result))
-            else:
-                verb = "Would remove" if result["dry_run"] else "Removed"
-                items = ", ".join(result["removed"]) or "nothing"
-                print(f"{verb}: {items}")
-                print(f"Freed: {cache_admin.human_bytes(result['freed_bytes'])}")
-                if result["preserved"]:
-                    print(f"Kept (configuration): {', '.join(result['preserved'])}")
-        elif cache_args.cache_prune:
-            # --cache-max-age-days is a float, so argparse happily accepts
-            # -1, nan and inf; prune() rejects them rather than silently
-            # deleting everything or nothing. A bad flag value is a usage
-            # error, so report it the way argparse reports every other one
-            # (message on stderr, exit 2) instead of a traceback.
-            try:
-                result = cache_admin.prune(
-                    max_age_s=cache_args.cache_max_age_days * 86400,
-                    dry_run=cache_args.dry_run,
-                )
-            except ValueError as exc:
-                cache_parser.error(str(exc))
-            if cache_args.as_json:
-                print(cache_admin.to_json(result))
-            else:
-                verb = "Would remove" if result["dry_run"] else "Removed"
-                print(
-                    f"{verb} {result['removed_files']} cached response(s), "
-                    f"{cache_admin.human_bytes(result['freed_bytes'])}"
-                )
-        else:
-            data = cache_admin.stats()
-            print(
-                cache_admin.to_json(data)
-                if cache_args.as_json
-                else cache_admin.format_stats(data)
-            )
+        _cli_cache_stats()
         return
 
     if "--web-user-list" in sys.argv:
-        from .core.web_users import list_users
-
-        users = list_users()
-        if not users:
-            print("No web users configured.")
-            return
-        for user in users:
-            tracks = user["daily_track_quota"] or "∞"
-            size = (
-                f"{user['daily_byte_quota'] // (1024 * 1024)} MB"
-                if user["daily_byte_quota"]
-                else "∞"
-            )
-            print(
-                f"{user['username']}  [{user['role']}]  {tracks} tracks/day, {size}/day"
-            )
+        _cli_web_user_list()
         return
 
     if any(
@@ -2409,340 +3176,55 @@ async def amain() -> None:
             "--signed-sessions-prune",
         )
     ):
-        # allow_abbrev=False: otherwise a bare --signed-sessions is an
-        # "ambiguous option" between the other two.
-        # --signed-sessions is declared too, so a malformed "--signed-sessions=x"
-        # errors out instead of silently listing.
-        ss_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        ss_parser.add_argument("--signed-sessions", action="store_true")
-        ss_parser.add_argument("--signed-sessions-clear", default=None)
-        ss_parser.add_argument("--signed-sessions-prune", action="store_true")
-        ss_args, _ = ss_parser.parse_known_args(sys.argv[1:])
-
-        from .core import signed_session_status as sss
-
-        if ss_args.signed_sessions_clear is not None:
-            if not sss.clear_signed_session(ss_args.signed_sessions_clear):
-                print(f"No signed session with key '{ss_args.signed_sessions_clear}'.")
-                sys.exit(1)
-            print(f"Cleared {ss_args.signed_sessions_clear}.")
-        if ss_args.signed_sessions_prune:
-            removed = sss.prune_orphaned_sessions()
-            print(
-                f"Removed {len(removed)} orphaned session file(s)"
-                + (": " + ", ".join(removed) if removed else ".")
-            )
-        if ss_args.signed_sessions_clear is not None or ss_args.signed_sessions_prune:
-            print()
-        sss.print_signed_sessions_report(sss.list_signed_sessions())
+        _cli_signed_sessions()
         return
 
     if "--health-check" in sys.argv:
-        # --lyrics-providers narrows which servers get probed, same as for
-        # --host/--port above: needs the parsed value, not a raw sys.argv scan.
-        hc_parser = argparse.ArgumentParser(add_help=False)
-        hc_parser.add_argument("--lyrics-providers", nargs="+", default=None)
-        hc_args, _ = hc_parser.parse_known_args(sys.argv[1:])
+        await _cli_health_check()
+        return
 
-        from .core.health_check import print_health_report, run_health_check
-
-        results = await run_health_check(hc_args.lyrics_providers)
-        print_health_report(results)
-        if not all(r.ok for r in results):
-            sys.exit(1)
+    if "--ext-settings" in sys.argv or "--ext-set" in sys.argv:
+        _cli_ext_settings()
         return
 
     if "--ext-scaffold" in sys.argv:
-        scaffold_parser = argparse.ArgumentParser(add_help=False)
-        scaffold_parser.add_argument("--ext-scaffold", dest="name", required=True)
-        scaffold_parser.add_argument(
-            "--runtime", choices=["python", "javascript"], default="python"
-        )
-        scaffold_parser.add_argument("--output-dir", default=None)
-        scaffold_args, _ = scaffold_parser.parse_known_args(sys.argv[1:])
-
-        from .tools.ext_scaffold import scaffold_extension
-
-        try:
-            target = scaffold_extension(
-                scaffold_args.name,
-                runtime=scaffold_args.runtime,
-                output_dir=scaffold_args.output_dir,
-            )
-        except (ValueError, FileExistsError) as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
-        print(f"Created {scaffold_args.runtime} extension skeleton at: {target}")
-        print(f"Next: see {target / 'README.md'}")
+        _cli_ext_scaffold()
         return
 
     if "--ext-dry-run" in sys.argv:
-        dryrun_parser = argparse.ArgumentParser(add_help=False)
-        dryrun_parser.add_argument("--ext-dry-run", dest="path", required=True)
-        dryrun_args, _ = dryrun_parser.parse_known_args(sys.argv[1:])
-
-        from .tools.ext_dryrun import dry_run
-
-        report = dry_run(dryrun_args.path)
-        print(report.summary())
-        if not report.passed:
-            sys.exit(1)
+        _cli_ext_dry_run()
         return
 
     if "--trust-key-add" in sys.argv:
-        trust_parser = argparse.ArgumentParser(add_help=False)
-        trust_parser.add_argument(
-            "--trust-key-add", dest="key", nargs=2, metavar=("NAME", "PUBLIC_KEY_B64")
-        )
-        trust_args, _ = trust_parser.parse_known_args(sys.argv[1:])
-
-        from .extensions.trust import TrustKeyError, add_trusted_key
-
-        try:
-            add_trusted_key(*trust_args.key)
-        except TrustKeyError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
-        print(f"Trusted key '{trust_args.key[0]}' added.")
+        _cli_trust_key_add()
         return
 
     if "--trust-key-remove" in sys.argv:
-        trust_rm_parser = argparse.ArgumentParser(add_help=False)
-        trust_rm_parser.add_argument("--trust-key-remove", dest="name", metavar="NAME")
-        trust_rm_args, _ = trust_rm_parser.parse_known_args(sys.argv[1:])
-
-        from .extensions.trust import remove_trusted_key
-
-        found = remove_trusted_key(trust_rm_args.name)
-        print(
-            f"Trusted key '{trust_rm_args.name}' removed."
-            if found
-            else f"No trusted key named '{trust_rm_args.name}'."
-        )
+        _cli_trust_key_remove()
         return
 
     if "--trust-key-list" in sys.argv:
-        # Names only, by construction: signer_names() never returns key
-        # material, so this listing cannot print any. Read trusted_keys.json
-        # directly if you need the public key bytes.
-        #
-        # Labelled `signer-N` rather than `key-N` because what is on the line
-        # is the label you chose when adding the key, not the key.
-        from .extensions.trust import signer_names
+        _cli_trust_key_list()
+        return
 
-        names = signer_names()
-        if not names:
-            print("No trusted keys configured.")
-        for idx, name in enumerate(names, start=1):
-            print(f"signer-{idx}: {name or '(unnamed)'}")
+    if _argv_has("--split-cue"):
+        await _cli_split_cue()
         return
 
     if _argv_has("--dedup-restore"):
-        restore_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        restore_parser.add_argument("--dedup-restore", dest="manifest", required=True)
-        restore_parser.add_argument("--json", dest="as_json", action="store_true")
-        restore_parser.add_argument("--verbose", "-v", action="store_true")
-        restore_args, _ = restore_parser.parse_known_args(sys.argv[1:])
-
-        from .tools.library_dedup_cli import run_restore
-
-        run_restore(
-            restore_args.manifest,
-            as_json=restore_args.as_json,
-            verbose=restore_args.verbose,
-        )
+        _cli_dedup_restore()
         return
 
     if _argv_has("--dedup-library", "--dedup-from-db"):
-        # allow_abbrev=False for the same reason the upgrade block below
-        # needs it: `--dedup-library` is a prefix of `--dedup-library-…`
-        # were one ever added, and an ambiguous flag exits(2) instead of
-        # running.
-        dd_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        # Not required: --dedup-from-db carries the library's identity in
-        # the database itself, so a resolution run needs no folder.
-        dd_parser.add_argument("--dedup-library", dest="path", default="")
-        dd_parser.add_argument(
-            "--dedup-match",
-            dest="match",
-            choices=("isrc", "tags", "both"),
-            default="both",
-            help="Which signal decides that two files are one recording "
-            "(default: both — ISRC first, artist/title+duration for the rest).",
-        )
-        dd_parser.add_argument(
-            "--dedup-tolerance", dest="tolerance", type=float, default=4.0
-        )
-        dd_parser.add_argument(
-            "--dedup-keep-version-noise",
-            dest="keep_version_noise",
-            action="store_true",
-            help="Treat '(2011 Remaster)' as part of the title, so a "
-            "remaster is not a duplicate of the original.",
-        )
-        dd_parser.add_argument(
-            "--dedup-verify",
-            dest="verify",
-            action="store_true",
-            help="Confirm each group against the audio with Chromaprint "
-            "before offering it. Needs the fpcalc binary (Chromaprint).",
-        )
-        dd_parser.add_argument(
-            "--dedup-threshold", dest="threshold", type=float, default=0.95
-        )
-        dd_parser.add_argument(
-            "--dedup-no-cache", dest="use_cache", action="store_false"
-        )
-        dd_parser.add_argument(
-            "--dedup-apply",
-            dest="apply",
-            action="store_true",
-            help="Actually resolve them. Without it the command only reports "
-            "(a scan is safe; removing files is not).",
-        )
-        dd_parser.add_argument(
-            "--dedup-delete",
-            dest="delete",
-            action="store_true",
-            help="With --dedup-apply, unlink instead of quarantining. Not undoable.",
-        )
-        dd_parser.add_argument("--dedup-trash", dest="trash_dir", default=None)
-        dd_parser.add_argument("--dedup-limit", dest="limit", type=int, default=None)
-        dd_parser.add_argument(
-            "--dedup-db",
-            dest="db_path",
-            default=None,
-            metavar="FILE.db",
-            help="Also write the scan to a SQLite database: one row per "
-            "file, duplicate groups on top of it.",
-        )
-        dd_parser.add_argument(
-            "--dedup-from-db",
-            dest="from_db",
-            default=None,
-            metavar="FILE.db",
-            help="Skip the scan and read the report back from a database a "
-            "previous run wrote.",
-        )
-        dd_parser.add_argument("--no-recursive", dest="recursive", action="store_false")
-        dd_parser.add_argument("--json", dest="as_json", action="store_true")
-        dd_parser.add_argument("--verbose", "-v", action="store_true")
-        dd_args, _ = dd_parser.parse_known_args(sys.argv[1:])
-
-        from .tools.library_dedup_cli import run as run_dedup
-
-        if not dd_args.path and not dd_args.from_db:
-            print(
-                "Error: --dedup-library needs a folder, or --dedup-from-db a "
-                "database a previous run wrote.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-
-        run_dedup(
-            dd_args.path,
-            recursive=dd_args.recursive,
-            match=dd_args.match,
-            duration_tolerance_s=dd_args.tolerance,
-            keep_version_noise=dd_args.keep_version_noise,
-            verify=dd_args.verify,
-            threshold=dd_args.threshold,
-            use_cache=dd_args.use_cache,
-            apply=dd_args.apply,
-            delete=dd_args.delete,
-            trash_dir=dd_args.trash_dir,
-            limit=dd_args.limit,
-            db_path=dd_args.db_path,
-            from_db=dd_args.from_db,
-            as_json=dd_args.as_json,
-            verbose=dd_args.verbose,
-        )
+        _cli_dedup_library()
         return
 
     if _argv_has("--upgrade-library"):
-        # allow_abbrev=False: `--upgrade-library` is a prefix of
-        # `--upgrade-library-target`, and argparse would call a bare
-        # `--upgrade-library` ambiguous and exit(2).
-        up_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        up_parser.add_argument("--upgrade-library", dest="path", required=True)
-        up_parser.add_argument(
-            "--upgrade-target",
-            dest="target",
-            default="LOSSLESS",
-            help="Quality to bring the library up to (default: LOSSLESS). "
-            "Anything normalize_quality() understands: LOSSLESS, HI_RES, …",
-        )
-        up_parser.add_argument(
-            "--upgrade-verify-hires",
-            dest="verify",
-            action="store_true",
-            help="Also reclassify files that declare Hi-Res but whose audio "
-            "stops at CD range. Needs the 'hires' extra, and decodes ~30s per "
-            "file — slow on a large library.",
-        )
-        up_parser.add_argument(
-            "--upgrade-download",
-            dest="download",
-            action="store_true",
-            help="Actually re-download what was found. Without this the "
-            "command only reports (a scan is safe; a re-download is not).",
-        )
-        up_parser.add_argument("--upgrade-limit", dest="limit", type=int, default=None)
-        up_parser.add_argument("--no-recursive", dest="recursive", action="store_false")
-        up_parser.add_argument("--verbose", "-v", action="store_true")
-        up_parser.add_argument("--json", dest="as_json", action="store_true")
-        up_parser.add_argument("--profile", dest="profile", default=None)
-        up_parser.add_argument("--output-dir", dest="output_dir", default=None)
-        up_args, _ = up_parser.parse_known_args(sys.argv[1:])
-
-        from .tools.library_upgrade_cli import run as run_upgrade_scan
-        from .tools.library_upgrade_cli import run_and_upgrade_async
-
-        if not up_args.download:
-            run_upgrade_scan(
-                up_args.path,
-                up_args.target,
-                recursive=up_args.recursive,
-                verify_hires=up_args.verify,
-                as_json=up_args.as_json,
-                verbose=up_args.verbose,
-            )
-            return
-
-        upgrade_profile_defaults = (
-            await _load_profile_into_defaults(up_args.profile)
-            if up_args.profile
-            else {}
-        ) or load_config()
-        # The upgraded file goes back where the library already is unless
-        # told otherwise, which is what makes this an *upgrade* rather than a
-        # second copy somewhere else.
-        destination = (
-            up_args.output_dir
-            or upgrade_profile_defaults.get("output_dir")
-            or up_args.path
-        )
-        downloader = _subscription_downloader(
-            {**upgrade_profile_defaults, "quality": up_args.target}, destination
-        )
-
-        async def _download(url: str) -> None:
-            await downloader(url, destination)
-
-        await run_and_upgrade_async(
-            up_args.path,
-            up_args.target,
-            _download,
-            recursive=up_args.recursive,
-            verify_hires=up_args.verify,
-            limit=up_args.limit,
-            as_json=up_args.as_json,
-            verbose=up_args.verbose,
-        )
+        await _cli_upgrade_library()
         return
 
     if _argv_has(*SUBSCRIPTION_FLAGS, "--subscribe-reset"):
-        await _handle_subscriptions()
+        await _cli_subscribe_reset()
         return
 
     if len(sys.argv) == 1:
@@ -2778,7 +3260,11 @@ async def amain() -> None:
             cli_profile_defaults = await _load_profile_into_defaults(sys.argv[idx + 1])
 
     file_cfg = load_config()
-    merged_defaults = {**file_cfg, **cli_profile_defaults}
+    # MORNYE_<SETTING> environment variables (core/env_settings.py): above
+    # the config file, below --profile and the flags themselves.
+    from .core.env_settings import env_defaults
+
+    merged_defaults = {**file_cfg, **env_defaults(), **cli_profile_defaults}
 
     args = parse_args(profile_defaults=merged_defaults)
     if args.smb_destination:
@@ -2786,7 +3272,7 @@ async def amain() -> None:
 
         smb_profile = DESTINATIONS.get(args.smb_destination)
         if smb_profile is None:
-            raise SystemExit("The selected SMB destination was not found.")
+            raise SystemExit("The selected network destination was not found.")
         if smb_profile.username:
             from getpass import getpass
 
@@ -2795,8 +3281,9 @@ async def amain() -> None:
             except DestinationError:
                 DESTINATIONS.set_password(
                     smb_profile.id,
-                    getpass("SMB password (session-only): "),
+                    getpass("Destination password (session-only): "),
                 )
+    output_dir: str | None
     if args.smb_destination and args.url and not args.output_dir:
         from .core.paths import default_download_dir
 
@@ -2873,6 +3360,13 @@ async def amain() -> None:
         "qobuz_local_api_url",
     )
     tidal_custom_api = args.tidal_custom_api or merged_defaults.get("tidal_custom_api")
+    if args.qobuz_api_key:
+        from .extensions.provider import set_setting_override
+
+        set_setting_override("qobuz-web", "customEndpointApiKey", args.qobuz_api_key)
+    extension_quality = _parse_ext_quality(args.ext_quality) or dict(
+        merged_defaults.get("extension_quality") or {}
+    )
     timeout_s = (
         args.timeout_s
         if args.timeout_s is not None
@@ -2884,6 +3378,7 @@ async def amain() -> None:
         else merged_defaults.get("track_max_retries", 0)
     )
 
+    output_dir = output_dir or default_download_dir()
     log_level = _resolve_log_level(args.verbose, args.log_level, args.profile_log_level)
     log_format = (
         "%(levelname)s:%(name)s: %(message)s"
@@ -2892,7 +3387,14 @@ async def amain() -> None:
     )
     _cli_handler = logging.StreamHandler(sys.stdout)
     _cli_handler.setFormatter(_CleanConsoleFormatter(log_format))
-    logging.basicConfig(level=log_level, handlers=[_cli_handler])
+    # The tracebacks the console leaves out go to errors.log (ERROR only).
+    from .core.error_log import error_log_handler
+
+    _cli_handlers: list[logging.Handler] = [_cli_handler]
+    _error_file = error_log_handler()
+    if _error_file is not None:
+        _cli_handlers.append(_error_file)
+    logging.basicConfig(level=log_level, handlers=_cli_handlers)
     _quiet_noisy_libraries(log_level)
 
     async def _run_once() -> None:
@@ -2905,7 +3407,13 @@ async def amain() -> None:
             use_album_track_numbers=args.use_album_track_numbers,
             use_artist_subfolders=args.use_artist_subfolders,
             use_album_subfolders=args.use_album_subfolders,
+            album_folder_year=args.album_folder_year,
             create_playlist_subfolders=args.create_playlist_subfolders,
+            library_scan_dirs=library_scan_dirs_from(
+                args.library_scan_dirs
+                if args.library_scan_dirs is not None
+                else merged_defaults.get("library_scan_dirs")
+            ),
             loop=args.loop,
             quality=quality,
             first_artist_only=args.first_artist_only,
@@ -2943,6 +3451,11 @@ async def amain() -> None:
             transcode_to=args.transcode_to,
             transcode_bitrate=args.transcode_bitrate,
             transcode_keep_original=args.transcode_keep_original,
+            dolby_to_ac3=args.dolby_to_ac3,
+            dolby_ac3_keep_original=args.dolby_ac3_keep_original,
+            transcode_max_sample_rate=args.transcode_max_sample_rate or 0,
+            transcode_max_bit_depth=args.transcode_max_bit_depth or 0,
+            transcode_dither=args.transcode_dither or "tpdf",
             playlist_urls=playlist_urls,
             csv_path=args.csv_path,
             csv_min_score=(
@@ -2953,13 +3466,21 @@ async def amain() -> None:
             csv_unresolved=args.csv_unresolved,
             m3u_format=args.m3u_format,
             max_concurrent_downloads=args.max_concurrent,
+            metadata_delay_min_s=args.metadata_delay_min,
+            metadata_delay_max_s=args.metadata_delay_max,
+            provider_delay_min_s=args.provider_delay_min,
+            provider_delay_max_s=args.provider_delay_max,
+            auto_rate_limit_cooldown=args.auto_rate_limit_cooldown,
+            extension_quality=extension_quality,
             verify_hires=args.verify_hires,
             redownload_fake_hires=args.redownload_fake_hires,
-            notify=args.notify,
+            # Each --notify* flag falls back to its MORNYE_NOTIFY* variable,
+            # so a container is configured the same way as a command line.
+            notify=resolve_notify_kind(args.notify) or None,
             notify_url=args.notify_url,
             notify_token=args.notify_token,
-            notify_chat_id=args.notify_chat_id,
-            notify_on=args.notify_on,
+            notify_chat_id=resolve_notify_chat_id(args.notify_chat_id),
+            notify_on=resolve_notify_on(args.notify_on),
             smb_destination_id=args.smb_destination,
         )
 
@@ -2971,6 +3492,7 @@ async def amain() -> None:
 
             profile_cfg = {
                 "output_dir": args.output_dir or "./Downloads",
+                "network_destination": args.smb_destination,
                 "smb_destination": args.smb_destination,
                 "services": args.service,
                 "quality": quality,
@@ -2979,6 +3501,7 @@ async def amain() -> None:
                 "use_album_track_numbers": args.use_album_track_numbers,
                 "use_artist_subfolders": args.use_artist_subfolders,
                 "use_album_subfolders": args.use_album_subfolders,
+                "album_folder_year": args.album_folder_year,
                 "create_playlist_subfolders": args.create_playlist_subfolders,
                 "first_artist_only": args.first_artist_only,
                 "artist_separator": args.artist_separator,
@@ -2993,18 +3516,27 @@ async def amain() -> None:
                 "transcode_to": args.transcode_to,
                 "transcode_bitrate": args.transcode_bitrate,
                 "transcode_keep_original": args.transcode_keep_original,
+                "dolby_to_ac3": args.dolby_to_ac3,
+                "dolby_ac3_keep_original": args.dolby_ac3_keep_original,
+                "transcode_max_sample_rate": args.transcode_max_sample_rate or 0,
+                "transcode_max_bit_depth": args.transcode_max_bit_depth or 0,
+                "transcode_dither": args.transcode_dither or "tpdf",
                 "m3u_format": args.m3u_format,
                 "track_max_retries": track_max_retries,
                 "post_download_action": args.post_action,
                 "post_download_command": args.post_command,
                 "resume": args.resume,
                 "post_download_hooks": args.post_hooks or [],
-                "qobuz_local_api_url": qobuz_local_api_url,
-                "tidal_custom_api": tidal_custom_api,
+                "extension_quality": extension_quality,
                 "timeout_s": timeout_s,
                 "loop": args.loop,
                 "watch": args.watch,
                 "max_concurrent_downloads": args.max_concurrent,
+                "metadata_delay_min_s": args.metadata_delay_min,
+                "metadata_delay_max_s": args.metadata_delay_max,
+                "provider_delay_min_s": args.provider_delay_min,
+                "provider_delay_max_s": args.provider_delay_max,
+                "auto_rate_limit_cooldown": args.auto_rate_limit_cooldown,
                 "verify_hires": args.verify_hires,
                 "redownload_fake_hires": args.redownload_fake_hires,
                 "save_lrc": args.save_lrc,

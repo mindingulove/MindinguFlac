@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, cast
@@ -24,15 +25,28 @@ import webview
 from .api_mixins.covers_lyrics import CoversLyricsMixin
 from .api_mixins.csv_import import CsvImportMixin
 from .api_mixins.dedup import DedupMixin
+from .api_mixins.queue_history import QueueHistoryMixin
 from .api_mixins.discovery import DiscoveryMixin
 from .api_mixins.extension_health import ExtensionHealthMixin
+from .api_mixins.extension_settings import ExtensionSettingsMixin
 from .api_mixins.failed_tracks import FailedTracksMixin
+from .api_mixins.integrations import IntegrationsMixin
+from .api_mixins.library_tools import LibraryToolsMixin
+from .api_mixins.link import LinkMixin
 from .api_mixins.local_tagging import LocalTaggingMixin
+from .api_mixins.player_playlists import PlayerPlaylistsMixin
+from .api_mixins.music_extras import MusicExtrasMixin
+from .api_mixins.native_player import NativePlayerMixin
+from .api_mixins.personal import PersonalMixin
+from .api_mixins.cast import CastMixin
+from .api_mixins.connect import ConnectMixin
+from .api_mixins.storage import StorageMixin
 from .api_mixins.search import SearchMixin
 from .api_mixins.signed_sessions import SignedSessionsMixin
 from .api_mixins.stats import StatsMixin
 from .api_mixins.subscriptions import SubscriptionsMixin
 from .api_mixins.trust import TrustMixin
+from .core.atomic_io import write_json_atomic
 from .core.http import AsyncHttpClient
 from .core.loop_runner import run_sync
 from .core.output_sink import CallbackLogHandler
@@ -77,7 +91,7 @@ def _post_command_allowed() -> bool:
     can already type a shell command into their own shell gains nothing by
     typing it into ours.
     """
-    return env_value(POST_COMMAND_ENV, "").strip().lower() in (
+    return (env_value(POST_COMMAND_ENV, "") or "").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -85,11 +99,52 @@ def _post_command_allowed() -> bool:
     )
 
 
+#: "builtin" makes the desktop app's Choose Folder use the folder picker in
+#: the page instead of the operating system's dialog.
+FOLDER_DIALOG_ENV = "MORNYE_FOLDER_DIALOG"
+
+
+def folder_dialog_is_builtin() -> bool:
+    """Whether Choose Folder should open the picker drawn in the page.
+
+    The native dialog is a second window, and some setups cannot show one:
+    a kiosk compositor such as cage gives the screen to a single window, so
+    the GTK dialog opened behind the app while the app, waiting on it, stopped
+    answering. The page's own picker (the one the web build always uses)
+    needs no second window. Off unless the environment asks for it, so the
+    desktop app keeps its native dialog everywhere else.
+    """
+    return (env_value(FOLDER_DIALOG_ENV, "") or "").strip().lower() == "builtin"
+
+
 #: Console formats launcher.py uses for the same records (see its
 #: --log-level/--verbose plumbing). Reused verbatim so a GUI started from a
 #: terminal reads exactly like `mornye <url>` does.
 _CONSOLE_LOG_FORMAT = "%(levelname)s: %(message)s"
 _VERBOSE_CONSOLE_LOG_FORMAT = "%(levelname)s:%(name)s: %(message)s"
+
+
+#: Serialises every read and write of gui-settings.json. pywebview runs each
+#: js_api call on its own thread, so at startup load_settings() and
+#: save_theme()/save_accent() routinely overlap; together with the atomic
+#: write in save_settings() this is what stops a reader from ever seeing a
+#: half-written file ("Expecting value: line 1 column 1 (char 0)").
+_SETTINGS_LOCK = threading.RLock()
+
+
+def _settings_file() -> Path:
+    return cache_path("gui-settings.json")
+
+
+def _read_settings_file() -> dict:
+    """gui-settings.json as stored ({} if absent). Raises if it is unreadable."""
+    path = _settings_file()
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a JSON object, got {type(data).__name__}")
+    return data
 
 
 def saved_log_level() -> int:
@@ -138,9 +193,17 @@ def configure_console_logging(level: int) -> None:
             else _CONSOLE_LOG_FORMAT
         )
     )
+    # The tracebacks the console leaves out go to errors.log (ERROR only).
+    from .core.error_log import error_log_handler
+
+    handlers: list[logging.Handler] = [handler]
+    file_handler = error_log_handler()
+    if file_handler is not None:
+        handlers.append(file_handler)
     # force=True: this also runs from _download_task when the picker changed
     # the level, and basicConfig is otherwise a no-op once root has handlers.
-    logging.basicConfig(level=level, handlers=[handler], force=True)
+    # force also closes the errors.log handler the previous call installed.
+    logging.basicConfig(level=level, handlers=handlers, force=True)
     logging.getLogger("pywebview").setLevel(logging.WARNING)
     _quiet_noisy_libraries(level)
 
@@ -151,7 +214,7 @@ class UILogHandler(CallbackLogHandler):
     Every record still reaches the panel; what changes with the level is
     whether it also raises a toast. INFO used to map to "info", which
     toasts — so a single album download popped one notification per
-    library log line ("[mornye.core.spotify_metadata] [DEBUG] URL
+    library log line ("[utilities.spotify_metadata] [DEBUG] URL
     type: ...", "[ExtMgr] 'x' already up-to-date", one per merged
     segment, ...) and buried the screen in what read as debug spam.
     These are diagnostics, not things the user asked to be interrupted
@@ -169,19 +232,61 @@ class UILogHandler(CallbackLogHandler):
         self.api = api
 
 
+# F6: failures that used to vanish behind `except Exception: pass`. Debug
+# level: none of them is the user's to act on, but a --log-level DEBUG run
+# shows them. Not under "mornye", whose UILogHandler pushes every record to
+# the GUI: a failing push would log about itself through the push that fails.
+_quiet_log = logging.getLogger("mornye_gui.app")
+_push_guard = threading.local()
+
+
+def _covers_whole_list(indices: list[int], listed: list) -> bool:
+    """Whether `indices` select every track of `listed`.
+
+    By the tracks themselves, not only their positions: a playlist can list
+    the same song twice, and the Queue keeps one row per song, so its
+    second place is never sent. Compared by position alone such a playlist
+    was never whole, and downloaded as loose tracks: no folder, no M3U
+    (issue #277). A track with no id counts by its position.
+    """
+    if sorted(indices) == list(range(len(listed))):
+        return True
+    if not listed or any(not 0 <= i < len(listed) for i in indices):
+        return False
+
+    def identity(position: int) -> object:
+        track_id = getattr(listed[position], "id", None)
+        return track_id if track_id else ("position", position)
+
+    chosen = {identity(i) for i in indices}
+    return chosen == {identity(i) for i in range(len(listed))}
+
+
 class MornyeAPI(
     SearchMixin,
     LocalTaggingMixin,
+    LibraryToolsMixin,
+    PlayerPlaylistsMixin,
+    MusicExtrasMixin,
     CoversLyricsMixin,
     DiscoveryMixin,
     DedupMixin,
     TrustMixin,
     SubscriptionsMixin,
     ExtensionHealthMixin,
+    ExtensionSettingsMixin,
     CsvImportMixin,
     StatsMixin,
     FailedTracksMixin,
     SignedSessionsMixin,
+    QueueHistoryMixin,
+    NativePlayerMixin,
+    LinkMixin,
+    PersonalMixin,
+    CastMixin,
+    ConnectMixin,
+    StorageMixin,
+    IntegrationsMixin,
 ):
     """pywebview/`--web` bridge — every method here (plus the two mixins
     above) becomes a callable the frontend invokes as `pywebview.api.<name>`
@@ -207,6 +312,13 @@ class MornyeAPI(
         # Held for the whole of a download batch, so two of them never share
         # a process — see _await_download_slot().
         self._download_lock = threading.Lock()
+        self._active_download_events: set[threading.Event] = set()
+        # One per running batch, beside its stop event: set by
+        # finish_current_downloads() so the tracks in flight complete and
+        # nothing further starts.
+        self._active_finish_events: set[threading.Event] = set()
+        self._active_download_events_lock = threading.Lock()
+        self._stop_generation = 0
         # Set by webapp.py in --web mode: a persisted JobQueue that
         # download_tracks() writes each batch into instead of starting a bare
         # thread, so a restart resumes it (see run_download_job). None
@@ -216,6 +328,12 @@ class MornyeAPI(
         # Tells this process's own download jobs from ones a queue restored
         # from an earlier process — see run_download_job().
         self._session_id = uuid.uuid4().hex
+        # A staged-queue item left "running" by a process that died is put
+        # back to pending, so Start picks it up again instead of it hanging.
+        with contextlib.suppress(Exception):
+            from .core import staged_queue
+
+            staged_queue.recover_interrupted()
         # Optional callable set by webapp.py in web mode: fn(event_name, args_list).
         # Desktop (pywebview) mode never sets this and is completely unaffected.
         self._ws_broadcast = None
@@ -227,6 +345,14 @@ class MornyeAPI(
         self.owner = ""
         self.current_tracks = []
         self.current_url = ""
+        # The fetched collection's name when it is a playlist, else "": what
+        # a failed track records so its retry goes back to that folder.
+        self.current_playlist_name = ""
+        # The last tracklists shown on Home, by the id each pushed track
+        # carries (list_id): the Queue holds tracks from several of them, and
+        # its indices only mean something against the list they came from.
+        self._tracklists: OrderedDict[int, tuple[list, str, str]] = OrderedDict()
+        self._tracklist_seq = 0
         self.app_version = "unknown"
         # determine application version at construction time so JS can query it early
         try:
@@ -234,6 +360,7 @@ class MornyeAPI(
         except Exception:
             v = "unknown"
             try:
+                tomllib: Any
                 try:
                     import tomllib
                 except Exception:
@@ -250,7 +377,9 @@ class MornyeAPI(
                         if m:
                             v = m.group(1)
             except Exception:
-                pass
+                _quiet_log.debug(
+                    "Could not read the version from pyproject.toml", exc_info=True
+                )
         self.app_version = v
 
     def set_window(self, window) -> None:
@@ -267,12 +396,29 @@ class MornyeAPI(
                 js_args = ", ".join(json.dumps(a) for a in args)
                 self._window.evaluate_js(f"window.{fn_name}({js_args});")
             except Exception:
-                pass
+                self._push_failed(fn_name, "window")
         if self._ws_broadcast:
             try:
                 self._ws_broadcast(fn_name, list(args))
             except Exception:
-                pass
+                self._push_failed(fn_name, "websocket")
+
+    @staticmethod
+    def _push_failed(fn_name: str, path: str) -> None:
+        """Never raises, and never recurses: logging about a failed push
+        must not reach the push again (a re-entrant failure is dropped)."""
+        if getattr(_push_guard, "active", False):
+            return
+        _push_guard.active = True
+        try:
+            with contextlib.suppress(
+                Exception
+            ):  # logging itself failed: nothing left to tell
+                _quiet_log.debug(
+                    "GUI push %s via %s failed", fn_name, path, exc_info=True
+                )
+        finally:
+            _push_guard.active = False
 
     def _on_loaded(self) -> None:
         """Initializes the frontend after the webview finishes loading.
@@ -290,13 +436,8 @@ class MornyeAPI(
         self._check_ffmpeg_startup()
         self._check_node_startup()
         try:
-            from .extensions.manager import ExtensionManager
-
             self.log("Download extension...", "debug")
-            threading.Thread(
-                target=lambda: ExtensionManager(auto_install_downloads=True),
-                daemon=True,
-            ).start()
+            self._install_download_extensions()
         except Exception as e:
             self.log(f"Error starting extensions: {e}", "warn")
         try:
@@ -305,12 +446,29 @@ class MornyeAPI(
             self._start_subscription_scheduler()
         except Exception as e:
             self.log(f"Could not start the subscription scheduler: {e}", "warn")
+        # Mornye Link (api_mixins/link.py): back on if it was left on.
+        self._link_autostart()
         app_version = self.app_version
+        self._push("loadHistoryAndProfiles")
+        self._push("__set_version_label", app_version)
+
+    def get_cli_command(self, url: str, config: dict | None = None) -> dict:
+        """The CLI command equivalent to downloading `url` with the GUI's
+        current settings (N2): what the TUI's Command panel shows."""
+        from .core.cli_preview import gui_command
+        from .core.env_settings import gui_env_defaults
+
+        url = str(url or "").strip()
+        if not url:
+            return {"status": "error", "error": "No link to turn into a command."}
         try:
-            self._push("loadHistoryAndProfiles")
-            self._push("__set_version_label", app_version)
-        except Exception:
-            pass
+            # Same layering as a GUI download (_queue_download_batch): the
+            # MORNYE_<SETTING> defaults, then what the page sends.
+            merged = {**gui_env_defaults(), **dict(config or {})}
+            command = gui_command(url, merged, str(self.download_dir))
+        except Exception as e:
+            return {"status": "error", "error": str(e)}
+        return {"status": "ok", "command": command}
 
     # Expose simple getters to the frontend via pywebview
     def get_version(self):
@@ -342,6 +500,33 @@ class MornyeAPI(
 
         return run_sync(_inner())
 
+    #: The project's PyPI name; the version shown in the window is the one
+    #: published there (get_pypi_version), so it matches what pip installs.
+    PYPI_PROJECT = "mornye"
+
+    def get_pypi_version(self) -> dict:
+        """Latest released version on PyPI, or "" when it cannot be reached."""
+
+        async def _inner():
+            try:
+                client = AsyncHttpClient("pypi", timeout_s=10)
+                resp = await client.get(
+                    f"https://pypi.org/pypi/{self.PYPI_PROJECT}/json",
+                    headers={
+                        "Accept": "application/json",
+                        "User-Agent": "Mornye-Desktop",
+                    },
+                    timeout=10,
+                )
+                if resp.status_code != 200:
+                    return {"version": ""}
+                info = (resp.json() or {}).get("info") or {}
+                return {"version": str(info.get("version", "") or "").strip()}
+            except Exception:
+                return {"version": ""}
+
+        return run_sync(_inner())
+
     def _check_ffmpeg_startup(self) -> None:
         try:
             from .core.ffmpeg_check import check_ffmpeg
@@ -358,10 +543,7 @@ class MornyeAPI(
                     "install: https://ffmpeg.org/download.html",
                     "error",
                 )
-                try:
-                    self._push("showFfmpegWarning", result)
-                except Exception:
-                    pass
+                self._push("showFfmpegWarning", result)
         except Exception as exc:
             self.log(f"ffmpeg check error: {exc}", "warn")
 
@@ -386,10 +568,7 @@ class MornyeAPI(
                     "https://nodejs.org/en/download",
                     "error",
                 )
-                try:
-                    self._push("showNodeWarning", result)
-                except Exception:
-                    pass
+                self._push("showNodeWarning", result)
         except Exception as exc:
             self.log(f"Node.js check error: {exc}", "warn")
 
@@ -430,16 +609,10 @@ class MornyeAPI(
         ("error-quiet", "warn-quiet"): the line keeps its colour there and
         raises no toast, leaving one summary toast to stand for the list.
         """
-        try:
-            self._push("app_log", str(message), type)
-        except Exception:
-            pass
+        self._push("app_log", str(message), type)
 
     def set_progress(self, label="") -> None:
-        try:
-            self._push("app_set_progress", label)
-        except Exception:
-            pass
+        self._push("app_set_progress", label)
 
     def set_metadata(
         self,
@@ -460,6 +633,12 @@ class MornyeAPI(
         track_count=None,
         artist_url="",
         artists_data=None,
+        artist_concerts=None,
+        artist_avatar="",
+        artist_logo="",
+        artist_video="",
+        artist_bg_color="",
+        artist_text_color="",
     ) -> None:
         payload = {
             "title": title,
@@ -489,15 +668,26 @@ class MornyeAPI(
             payload["artist_verified"] = artist_verified
         if artist_biography:
             payload["artist_biography"] = artist_biography
+        if artist_concerts:
+            payload["artist_concerts"] = artist_concerts
+        if artist_avatar:
+            payload["artist_avatar"] = artist_avatar
+        # Apple Music's artist header: wordmark PNG, motion video and the
+        # colours its preview frame was graded in (hex, no "#").
+        if artist_logo:
+            payload["artist_logo"] = artist_logo
+        if artist_video:
+            payload["artist_video"] = artist_video
+        if artist_bg_color:
+            payload["artist_bg_color"] = artist_bg_color
+        if artist_text_color:
+            payload["artist_text_color"] = artist_text_color
         if release_date:
             payload["release_date"] = release_date
         if track_count is not None:
             payload["track_count"] = track_count
 
-        try:
-            self._push("app_set_metadata", payload)
-        except Exception:
-            pass
+        self._push("app_set_metadata", payload)
 
     def _fetch_track_playcounts(
         self,
@@ -556,15 +746,120 @@ class MornyeAPI(
                     continue
         return stats_map
 
+    #: At most this many tracks of one non-Spotify list get a playcount
+    #: looked up: two requests each (the ISRC search, then the count), spaced
+    #: by PLAYCOUNT_MIN_INTERVAL_S, so a long artist list stays a few seconds.
+    ISRC_PLAYCOUNT_MAX = 150
+
+    def _start_isrc_playcounts(self, track_data: list, list_id: int) -> None:
+        """Fills the Playcount column of a non-Spotify list (Apple Music and
+        the like) after the table is up.
+
+        Those services publish no play counts. Their tracks carry an ISRC,
+        though, so each one is found on Spotify by `isrc:` search — an
+        identity lookup, never a guess from title and artist — and that
+        recording's count is patched into the row (app_update_playcounts,
+        keyed by the row's own track id). Rows with no ISRC, or not on
+        Spotify, keep "—". Never fatal; a newer list stops the work.
+        """
+        wanted = [
+            (t.get("id"), t.get("isrc"))
+            for t in track_data
+            if t.get("id") and t.get("isrc") and not t.get("playcount")
+        ][: self.ISRC_PLAYCOUNT_MAX]
+        if not wanted:
+            return
+
+        def _work() -> None:
+            try:
+                from .core.spotfetch import SpotifyWebClient
+                from .core.spotify_metadata import SpotifyMetadataClient
+
+                search = SpotifyMetadataClient()
+
+                async def _find_all() -> dict:
+                    found: dict[str, str] = {}
+                    gate = asyncio.Semaphore(4)
+
+                    async def _one(row_id: str, isrc: str) -> None:
+                        async with gate:
+                            if self._tracklist_seq != list_id:
+                                return
+                            try:
+                                hits = await search.search_tracks_async(
+                                    f"isrc:{isrc}", limit=1
+                                )
+                            except Exception:
+                                return
+                            spotify_id = getattr(hits[0], "id", "") if hits else ""
+                            if spotify_id:
+                                found[row_id] = spotify_id
+
+                    await asyncio.gather(*(_one(r, i) for r, i in wanted))
+                    return found
+
+                by_row = run_sync(_find_all())
+                if not by_row or self._tracklist_seq != list_id:
+                    return
+                client = SpotifyWebClient()
+                client.initialize()
+                stats = self._fetch_track_playcounts(client, list(by_row.values()))
+                if self._tracklist_seq != list_id:
+                    return
+                counts = {
+                    row_id: stats[sid].get("playcount", "")
+                    for row_id, sid in by_row.items()
+                    if sid in stats
+                }
+                if counts:
+                    self._push_safe("app_update_playcounts", counts)
+                    self.log(
+                        f"Playcount filled in for {len(counts)} of {len(wanted)} track(s) by ISRC.",
+                        "debug",
+                    )
+            except Exception as e:
+                self.log(f"Playcount unavailable: {e}", "debug")
+
+        threading.Thread(target=_work, daemon=True).start()
+
     # ── Profile & History API ─────────────────────────────────────────────────
 
     def save_settings(self, cfg: dict) -> None:
         try:
-            settings_file = cache_path("gui-settings.json")
-            settings_file.parent.mkdir(parents=True, exist_ok=True)
-            settings_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            with _SETTINGS_LOCK:
+                write_json_atomic(_settings_file(), cfg)
         except Exception as e:
             self.log(f"Failed to save settings: {e}", "error")
+
+    def _update_settings(self, changes: dict) -> None:
+        """Merges `changes` into gui-settings.json as one locked step.
+
+        Merges into the file as it is on disk, not into load_settings()'s
+        view of it: that one carries defaults and MORNYE_* environment
+        values that are meant to stay out of the file until the user saves
+        the Settings form.
+
+        A file that exists but can't be parsed is set aside as
+        gui-settings.json.corrupt before being replaced, never silently
+        overwritten: the old read-modify-write turned any failed read into
+        `{}` and then wrote back only the one changed key, wiping every
+        other setting.
+        """
+        with _SETTINGS_LOCK:
+            try:
+                cfg = _read_settings_file()
+            except (ValueError, OSError) as e:
+                path = _settings_file()
+                backup = path.with_name(path.name + ".corrupt")
+                with contextlib.suppress(OSError):
+                    shutil.copy2(path, backup)
+                self.log(
+                    f"gui-settings.json was unreadable ({e}); kept a copy at {backup}",
+                    "error",
+                )
+                cfg = {}
+            cfg.update(changes)
+            write_json_atomic(_settings_file(), cfg)
 
     def save_theme(self, mode: str) -> dict:
         """Persists just the colour mode, without touching anything else.
@@ -583,40 +878,107 @@ class MornyeAPI(
         if mode not in ("auto", "light", "dark"):
             return {"ok": False, "error": f"unknown theme mode: {mode}"}
         try:
-            cfg = self.load_settings() or {}
-            cfg["theme"] = mode
-            self.save_settings(cfg)
+            self._update_settings({"theme": mode})
             return {"ok": True, "theme": mode}
         except Exception as e:
             self.log(f"Failed to save theme: {e}", "error")
             return {"ok": False, "error": str(e)}
 
-    #: Accents the frontend has an --accent-* block for (styles.css). Kept
-    #: here as well so an unknown value can't be written to disk and then
-    #: applied at boot as a data-accent nothing styles.
-    ACCENTS = ("green", "blue", "purple", "pink", "orange", "red", "cyan", "amber")
+    #: Accents the frontend has a block for (css/accents.css; amber, the
+    #: default, is tokens.css itself). Kept here as well so an unknown value
+    #: can't be written to disk and then applied at boot as a data-accent
+    #: nothing styles.
+    ACCENTS = (
+        "amber",
+        "teal",
+        "green",
+        "blue",
+        "purple",
+        "pink",
+        "orange",
+        "red",
+        "cyan",
+    )
+    #: Matches BRAND_VERSION in frontend/app.js: stored next to the accent so
+    #: the one-off teal/green -> amber migration there runs once per install.
+    BRAND_VERSION = 3
 
     def save_accent(self, accent: str) -> dict:
         """Persists the accent colour, same reasoning as save_theme()."""
-        accent = str(accent or "green")
+        accent = str(accent or "amber")
         if accent not in self.ACCENTS:
             return {"ok": False, "error": f"unknown accent: {accent}"}
         try:
-            cfg = self.load_settings() or {}
-            cfg["accent"] = accent
-            self.save_settings(cfg)
+            self._update_settings({"accent": accent, "brand": self.BRAND_VERSION})
             return {"ok": True, "accent": accent}
         except Exception as e:
             self.log(f"Failed to save accent: {e}", "error")
             return {"ok": False, "error": str(e)}
 
+    #: Row and gap density of the GUI (N4): frontend/css/layout.css.
+    DENSITIES = ("extra-compact", "compact", "comfortable", "large", "extra-large")
+
+    def set_page_zoom(self, factor: float) -> dict:
+        """Zoom the whole page natively (the 'large' density).
+
+        WKWebView's pageZoom is the same zoom as Cmd-+ in Safari: layout,
+        media queries and getBoundingClientRect all agree, so popovers and
+        tooltips stay where they belong — CSS zoom does not promise that in
+        WebKit. Cocoa only; elsewhere the frontend falls back to CSS zoom.
+        """
+        try:
+            factor = min(max(float(factor), 0.5), 2.0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid zoom factor"}
+        if sys.platform != "darwin" or not self._window:
+            return {"ok": False, "error": "native zoom unavailable"}
+        try:
+            from PyObjCTools import AppHelper
+            from webview.platforms.cocoa import BrowserView
+
+            view = BrowserView.instances.get(self._window.uid)
+            webview_ = getattr(view, "webview", None)
+            if webview_ is None or not hasattr(webview_, "setPageZoom_"):
+                return {"ok": False, "error": "native zoom unavailable"}
+            AppHelper.callAfter(webview_.setPageZoom_, factor)
+            return {"ok": True, "zoom": factor}
+        except Exception as e:
+            _quiet_log.debug("Native page zoom failed", exc_info=True)
+            return {"ok": False, "error": str(e)}
+
+    def save_density(self, density: str) -> dict:
+        """Persists the density, same reasoning as save_theme()."""
+        density = str(density or "comfortable")
+        if density not in self.DENSITIES:
+            return {"ok": False, "error": f"unknown density: {density}"}
+        try:
+            self._update_settings({"density": density})
+            return {"ok": True, "density": density}
+        except Exception as e:
+            self.log(f"Failed to save density: {e}", "error")
+            return {"ok": False, "error": str(e)}
+
+    #: The look of the GUI: "console" is the monospace console look,
+    #: "music" the music-app look (frontend/css/music-tokens.css and
+    #: music.css, keyed off data-style="music" on <html> and <body>).
+    STYLES = ("music", "console")
+
+    def save_style(self, style: str) -> dict:
+        """Persists the interface style, same reasoning as save_theme()."""
+        style = str(style or self.STYLES[0])
+        if style not in self.STYLES:
+            return {"ok": False, "error": f"unknown style: {style}"}
+        try:
+            self._update_settings({"style": style})
+            return {"ok": True, "style": style}
+        except Exception as e:
+            self.log(f"Failed to save style: {e}", "error")
+            return {"ok": False, "error": str(e)}
+
     def load_settings(self) -> dict:
         try:
-            settings_file = cache_path("gui-settings.json")
-            if settings_file.exists():
-                settings = json.loads(settings_file.read_text(encoding="utf-8"))
-            else:
-                settings = {}
+            with _SETTINGS_LOCK:
+                settings = _read_settings_file()
             if isinstance(settings, dict):
                 from .core.animated_artwork import (
                     artwork_api_url,
@@ -628,6 +990,14 @@ class MornyeAPI(
                     animated_artworks_enabled_by_default(),
                 )
                 settings.setdefault("animated_artwork_api_url", artwork_api_url())
+                settings.setdefault("sound_enabled", True)
+                settings.setdefault("notification_sound", True)
+                # MORNYE_<SETTING> environment variables (core/env_settings):
+                # the page shows them until something is saved from it.
+                from .core.env_settings import gui_env_defaults
+
+                for key, value in gui_env_defaults().items():
+                    settings.setdefault(key, value)
                 return settings
         except Exception as e:
             self.log(f"Failed to load settings: {e}", "error")
@@ -666,15 +1036,15 @@ class MornyeAPI(
         from .core.network_destinations import (
             DESTINATIONS,
             DestinationError,
-            SMBBackend,
+            create_backend,
         )
 
         profile = DESTINATIONS.get(str(profile_id))
         if profile is None:
-            return {"ok": False, "error": "That SMB destination no longer exists."}
+            return {"ok": False, "error": "That network destination no longer exists."}
         try:
             secret = DESTINATIONS.credentials(profile, password, owner=self.owner)
-            return SMBBackend(profile, profile.username, secret).test_connection()
+            return create_backend(profile, profile.username, secret).test_connection()
         except DestinationError as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -683,22 +1053,43 @@ class MornyeAPI(
             DESTINATIONS,
             DestinationError,
             retained_staging_directory,
-            SMBBackend,
+            create_backend,
         )
 
         profile = DESTINATIONS.get(str(profile_id))
         if profile is None:
-            return {"ok": False, "error": "That SMB destination no longer exists."}
+            return {"ok": False, "error": "That network destination no longer exists."}
         try:
             stage = retained_staging_directory(self.owner, str(staging_id))
             password = DESTINATIONS.credentials(profile, owner=self.owner)
-            SMBBackend(profile, profile.username, password).upload_tree(stage)
+            create_backend(profile, profile.username, password).upload_tree(stage)
             shutil.rmtree(stage)
             return {"ok": True, "message": "Retained files delivered and verified."}
         except DestinationError as exc:
             return {"ok": False, "error": str(exc)}
 
     # ── Extension Registry API ─────────────────────────────────────────────
+
+    def _install_download_extensions(self) -> None:
+        """Install the registries' download extensions in the background,
+        then tell the page so it re-reads the provider list.
+
+        Before, this ran only at startup and said nothing when it finished:
+        a first launch, or a registry added later, left Settings with an
+        empty provider list until the next restart.
+        """
+
+        def run() -> None:
+            try:
+                from .extensions.manager import ExtensionManager
+
+                ExtensionManager(auto_install_downloads=True)
+            except Exception as e:
+                self.log(f"Could not install download extensions: {e}", "warn")
+            with contextlib.suppress(Exception):
+                self._push("app_extensions_changed")
+
+        threading.Thread(target=run, daemon=True).start()
 
     def get_registries(self) -> list | dict:
         """Returns every known extension-registry URL with its origin
@@ -718,6 +1109,10 @@ class MornyeAPI(
 
             registries = registry_config.add_registry(url)
             self.log(f"Registry added: {url}", "debug")
+            # A registry is only a list until its extensions are installed:
+            # install the download ones now, the same way startup does, so the
+            # provider list fills without a restart.
+            self._install_download_extensions()
             return {"ok": True, "registries": registries}
         except Exception as e:
             self.log(f"Failed to add registry: {e}", "error")
@@ -809,8 +1204,8 @@ class MornyeAPI(
             from .core.session_memory import remove_url_from_history_async
 
             run_sync(remove_url_from_history_async(url))
-        except Exception:
-            pass
+        except Exception as exc:
+            self.log(f"Could not remove the link from the history: {exc}", "warn")
 
     def save_profile_data(self, name, cfg) -> bool | None:
         try:
@@ -837,10 +1232,11 @@ class MornyeAPI(
             self.log(f"Failed to delete profile: {e}", "error")
             return False
 
-    def check_qobuz_api(self, url):
-        return self._check_api_endpoint_sync(url)
+    # The Qobuz/Tidal custom-API checks are gone with the options they
+    # checked: the provider APIs are now each JS extension's own settings
+    # (see api_mixins/extension_settings.py).
 
-    def check_tidal_api(self, url):
+    def check_animated_artwork_api(self, url):
         return self._check_api_endpoint_sync(url)
 
     def _check_api_endpoint_sync(self, url):
@@ -871,8 +1267,33 @@ class MornyeAPI(
         if self._window:
             self._window.minimize()
 
+    def _toggle_zoom_macos(self) -> bool:
+        """Toggle the native macOS zoom on the frameless window.
+
+        pywebview's Cocoa backend implements maximize() as a resize to the
+        screen size anchored at the window's current origin (so it overflows
+        the screen) and restore() as deminiaturize, which does nothing for a
+        window that isn't minimised: the green dot could grow the window but
+        never bring it back. NSWindow.zoom: fills the visible frame (menu bar
+        and Dock excluded) and toggles back to the previous frame.
+        """
+        native = getattr(self._window, "native", None)
+        if native is None:
+            return False
+        try:
+            from PyObjCTools import AppHelper
+
+            AppHelper.callAfter(native.zoom_, None)
+        except Exception:
+            _quiet_log.debug("Native macOS zoom failed", exc_info=True)
+            return False
+        self._is_maximized = not getattr(self, "_is_maximized", False)
+        return True
+
     def WindowToggleMaximise(self) -> None:
         if not self._window:
+            return
+        if sys.platform == "darwin" and self._toggle_zoom_macos():
             return
         if getattr(self, "_is_maximized", False):
             self._window.restore()
@@ -923,7 +1344,7 @@ class MornyeAPI(
                     self._window.maximize()
                     self._is_maximized = True
                 except Exception:
-                    pass
+                    _quiet_log.debug("Window maximize fallback failed", exc_info=True)
         else:
             self._window.maximize()
             self._is_maximized = True
@@ -941,6 +1362,11 @@ class MornyeAPI(
         folder browser instead, since a browser cannot open a native dialog
         that returns a real filesystem path on the server.
         """
+        if self._window and folder_dialog_is_builtin():
+            # Opened in the page, the same picker the web build uses, which
+            # ends in set_download_dir(). See folder_dialog_is_builtin().
+            self._push("openDownloadFolderBrowser")
+            return
         if self._window:
             dialog_type = getattr(webview, "FileDialog", None)
             if dialog_type is None:
@@ -960,8 +1386,22 @@ class MornyeAPI(
         """Return the user's home dir for desktop and browser folder pickers."""
         return str(Path.home())
 
+    def get_network_shares(self) -> dict:
+        """Network shares this machine has mounted, for the library pickers."""
+        from .core.network_paths import describe_shares
+
+        try:
+            return {"ok": True, "shares": describe_shares()}
+        except Exception as e:
+            return {"ok": False, "shares": [], "error": str(e)}
+
     def browse_folder(self, path: str | None = None) -> dict:
         """List subdirectories and files for a folder, matching the web-mode /api/browse-folder payload."""
+        if path:
+            from .core.network_paths import resolve_library_path
+
+            mapped, _error = resolve_library_path(path)
+            path = mapped or path
         base = Path(path).expanduser() if path else Path.home()
         try:
             base = base.resolve()
@@ -999,6 +1439,40 @@ class MornyeAPI(
             "files": files,
         }
 
+    def _notify_target_for_run(self):
+        """(target, report) for this run's environment-configured notifier.
+
+        `report` is a RunReport to install as a hook when the notifier wants
+        one message per run ("summary"), else None. (None, None) when
+        MORNYE_NOTIFY is unset; a misconfigured one is logged, not raised —
+        a broken notifier must not cost the download.
+        """
+        try:
+            from .core.notifiers import target_from_env
+
+            target = target_from_env()
+        except Exception as exc:
+            self.log(f"Notifications are misconfigured: {exc}", "warn")
+            return None, None
+        if target is None:
+            return None, None
+        if target.on == "summary":
+            from .core.report import RunReport
+
+            return target, RunReport()
+        return target, None
+
+    def get_download_dir(self) -> dict:
+        """The folder downloads go to right now.
+
+        The page used to show a "~/Music/Mornye" written into its HTML until
+        the folder was changed, so a container started with
+        MORNYE_DOWNLOAD_DIR (or a per-account folder in multi-user mode)
+        displayed a path nothing was saved to (issue #254). The page asks
+        for the real one at start-up.
+        """
+        return {"download_dir": self.download_dir}
+
     def set_download_dir(self, path: str) -> dict:
         """Web-mode equivalent of choose_folder(): sets the download
         directory to a path chosen via the server-side folder browser
@@ -1027,6 +1501,37 @@ class MornyeAPI(
             self.log(f"Opened config folder: {config_dir}", "ok")
         except Exception as e:
             self.log(f"Failed opening config folder: {e}", "error")
+
+    def reveal_in_folder(self, path) -> dict:
+        """Shows a music file selected in the system file manager (Finder,
+        Explorer; on Linux its folder opens).
+
+        Desktop window only: it is left out of the web interface's allowed
+        methods (webapp.py), where it would open a window on the server.
+        Only an existing audio file is accepted, and it is shown, never
+        opened, so nothing the path names can run.
+        """
+        from .core.playlist_sync import AUDIO_EXTENSIONS
+
+        try:
+            p = Path(str(path or "")).expanduser()
+            if not p.is_absolute() or not p.is_file():
+                return {
+                    "ok": False,
+                    "error": "That file is not on this computer any more.",
+                }
+            if p.suffix.lower() not in AUDIO_EXTENSIONS:
+                return {"ok": False, "error": "Only music files can be shown."}
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(p)])
+            elif sys.platform == "win32":
+                subprocess.Popen(["explorer", f"/select,{p}"])
+            else:
+                subprocess.Popen(["xdg-open", str(p.parent)])
+            return {"ok": True}
+        except Exception as e:
+            self.log(f"Failed showing {path}: {e}", "error")
+            return {"ok": False, "error": str(e)}
 
     def open_url(self, url) -> None:
         """Opens an http(s) URL in the user's browser.
@@ -1087,6 +1592,36 @@ class MornyeAPI(
             daemon=True,
         ).start()
 
+    def _spotify_playcounts(self, url: str) -> dict:
+        """Play counts for a Spotify link, by track id; {} when unavailable.
+
+        Runs in a worker thread, alongside the metadata fetch.
+        """
+        try:
+            from .core.spotfetch import SpotifyWebClient
+
+            sp_client = SpotifyWebClient()
+            sp_client.initialize()
+            lower_url = url.lower()
+            if "/artist/" in lower_url or "spotify:artist:" in lower_url:
+                return {}
+            if playlist_match := re.search(r"playlist[:/]([a-zA-Z0-9]+)", url):
+                self.log("Attempting to fetch playcount…", "debug")
+                return sp_client.get_playlist_stats(playlist_match.group(1)) or {}
+            if album_match := re.search(r"album[:/]([A-Za-z0-9]+)", url):
+                self.log(
+                    "Attempting to fetch playcount for album (fast mode)…", "debug"
+                )
+                return sp_client.get_album_stats(album_match.group(1)) or {}
+            if track_match := re.search(r"track[:/]([a-zA-Z0-9]+)", url):
+                self.log("Attempting to fetch playcount…", "debug")
+                track_id = track_match.group(1)
+                stats = sp_client.get_track_stats(track_id)
+                return {track_id: stats["playcount"]} if stats.get("playcount") else {}
+        except Exception as exc:
+            self.log(f"Playcount unavailable: {type(exc).__name__}", "debug")
+        return {}
+
     async def _fetch_metadata_task(self, url) -> None:
         try:
             self.set_progress("Retrieving metadata…")
@@ -1123,9 +1658,23 @@ class MornyeAPI(
             # Returns (name, tracks) OR (name, tracks, cover) OR (name, tracks, cover, meta).
             from .core.metadata_fallback import get_url_with_fallback
 
-            result = await get_url_with_fallback(
-                stripped, lambda: metadata_client_for(url)
+            # Spotify play counts need only the link, so they are fetched
+            # while the metadata loads instead of after it: a separate
+            # client with its own session, close to a second of waiting
+            # that used to come on top of the metadata.
+            playcount_task = (
+                asyncio.ensure_future(asyncio.to_thread(self._spotify_playcounts, url))
+                if url_host_matches(url, "spotify.com")
+                else None
             )
+            try:
+                result = await get_url_with_fallback(
+                    stripped, lambda: metadata_client_for(url)
+                )
+            except BaseException:
+                if playcount_task is not None:
+                    playcount_task.cancel()
+                raise
             collection_name = result[0]
             tracks = result[1]
             collection_cover = result[2] if len(result) > 2 else ""
@@ -1142,63 +1691,44 @@ class MornyeAPI(
                 cover = getattr(tracks[0], "cover_url", "") or ""
 
             if not tracks:
+                if playcount_task is not None:
+                    playcount_task.cancel()
                 self.log("No tracks found at this URL.", "error")
                 return
 
             self.current_tracks = tracks
+            self.current_playlist_name = collection_name if is_playlist else ""
+            list_id = self._remember_tracklist(tracks, url, self.current_playlist_name)
             track_data = []
 
-            # Retrieve playcount from Spotify if applicable (non-blocking)
-            playcount_map = {}
-            if url_host_matches(url, "spotify.com"):
+            playcount_map: dict = {}
+            if playcount_task is not None:
                 try:
-                    from .core.spotfetch import SpotifyWebClient
-
-                    sp_client = SpotifyWebClient()
-
-                    try:
-                        # Initialize with timeout (5 seconds)
-                        sp_client.initialize()
-
-                        # Try to extract playlist / track / artist info from URL
-
-                        playlist_match = re.search(r"playlist[:/]([a-zA-Z0-9]+)", url)
-                        track_match = re.search(r"track[:/]([a-zA-Z0-9]+)", url)
-                        album_match = re.search(r"album[:/]([A-Za-z0-9]+)", url)
-                        lower_url = url.lower()
-                        is_artist = (
-                            "/artist/" in lower_url or "spotify:artist:" in lower_url
-                        )
-
-                        if playlist_match:
-                            self.log("Attempting to fetch playcount…", "debug")
-                            playlist_id = playlist_match.group(1)
-                            playcount_map = sp_client.get_playlist_stats(playlist_id)
-                        elif track_match and len(tracks) == 1 and not is_artist:
-                            self.log("Attempting to fetch playcount…", "debug")
-                            track_id = track_match.group(1)
-                            stats = sp_client.get_track_stats(track_id)
-                            if stats.get("playcount"):
-                                playcount_map[track_id] = stats.get("playcount")
-                        elif album_match:
-                            self.log(
-                                "Attempting to fetch playcount for album (fast mode)…",
-                                "debug",
-                            )
-                            album_id = album_match.group(1)
-                            playcount_map = sp_client.get_album_stats(album_id)
-                        elif is_artist:
-                            playcount_map = {}
-                        else:
-                            pass
-                    except Exception as auth_err:
-                        self.log(
-                            f"Playcount unavailable: {type(auth_err).__name__}",
-                            "debug",
-                        )
-
+                    playcount_map = await playcount_task or {}
                 except Exception:
-                    pass  # Silently skip playcount on any error
+                    _quiet_log.debug("Playcount lookup failed", exc_info=True)
+            # A track link's count is kept only when the link did give one
+            # track (an artist link can contain "/track/" further along).
+            if (
+                len(tracks) != 1
+                and re.search(r"track[:/]", url)
+                and not re.search(r"(playlist|album)[:/]", url)
+            ):
+                playcount_map = {}
+
+            # Apple Music ranks an artist's Top Songs itself (no play counts):
+            # their order, keyed by ISRC and by song id, ranks the rows.
+            top_rank: dict[str, int] = {}
+            for rank, song in enumerate(
+                collection_meta.get("top_songs") or [], start=1
+            ):
+                for key in (
+                    song.get("isrc"),
+                    song.get("id"),
+                    f"apple_{song.get('id')}",
+                ):
+                    if key and key not in top_rank:
+                        top_rank[str(key)] = rank
 
             # ── Enhanced metadata-extraction loop ──
             for i, t in enumerate(tracks):
@@ -1232,6 +1762,7 @@ class MornyeAPI(
                 track_data.append(
                     {
                         "index": i,
+                        "list_id": list_id,
                         "id": track_id,
                         "title": title,
                         "artist": artist,
@@ -1250,6 +1781,21 @@ class MornyeAPI(
                         "external_url": getattr(t, "external_url", ""),
                         "preview_url": getattr(t, "preview_url", ""),
                         "playcount": playcount,
+                        # Apple Music: the album's popularity of the track
+                        # (0-1) and its place among the artist's Top Songs.
+                        "popularity": (getattr(t, "extra_info", None) or {}).get(
+                            "apple_popularity"
+                        ),
+                        "top_rank": top_rank.get(str(getattr(t, "isrc", "") or ""))
+                        or top_rank.get(str(track_id)),
+                        "credits": (getattr(t, "extra_info", None) or {}).get(
+                            "apple_credits"
+                        )
+                        or [],
+                        # Lets an artist page sort its releases into albums,
+                        # singles & EPs, and other artists' releases.
+                        "album_type": getattr(t, "album_type", "") or "",
+                        "album_artist": getattr(t, "album_artist", "") or "",
                         "release_date": getattr(t, "release_date", ""),
                         "copyright": getattr(t, "copyright", ""),
                         # For the album card's technical sheet. Every provider
@@ -1271,22 +1817,62 @@ class MornyeAPI(
                 display_artist = ""
                 display_artist_url = ""
                 display_artists_data: list = []
+            elif is_playlist:
+                # A playlist is by its curator, not by whoever sings its first
+                # track: that put "Justice, Tame Impala, SZA, …" under "Top
+                # 100: Global", as one link that led nowhere.
+                display_title = collection_name
+                display_artist = collection_meta.get("owner", "") or ""
+                display_artist_url = ""
+                display_artists_data = []
             else:
                 display_title = collection_name
                 display_artist = tracks[0].artists if tracks else ""
                 display_artist_url = tracks[0].artist_url if tracks else ""
                 display_artists_data = (tracks[0].artists_data if tracks else []) or []
+                # An album is by its album artist, not by everyone on its
+                # first track: "Babyface Ray, Babyface" headed Babyface Ray's
+                # album because track 1 has a guest. A track link keeps the
+                # track's own credits.
+                is_track_link = len(tracks) == 1 and bool(
+                    re.search(r"(track|song)[:/]|/album/[^?]*[?&]i=\d+", lower_url)
+                )
+                album_artist = (
+                    str(getattr(tracks[0], "album_artist", "") or "") if tracks else ""
+                )
+                owner_names = (
+                    list(getattr(tracks[0], "album_artist_names", None) or [])
+                    if tracks
+                    else []
+                )
+                if album_artist and owner_names and not is_track_link:
+                    owners = {n.lower() for n in owner_names}
+                    display_artist = album_artist
+                    display_artists_data = [
+                        a
+                        for a in display_artists_data
+                        if str(a.get("name", "")).lower() in owners
+                    ]
 
             if is_artist:
+                # The hero is a wide banner, so it takes the artist's header
+                # image like Spotify's own page does; the square avatar stays
+                # the cover everywhere else (the fetch history thumbnail).
                 self.set_metadata(
                     display_title,
                     display_artist,
-                    cover,
+                    collection_meta.get("header") or cover,
                     badge,
                     artist_listeners=collection_meta.get("listeners"),
                     artist_rank=collection_meta.get("rank"),
                     artist_verified=collection_meta.get("verified", False),
                     artist_biography=collection_meta.get("biography", ""),
+                    artist_concerts=collection_meta.get("concerts"),
+                    artist_avatar=collection_meta.get("avatar") or cover,
+                    artist_logo=collection_meta.get("logo", ""),
+                    artist_video=collection_meta.get("header_video", ""),
+                    artist_bg_color=collection_meta.get("bg_color", ""),
+                    artist_text_color=collection_meta.get("text_color", ""),
                 )
             else:
                 self.set_metadata(
@@ -1312,14 +1898,24 @@ class MornyeAPI(
             self.set_progress("Ready for download.")
 
             try:
+                from urllib.parse import urlparse
+
                 from .core.session_memory import add_url_to_history_async
 
                 _lower = url.lower()
+                # By host, not substring: "music.apple.com" may sit anywhere
+                # in a URL that is not Apple's.
+                _host = (urlparse(_lower).hostname or "") if "://" in _lower else ""
+                _apple = _host == "music.apple.com" or _host.endswith(
+                    ".music.apple.com"
+                )
                 if (
                     "/track/" in _lower
                     or _lower.startswith("spotify:track:")
                     or "watch?v=" in _lower
                     or "youtu.be" in _lower
+                    or (_apple and "/song/" in _lower)
+                    or ("/album/" in _lower and re.search(r"[?&]i=\d+", _lower))
                 ):
                     _url_type = "track"
                 elif "/album/" in _lower or _lower.startswith("spotify:album:"):
@@ -1349,12 +1945,15 @@ class MornyeAPI(
                     artist=_artist,
                 )
             except Exception:
-                pass
+                _quiet_log.debug(
+                    "Could not add %s to the fetch history", url, exc_info=True
+                )
 
-            try:
-                self._push("showTracklist", track_data)
-            except Exception:
-                pass
+            self._push("showTracklist", track_data)
+            # Apple Music and the other services publish no play counts:
+            # look them up on Spotify by ISRC, behind the table.
+            if not url_host_matches(url, "spotify.com"):
+                self._start_isrc_playcounts(track_data, list_id)
 
         except Exception as e:
             self.log(f"Error fetching metadata: {e!s}", "error")
@@ -1362,19 +1961,148 @@ class MornyeAPI(
 
     # ── Phase 2: Download ─────────────────────────────────────────────────────
 
-    def download_tracks(self, selected_indices, config) -> None:
-        if self._download_queue is not None:
-            payload = self._download_job_payload(selected_indices, config)
-            if payload is not None:
-                self._submit_download_job(payload)
+    def _remember_tracklist(self, tracks: list, url: str, playlist_name: str) -> int:
+        """Keeps a tracklist shown on Home; its id rides on every pushed track."""
+        self._tracklist_seq += 1
+        self._tracklists[self._tracklist_seq] = (list(tracks), url or "", playlist_name)
+        while len(self._tracklists) > 16:
+            self._tracklists.popitem(last=False)
+        return self._tracklist_seq
+
+    def download_tracks(self, selected_indices, config, list_id=None) -> None:
+        """Downloads tracks picked out of a tracklist shown on Home.
+
+        `list_id` names that tracklist (every track the page got carries it).
+        The Queue can hold tracks from several lists by the time it starts,
+        and positions read against whatever was fetched last downloaded the
+        wrong tracks into the wrong playlist (issue #277). Without it the
+        current list is meant, as before.
+        """
+        context = None
+        if list_id is not None:
+            try:
+                context = self._tracklists.get(int(list_id))
+            except (TypeError, ValueError):
+                context = None
+            if context is None:
+                self.log(
+                    "That list is no longer loaded: open it again and re-queue "
+                    "its tracks.",
+                    "error",
+                )
+                self._push_safe("app_download_finished", False)
                 return
+        payload = self._download_job_payload(selected_indices, config, context)
+        if payload is not None:
+            if self._download_queue is not None:
+                self._submit_download_job(payload)
+            else:
+                # Self-contained in the desktop window too: the batch may wait
+                # for the one before it, and by then Home can show another list.
+                payload["_stop_generation"] = self._current_stop_generation()
+                self._start_download_job(payload)
+            return
+        if context is not None and context[0] is not self.current_tracks:
+            self.log("Could not queue these tracks.", "error")
+            self._push_safe("app_download_finished", False)
+            return
         threading.Thread(
             target=self._download_task,
             args=(selected_indices, config),
+            kwargs={"expected_generation": self._current_stop_generation()},
             daemon=True,
         ).start()
 
-    def _download_job_payload(self, selected_indices, config) -> dict | None:
+    def save_playlist_m3u(self, config=None, list_id=None) -> dict:
+        """Writes the M3U of a playlist shown on Home, downloading nothing.
+
+        For a playlist whose M3U was deleted, or never written: its tracks are
+        looked up in the download folder (every playlist folder in it) and
+        in the "existing library folders", and the file goes where a download
+        of the playlist puts it — ``<folder>/<Playlist>/<Playlist>.m3u8`` —
+        listing the tracks found, in the playlist's order.
+        """
+        from .core.models import TrackMetadata
+
+        config = dict(config or {})
+        context = None
+        if list_id is not None:
+            try:
+                context = self._tracklists.get(int(list_id))
+            except (TypeError, ValueError):
+                context = None
+        if context is None:
+            context = (
+                self.current_tracks,
+                self.current_url or "",
+                getattr(self, "current_playlist_name", ""),
+            )
+        listed, _url, playlist_name = context
+        tracks = [t for t in listed if isinstance(t, TrackMetadata)]
+        if not (playlist_name or "").strip() or not tracks:
+            return {"ok": False, "error": "Open a playlist first."}
+        return self._write_playlist_m3u(config, playlist_name, tracks)
+
+    def _write_playlist_m3u(
+        self, config: dict, playlist_name: str, tracks: list, *, quiet: bool = False
+    ) -> dict:
+        """Rewrites a playlist's M3U to `tracks`, from the files on disk.
+
+        Shared by "Save .m3u8" and the followed-playlist check, which calls
+        it with the playlist's full current listing so a track that left the
+        playlist leaves its M3U too (issue #280). `quiet` keeps a scheduled
+        check's success out of the toasts.
+        """
+        fmt = str(config.get("m3u_format") or "m3u8").lower()
+        if fmt == "none":
+            return {
+                "ok": False,
+                "error": "Playlist files are switched off in Settings (M3U format).",
+            }
+        if config.get("network_destination_id") or config.get("output_path"):
+            return {
+                "ok": False,
+                "error": "Not available with a network destination or an exact "
+                "output path.",
+            }
+
+        from .core.network_destinations import normalize_mounted_path
+        from .core.playlist_sync import library_scan_dirs_from
+        from .downloader import DownloadOptions, MornyeDownloader
+
+        opts = DownloadOptions(
+            output_dir=normalize_mounted_path(self.download_dir),
+            filename_format=config.get("filename_format") or "{title} - {artist}",
+            use_track_numbers=config.get("use_track_numbers") is True,
+            use_album_track_numbers=config.get("use_album_track_numbers") is True,
+            first_artist_only=config.get("first_artist_only") is True,
+            create_playlist_subfolders=config.get("create_playlist_subfolders")
+            is not False,
+            m3u_format=fmt,
+            library_scan_dirs=library_scan_dirs_from(config.get("library_scan_dirs")),
+        )
+        try:
+            target, count = run_sync(
+                MornyeDownloader.write_playlist_m3u_async(opts, playlist_name, tracks)
+            )
+        except Exception as exc:
+            _quiet_log.warning("Could not write the playlist file", exc_info=True)
+            return {"ok": False, "error": f"Could not write the playlist file: {exc}"}
+        if target is None:
+            return {
+                "ok": False,
+                "error": "None of this playlist's tracks are in the download "
+                "folder yet: download it first.",
+            }
+        self.log(
+            f"Playlist file written: {target} ({count} track(s))",
+            "debug" if quiet else "ok",
+        )
+        return {"ok": True, "path": str(target), "found": count, "total": len(tracks)}
+
+    def _download_job_payload(
+        self, selected_indices, config, context: tuple | None = None
+    ) -> dict | None:
         """One download request, in a form that outlives the process.
 
         The tracks themselves rather than their positions: `current_tracks`
@@ -1383,20 +2111,32 @@ class MornyeAPI(
         indices ride along only so the page that asked can close the right
         rows when the batch ends. None when a selected track cannot be written
         down; the batch then runs the old, unpersisted way rather than not at
-        all.
+        all. `context` is ``(tracks, url, playlist_name)`` of the tracklist the
+        indices point into; the current one when not given.
         """
+        if context is None:
+            context = (
+                self.current_tracks,
+                self.current_url or "",
+                getattr(self, "current_playlist_name", ""),
+            )
+        listed, url, playlist_name = context
         try:
             indices = [int(i) for i in selected_indices]
-            tracks = [self.current_tracks[i].model_dump(mode="json") for i in indices]
+            tracks = [listed[i].model_dump(mode="json") for i in indices]
         except (AttributeError, IndexError, TypeError, ValueError):
             return None
         return {
             "indices": indices,
             "tracks": tracks,
-            "source_url": self.current_url or "",
+            "source_url": url,
             # Decided now, against the tracklist the user was looking at:
             # after a restart there is no tracklist left to compare with.
-            "whole": sorted(indices) == list(range(len(self.current_tracks))),
+            "whole": _covers_whole_list(indices, listed),
+            # Only recorded with a failure (core/failed_tracks.py), never a
+            # folder for this job: a whole playlist gets its folder from the
+            # downloader, and "playlist_name" would nest it twice.
+            "collection_name": playlist_name,
             "config": dict(config or {}),
             "session": self._session_id,
         }
@@ -1417,7 +2157,10 @@ class MornyeAPI(
             queue = self._download_queue
             if queue is None:
                 return
-            queue.submit(self.owner, payload)
+            payload = dict(payload)
+            with self._active_download_events_lock:
+                payload.setdefault("_stop_generation", self._stop_generation)
+                queue.submit(self.owner, payload)
         except QueueFullError as exc:
             self.log(
                 f"{exc.pending} downloads are already waiting (limit {exc.limit}); "
@@ -1435,6 +2178,14 @@ class MornyeAPI(
         session id and finishes as a background download, since no open page
         dispatched it (see app_background_download_finished in app.js).
         """
+        retry_keys = payload.get("retry_keys")
+        try:
+            return self._run_download_job(payload)
+        finally:
+            if retry_keys:
+                self._retries_in_flight().difference_update(retry_keys)
+
+    def _run_download_job(self, payload: dict) -> dict:
         from .core.models import TrackMetadata
 
         indices = [int(i) for i in payload.get("indices") or []]
@@ -1442,17 +2193,49 @@ class MornyeAPI(
         if len(raw_tracks) != len(indices):
             msg = "Malformed download job: tracks and indices do not match"
             raise ValueError(msg)
+        retry_keys = payload.get("retry_keys")
+        if retry_keys is not None:
+            # A retry runs only what is still listed. Its tracks were copied
+            # into the job when it was queued; one cleared from the list (or
+            # downloaded by another job) since then is dropped here, so a
+            # Clear also empties the retries already waiting, those
+            # restored after a restart included (issue #284).
+            from .core import failed_tracks
+
+            if len(retry_keys) != len(indices):
+                msg = "Malformed retry job: keys and tracks do not match"
+                raise ValueError(msg)
+            listed = failed_tracks.listed_keys(getattr(self, "owner", "") or "")
+            kept = [n for n, key in enumerate(retry_keys) if str(key) in listed]
+            if not kept:
+                return {"tracks": 0}
+            raw_tracks = [raw_tracks[n] for n in kept]
+            indices = list(range(len(kept)))
+        expected_generation = payload.get(
+            "_stop_generation", self._current_stop_generation()
+        )
+        if expected_generation != self._current_stop_generation():
+            raise RuntimeError("Cancelled before starting.")
         tracks = {
             i: TrackMetadata.model_validate(t)
             for i, t in zip(indices, raw_tracks, strict=True)
         }
+        playlist_tracks = [
+            TrackMetadata.model_validate(track)
+            for track in payload.get("playlist_tracks") or []
+        ]
         self._download_task(
             indices,
             dict(payload.get("config") or {}),
             tracks_by_index=tracks,
             source_url=str(payload.get("source_url") or ""),
             whole=bool(payload.get("whole")),
+            playlist_name=str(payload.get("playlist_name") or ""),
+            playlist_tracks=playlist_tracks,
+            collection_name=str(payload.get("collection_name") or ""),
             announce=payload.get("session") == self._session_id,
+            is_retry=retry_keys is not None,
+            expected_generation=expected_generation,
         )
         return {"tracks": len(indices)}
 
@@ -1482,7 +2265,18 @@ class MornyeAPI(
         )
         self._download_lock.acquire()
 
-    def _download_task(self, selected_indices, config, **batch) -> None:
+    def _current_stop_generation(self) -> int:
+        with self._active_download_events_lock:
+            return self._stop_generation
+
+    def _download_task(
+        self,
+        selected_indices,
+        config,
+        *,
+        expected_generation: int | None = None,
+        **batch,
+    ) -> None:
         """Runs one batch start to finish, never overlapping another one.
 
         The lock is taken and released here rather than around the body
@@ -1491,11 +2285,101 @@ class MornyeAPI(
         that would not build — would otherwise leave it held, and every
         later download in the process would wait on it forever.
         """
-        self._await_download_slot(selected_indices)
+        with self._active_download_events_lock:
+            if (
+                expected_generation is not None
+                and expected_generation != self._stop_generation
+            ):
+                self.log("Download stopped before it started.", "warning")
+                return
+            stop_event = threading.Event()
+            finish_event = threading.Event()
+            self._active_download_events.add(stop_event)
+            self._active_finish_events.add(finish_event)
+        lock_acquired = False
         try:
-            self._run_download_batch(selected_indices, config, **batch)
+            self._await_download_slot(selected_indices)
+            lock_acquired = True
+            if stop_event.is_set() or finish_event.is_set():
+                self.log("Download stopped before it started.", "warning")
+                return
+            # Settings the page does not send (timeout_s, save_lrc, …) come
+            # from MORNYE_<SETTING> when the container sets them; whatever
+            # the page did send wins (core/env_settings.py).
+            if isinstance(config, dict):
+                from .core.env_settings import gui_env_defaults
+
+                config = {**gui_env_defaults(), **config}
+            self._run_download_batch(
+                selected_indices,
+                config,
+                stop_event=stop_event,
+                finish_event=finish_event,
+                **batch,
+            )
         finally:
-            self._download_lock.release()
+            if lock_acquired:
+                self._download_lock.release()
+            with self._active_download_events_lock:
+                self._active_download_events.discard(stop_event)
+                self._active_finish_events.discard(finish_event)
+
+    def stop_all_downloads(self) -> dict[str, int | bool]:
+        """Stop current batches and cancel this account's queued downloads."""
+        with self._active_download_events_lock:
+            self._stop_generation += 1
+            active = tuple(self._active_download_events)
+            for event in active:
+                event.set()
+            queue = self._download_queue
+            cancelled_pending = (
+                queue.cancel_pending(getattr(self, "owner", "") or "")
+                if callable(getattr(queue, "cancel_pending", None))
+                else 0
+            )
+        self.log(
+            f"Stopping {len(active)} active download(s); cancelled "
+            f"{cancelled_pending} queued download(s).",
+            "warning",
+        )
+        return {
+            "ok": True,
+            "stopped": len(active),
+            "cancelled_pending": cancelled_pending,
+        }
+
+    def finish_current_downloads(self) -> dict[str, int | bool]:
+        """Let the tracks downloading now finish, then stop.
+
+        The gentle counterpart of stop_all_downloads(): nothing in flight is
+        cut off, but no further track of a running batch is started, a batch
+        still waiting for its turn never starts, and this account's queued
+        downloads are cancelled.
+        """
+        with self._active_download_events_lock:
+            # A batch that has not reached _download_task yet is caught by
+            # the generation check there.
+            self._stop_generation += 1
+            active = tuple(self._active_finish_events)
+            for event in active:
+                event.set()
+            queue = self._download_queue
+            cancelled_pending = (
+                queue.cancel_pending(getattr(self, "owner", "") or "")
+                if callable(getattr(queue, "cancel_pending", None))
+                else 0
+            )
+        self.log(
+            f"Finishing the tracks in progress in {len(active)} download(s); "
+            f"nothing else will start. Cancelled {cancelled_pending} queued "
+            "download(s).",
+            "warning",
+        )
+        return {
+            "ok": True,
+            "finishing": len(active),
+            "cancelled_pending": cancelled_pending,
+        }
 
     def _log_hires_verification(self, quality: str, redownload: bool) -> None:
         """Says what Hi-Res verification will actually do for this run.
@@ -1548,7 +2432,13 @@ class MornyeAPI(
         tracks_by_index: dict | None = None,
         source_url: str | None = None,
         whole: bool | None = None,
+        playlist_name: str = "",
+        playlist_tracks: list | None = None,
+        collection_name: str | None = None,
         announce: bool = True,
+        is_retry: bool = False,
+        stop_event: threading.Event | None = None,
+        finish_event: threading.Event | None = None,
     ) -> None:
         """One batch, start to finish.
 
@@ -1557,6 +2447,8 @@ class MornyeAPI(
         whole-collection decision; without them the batch reads the tracklist
         on screen, as it always has. `announce=False` ends the batch with
         app_background_download_finished instead of app_download_finished.
+        `is_retry` keeps the failure list from growing back: a retry only
+        updates the rows still listed (core/failed_tracks.py).
         """
         self._download_active.set()
         from .client import _CleanConsoleFormatter
@@ -1612,15 +2504,17 @@ class MornyeAPI(
             if destination_id:
                 from .core.network_destinations import (
                     DESTINATIONS,
-                    SMBBackend,
+                    create_backend,
                     create_staging_directory,
                 )
 
                 profile = DESTINATIONS.get(destination_id)
                 if profile is None:
-                    raise ValueError("The selected SMB destination no longer exists.")
+                    raise ValueError(
+                        "The selected network destination no longer exists."
+                    )
                 password = DESTINATIONS.credentials(profile, owner=self.owner)
-                smb_backend = SMBBackend(profile, profile.username, password)
+                smb_backend = create_backend(profile, profile.username, password)
                 smb_backend.test_connection()
                 staging_dir = create_staging_directory(self.owner)
                 download_output_dir = str(staging_dir)
@@ -1635,23 +2529,74 @@ class MornyeAPI(
             allow_fallback = config.get("allow_fallback", True)
             embed_lyrics = config.get("lyrics", True)
             enrich_metadata = config.get("enrich_metadata", True)
-            services = config.get("services", ["tidal", "qobuz", "deezer"])
+            raw_services = config.get("services", ["tidal", "qobuz", "deezer"])
+            services = (
+                [str(service) for service in raw_services if str(service).strip()]
+                if isinstance(raw_services, (list, tuple))
+                else []
+            )
+            preferred_service = str(
+                config.get("preferred_service") or (services[0] if services else "")
+            ).strip()
+            fallback_services = config.get("fallback_services", True) is not False
+            if preferred_service:
+                from .extensions.catalog import canonical_service_name
+
+                preferred_key = canonical_service_name(preferred_service)
+                matching_service = next(
+                    (
+                        service
+                        for service in services
+                        if canonical_service_name(str(service)) == preferred_key
+                    ),
+                    None,
+                )
+                if matching_service is None:
+                    raise ValueError(
+                        "The preferred download provider is not enabled. "
+                        "Choose an enabled provider in Settings."
+                    )
+                services = [matching_service] + [
+                    service for service in services if service != matching_service
+                ]
+                if not fallback_services:
+                    services = [matching_service]
             filename_format = config.get("filename_format", "{title} - {artist}")
             output_path = config.get("output_path") or None
             if destination_id and output_path:
                 raise ValueError(
-                    "Exact output paths cannot be used with an SMB destination; "
+                    "Exact output paths cannot be used with a network destination; "
                     "use its subfolder and filename format."
                 )
             use_track_numbers = config.get("use_track_numbers", False)
             use_album_track_numbers = config.get("use_album_track_numbers", False)
             use_artist_subfolders = config.get("use_artist_subfolders", False)
             use_album_subfolders = config.get("use_album_subfolders", False)
+            album_folder_year = config.get("album_folder_year") is True
             # The CLI and the interactive picker both default this on;
             # the GUI had no toggle at all and never passed the option,
             # so client.Mornye's own False default applied and every
             # playlist landed loose in the download folder.
             create_playlist_subfolders = config.get("create_playlist_subfolders", True)
+            library_dir: str | None = None
+            if playlist_name.strip() and create_playlist_subfolders and not output_path:
+                # The folder above is the whole library: these tracks are
+                # looked up across every playlist folder in it first, so one
+                # another playlist already has is linked from this one's M3U
+                # rather than downloaded again (issue #267).
+                library_dir = download_output_dir
+                # Tracks picked out of a playlist (a followed playlist's
+                # new ones) download as loose tracks; put them in the
+                # folder the whole playlist would have gone into: the same
+                # safe_dir_name() download_engine names that folder with, or
+                # a name ending in "." or past the length cap would split
+                # one playlist into two folders (issue #277).
+                from .core.models import safe_dir_name
+
+                download_output_dir = os.path.join(
+                    download_output_dir, safe_dir_name(playlist_name)
+                )
+                os.makedirs(download_output_dir, exist_ok=True)
             first_artist_only = config.get("first_artist_only", False)
             artist_separator = config.get("artist_separator") or None
             lyrics_providers = config.get("lyrics_providers") or [
@@ -1683,19 +2628,17 @@ class MornyeAPI(
                 "spotify",
                 "paxsenix",
             ]
-            enrich_providers = config.get("enrich_providers") or [
-                "deezer",
-                "apple",
-                "qobuz",
-                "tidal",
-                "soundcloud",
-            ]
+            enrich_providers = config.get("enrich_providers") or ["deezer", "apple"]
             from .core.transcode import is_lossless, normalize_transcode_format
 
             # The GUI sends "none" when conversion is disabled
             transcode_to = normalize_transcode_format(config.get("transcode_to"))
             transcode_bitrate = config.get("transcode_bitrate") or "320k"
             transcode_keep_original = config.get("transcode_keep_original", False)
+            # On unless switched off with a real False; only a real False
+            # lets the copy replace the original (see the note below).
+            dolby_to_ac3 = config.get("dolby_to_ac3") is not False
+            dolby_ac3_keep_original = config.get("dolby_ac3_keep_original") is not False
             # `is True`, not bool(): in --web mode this dict is an HTTP
             # request body, so a setting can arrive as the *string* "false"
             # — which bool() reads as on, and which would switch on a
@@ -1728,8 +2671,16 @@ class MornyeAPI(
                 )
                 post_download_action = "none"
                 post_download_command = ""
-            qobuz_local_api_url = config.get("qobuz_local_api_url") or None
-            tidal_custom_api = config.get("tidal_custom_api") or None
+            # Per-service quality ids from the extensions' qualityOptions.
+            # (qobuz_local_api_url / tidal_custom_api from older settings
+            # files are ignored here: the page edits the extensions'
+            # customEndpoint setting directly.)
+            raw_extension_quality = config.get("extension_quality") or {}
+            extension_quality = (
+                {str(k): str(v) for k, v in raw_extension_quality.items() if k and v}
+                if isinstance(raw_extension_quality, dict)
+                else {}
+            )
             resume = config.get("resume", True)
             timeout_s = config.get("timeout_s")
             loop_val = config.get("loop", None)
@@ -1757,7 +2708,9 @@ class MornyeAPI(
             whole_list = (
                 whole
                 if whole is not None
-                else sorted(selected_indices) == list(range(len(self.current_tracks)))
+                else _covers_whole_list(
+                    [int(i) for i in selected_indices], self.current_tracks
+                )
             )
             if from_a_link and whole_list:
                 urls_to_download = [collection_url]
@@ -1830,6 +2783,7 @@ class MornyeAPI(
             from .application import DownloadService, LegacyDownloadAdapter
             from .core.config import DownloadRequest, MornyeConfig
             from .core.download_log import record_hook
+            from .core.playlist_sync import library_scan_dirs_from
             from .downloader import DownloadOptions
 
             # The same hook the CLI installs (see launcher._run_download_async).
@@ -1843,9 +2797,31 @@ class MornyeAPI(
             # of failures ends with this call.
             from .core import failed_tracks
 
-            failed_hook = failed_tracks.hook(self.owner, collection_url)
+            if collection_name is None:
+                collection_name = (
+                    getattr(self, "current_playlist_name", "")
+                    if source_url is None
+                    else ""
+                )
+            failed_hook = failed_tracks.hook(
+                self.owner,
+                collection_url,
+                playlist_name or collection_name,
+                only_existing=is_retry,
+            )
             deferred_download_hooks: list[tuple[Any, Any]] = []
             post_delivery_hooks = [log_hook, failed_hook]
+            # Notifications configured by the environment (MORNYE_NOTIFY and
+            # friends): a GUI or --web download has no --notify flag, and a
+            # container is exactly where nobody watches the run (issue #254).
+            notify_target, notify_report = self._notify_target_for_run()
+            if notify_target is not None:
+                if notify_report is not None:
+                    post_delivery_hooks.append(notify_report)
+                else:
+                    from .core.notifiers import notify_hook
+
+                    post_delivery_hooks.append(notify_hook(notify_target))
             if destination_id:
 
                 async def defer_download_hook(result: Any, metadata: Any) -> None:
@@ -1855,17 +2831,38 @@ class MornyeAPI(
             else:
                 download_hooks = cast(Any, post_delivery_hooks)
 
+            # Request spacing (issue #279) as (min, max) seconds. A maximum
+            # below the minimum, as "min 2" with max left at 0, means a fixed
+            # delay of the minimum; DownloadConfig would refuse the pair and
+            # every download of the batch would fail.
+            def _delay_range(kind: str) -> tuple[float, float]:
+                low = max(0.0, float(config.get(f"{kind}_delay_min_s") or 0.0))
+                high = max(0.0, float(config.get(f"{kind}_delay_max_s") or 0.0))
+                return low, max(low, high)
+
+            metadata_delay = _delay_range("metadata")
+            provider_delay = _delay_range("provider")
+
             legacy_opts = DownloadOptions(
                 output_dir=download_output_dir,
                 services=services,
                 quality=quality,
                 allow_fallback=allow_fallback,
+                preferred_service=preferred_service or None,
+                fallback_services=fallback_services,
                 filename_format=filename_format,
                 use_track_numbers=use_track_numbers,
                 use_album_track_numbers=use_album_track_numbers,
                 use_artist_subfolders=use_artist_subfolders,
                 use_album_subfolders=use_album_subfolders,
+                album_folder_year=album_folder_year,
                 create_playlist_subfolders=create_playlist_subfolders,
+                m3u_format=str(config.get("m3u_format") or "m3u8"),
+                m3u_playlist_tracks=playlist_tracks or None,
+                library_dir=library_dir,
+                library_scan_dirs=library_scan_dirs_from(
+                    config.get("library_scan_dirs")
+                ),
                 first_artist_only=first_artist_only,
                 include_featuring=include_featuring,
                 artist_separator=artist_separator,
@@ -1882,11 +2879,12 @@ class MornyeAPI(
                 canvas_providers=canvas_providers,
                 enrich_metadata=enrich_metadata,
                 enrich_providers=enrich_providers,
-                qobuz_local_api_url=qobuz_local_api_url,
-                tidal_custom_api=tidal_custom_api,
+                extension_quality=extension_quality,
                 transcode_to=transcode_to,
                 transcode_bitrate=transcode_bitrate,
                 transcode_keep_original=transcode_keep_original,
+                dolby_to_ac3=dolby_to_ac3,
+                dolby_ac3_keep_original=dolby_ac3_keep_original,
                 track_max_retries=track_max_retries,
                 post_download_action=(
                     "none" if destination_id else post_download_action
@@ -1898,11 +2896,29 @@ class MornyeAPI(
                 verify_hires=verify_hires,
                 redownload_fake_hires=redownload_fake_hires,
                 timeout_s=timeout_s,
+                stop_event=stop_event,
+                finish_event=finish_event,
+                metadata_delay_min_s=metadata_delay[0],
+                metadata_delay_max_s=metadata_delay[1],
+                provider_delay_min_s=provider_delay[0],
+                provider_delay_max_s=provider_delay[1],
+                auto_rate_limit_cooldown=config.get("auto_rate_limit_cooldown", True)
+                is True,
             )
+            from .application.metadata_service import MetadataService
+
             service = DownloadService(
                 provider_executor=LegacyDownloadAdapter.from_options(
                     legacy_opts,
                     prefetched=prefetched or None,
+                ),
+                stop_event=stop_event,
+                # The real resolver. Left to its default, MetadataService
+                # answers a spotify:track: link with its compatibility stub
+                # ("Example Artist — Example Track"), and every provider was
+                # then asked for a song that does not exist.
+                metadata_service=MetadataService(
+                    timeout_s=int(timeout_s or 10), compatibility_fallback=False
                 ),
             )
             report = asyncio.run(
@@ -1915,9 +2931,9 @@ class MornyeAPI(
                 )
             )
             if smb_backend is not None and staging_dir is not None:
-                self.set_progress("Delivering completed files to SMB…")
+                self.set_progress("Delivering completed files to network destination…")
                 self.log(
-                    "Uploading completed files to the selected SMB destination.",
+                    "Uploading completed files to the selected network destination.",
                     "info",
                 )
                 staged_files = sorted(
@@ -1926,7 +2942,7 @@ class MornyeAPI(
                 remote_paths = smb_backend.upload_tree(
                     staging_dir,
                     progress=lambda relative, current, total: self.set_progress(
-                        f"SMB transfer {relative}: {current}/{total} bytes"
+                        f"Network transfer {relative}: {current}/{total} bytes"
                     ),
                 )
                 remote_by_local = dict(zip(staged_files, remote_paths, strict=True))
@@ -1939,7 +2955,7 @@ class MornyeAPI(
                             from .core.network_destinations import DestinationError
 
                             raise DestinationError(
-                                "A completed file was not found in SMB staging; "
+                                "A completed file was not found in network staging; "
                                 "the staged files were retained."
                             )
                         result.file_path = remote_by_local[local_path]
@@ -1957,7 +2973,7 @@ class MornyeAPI(
                             from .core.network_destinations import DestinationError
 
                             raise DestinationError(
-                                "A completed file was not found in SMB staging; "
+                                "A completed file was not found in network staging; "
                                 "the staged files were retained."
                             )
                         result.file_path = remote_path
@@ -1989,27 +3005,54 @@ class MornyeAPI(
                         ).execute_post_action(smb_backend.root)
                     )
                 shutil.rmtree(staging_dir)
-                self.log("SMB delivery completed and verified.", "ok")
+                self.log("Network delivery completed and verified.", "ok")
             if report is not None:
                 self._push_download_stats()
 
             self._push_download_stats()
+            if notify_target is not None and notify_report is not None:
+                try:
+                    from .core.notifiers import notify_run_summary
+
+                    run_sync(notify_run_summary(notify_target, notify_report))
+                except Exception as exc:
+                    self.log(
+                        f"Could not send the run notification: {exc}", "warn-quiet"
+                    )
+            nothing_saved = (
+                report is not None
+                and report.success_count == 0
+                and (report.failed or report.total == 0)
+            )
+            if nothing_saved:
+                # Say so: "All tracks saved" after zero downloads read as
+                # success while the folder stayed empty.
+                reason = (
+                    report.failed[0].reason
+                    if report.failed
+                    else "no provider returned the track"
+                )
+                self.set_progress("Nothing downloaded.")
+                self.log(f"Nothing was downloaded — {reason}", "error")
+                with contextlib.suppress(Exception):
+                    if announce:
+                        self._push(
+                            "app_download_finished", False, list(selected_indices)
+                        )
+                return
             self.set_progress("Complete!")
             self.log(f"All tracks saved to: {self.download_dir}", "ok")
-            try:
-                # The indices are echoed back so the frontend closes the
-                # items of *this* batch: app_download_finished() used to mark
-                # every 'active' row done, which with a second batch queued
-                # behind this one meant marking tracks finished before they
-                # had started.
-                if announce:
-                    self._push("app_download_finished", True, list(selected_indices))
-                else:
-                    self._push(
-                        "app_background_download_finished", True, len(selected_indices)
-                    )
-            except Exception:
-                pass
+            # The indices are echoed back so the frontend closes the
+            # items of *this* batch: app_download_finished() used to mark
+            # every 'active' row done, which with a second batch queued
+            # behind this one meant marking tracks finished before they
+            # had started. (_push never raises.)
+            if announce:
+                self._push("app_download_finished", True, list(selected_indices))
+            else:
+                self._push(
+                    "app_background_download_finished", True, len(selected_indices)
+                )
 
         except Exception as e:
             self.log(f"Download error: {e!s}", "error")
@@ -2021,15 +3064,12 @@ class MornyeAPI(
                 )
             self.set_progress("Error.")
             self._push_download_stats()
-            try:
-                if announce:
-                    self._push("app_download_finished", False, list(selected_indices))
-                else:
-                    self._push(
-                        "app_background_download_finished", False, len(selected_indices)
-                    )
-            except Exception:
-                pass
+            if announce:
+                self._push("app_download_finished", False, list(selected_indices))
+            else:
+                self._push(
+                    "app_background_download_finished", False, len(selected_indices)
+                )
             if destination_id and self._download_queue is not None:
                 raise
         finally:
@@ -2070,7 +3110,9 @@ class MornyeAPI(
             while not stop_event.wait(0.25):
                 self._push_download_stats(manager.get_stats_sync())
         except Exception:
-            pass
+            _quiet_log.debug(
+                "Download stats monitor stopped on an error", exc_info=True
+            )
         finally:
             self._push_download_stats()
 
@@ -2082,7 +3124,7 @@ class MornyeAPI(
                 stats = DownloadManager().get_stats_sync()
             self._push("app_update_download_stats", stats)
         except Exception:
-            pass
+            _quiet_log.debug("Could not push the download stats", exc_info=True)
 
     def _health_check_task(self, services) -> None:
         """Run lyrics provider health checks and update the frontend."""
@@ -2107,10 +3149,7 @@ class MornyeAPI(
                 f"Health check — {len([r for r in results if r.ok])}/{len(results)} endpoints OK.",
                 "ok" if ok_providers else "error",
             )
-            try:
-                self._push("updateHealthResults", data)
-            except Exception:
-                pass
+            self._push("updateHealthResults", data)
         except ImportError:
             self.log("health_check module not found.", "error")
         except Exception as e:
@@ -2155,7 +3194,7 @@ def _purge_webview_http_cache() -> None:
     That is worse than it sounds: the `?v=` cache-bust that is supposed to
     make a frontend update visible lives *inside* index.html, on the
     <script>/<link> tags. A cached index.html keeps pointing at the old
-    ?v= values, so the old app.js and styles.css stay cached too, and the
+    ?v= values, so the old app.js and stylesheets stay cached too, and the
     whole frontend freezes at whichever version WebKit saw first — through
     any number of restarts, and no matter how often the version is bumped.
     (Observed for real: a window still running a 1 September build days
@@ -2184,8 +3223,74 @@ def _purge_webview_http_cache() -> None:
         )
 
 
+def _enable_macos_first_click() -> None:
+    """Make the first click on an inactive window act as a click (macOS).
+
+    WKWebView answers NO to ``acceptsFirstMouse:``, so while Mornye is not
+    the active app a click on the window only activates it and the button
+    under the cursor never sees it: it took a second click. That happened
+    whenever the window was not frontmost — after switching to another app,
+    and at launch too, since macOS 14 treats ``activateIgnoringOtherApps``
+    (what pywebview calls) as a request it may turn down, leaving the
+    terminal in front. Answering YES lets one click both activate the
+    window and reach the page. pywebview's WebKitHost is a PyObjC subclass
+    of WKWebView, so the method is added to it before any window exists.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        import objc
+        from webview.platforms.cocoa import BrowserView
+
+        def acceptsFirstMouse_(self, event):  # noqa: N802 - Cocoa selector
+            return True
+
+        objc.classAddMethods(
+            BrowserView.WebKitHost,
+            [
+                objc.selector(
+                    acceptsFirstMouse_,
+                    selector=b"acceptsFirstMouse:",
+                    signature=b"Z@:@",
+                )
+            ],
+        )
+    except Exception:
+        _quiet_log.debug("could not enable first-click on macOS", exc_info=True)
+
+
+def _activate_macos_app() -> None:
+    """Bring Mornye in front once its window is shown (macOS).
+
+    pywebview's ``activateIgnoringOtherApps`` is ignored on macOS 14+, so
+    the window could open behind the terminal without keyboard focus.
+    ``NSApp.activate()`` is the call macOS 14+ honours.
+    """
+    if sys.platform != "darwin":
+        return
+    with contextlib.suppress(Exception):
+        import AppKit
+        from PyObjCTools import AppHelper
+
+        def _activate():
+            app = AppKit.NSApplication.sharedApplication()
+            if hasattr(app, "activate"):
+                app.activate()
+            else:
+                app.activateIgnoringOtherApps_(True)
+
+        AppHelper.callAfter(_activate)
+
+
 def run_gui() -> None:
     configure_console_logging(saved_log_level())
+    _enable_macos_first_click()
+    # Before pywebview creates the native app: from source the process is the
+    # Python interpreter, so without this every OS shows Python's icon (and
+    # on macOS its name) for the window. See desktop_branding.
+    from .desktop_branding import apply_desktop_branding
+
+    window_icon = apply_desktop_branding()
     _purge_webview_http_cache()
     api = MornyeAPI()
 
@@ -2211,7 +3316,9 @@ def run_gui() -> None:
         )
         candidates.append(pkg_frontend)
     except Exception:
-        pass
+        _quiet_log.debug(
+            "mornye package not importable while locating the frontend", exc_info=True
+        )
 
     # 3) original heuristic (parent of site-packages, e.g. lib/pythonX.Y/frontend)
     original_frontend = os.path.abspath(
@@ -2227,7 +3334,9 @@ def run_gui() -> None:
         if data_dir:
             candidates.append(os.path.join(data_dir, "frontend", "index.html"))
     except Exception:
-        pass
+        _quiet_log.debug(
+            "sysconfig data dir unavailable while locating the frontend", exc_info=True
+        )
 
     # Pick the first existing candidate
     html_path = None
@@ -2249,11 +3358,16 @@ def run_gui() -> None:
         min_size=(1000, 800),
         frameless=True,
         easy_drag=False,
-        background_color="#0a0a0a",
+        background_color="#0d0d0d",  # v2 ground, dark: no flash before CSS
     )
     api.set_window(window)
     if window is not None:
         window.events.loaded += api._on_loaded
+        window.events.shown += _activate_macos_app
+        if sys.platform == "win32":
+            from .desktop_branding import apply_windows_window_icon
+
+            window.events.shown += lambda: apply_windows_window_icon(window)
 
     # Two defaults conspired to make the theme picker look broken in the
     # desktop window, both of them about *where* the page's localStorage
@@ -2280,12 +3394,16 @@ def run_gui() -> None:
     with contextlib.suppress(Exception):
         Path(storage_path).mkdir(parents=True, exist_ok=True)
 
-    webview.start(
-        http_server=True,
-        http_port=_pick_gui_port(),
-        private_mode=False,
-        storage_path=storage_path,
-    )
+    try:
+        webview.start(
+            http_server=True,
+            http_port=_pick_gui_port(),
+            private_mode=False,
+            storage_path=storage_path,
+            icon=window_icon,
+        )
+    finally:
+        api._close_native_player()
 
 
 if __name__ == "__main__":

@@ -212,7 +212,7 @@ Vendored Python source (embedded in the APK rather than installed as a wheel):
 
 | Package | Version | Why it is vendored |
 | --- | --- | --- |
-| Mornye | 1.0.4, commit `297c780c` | shared vendored source; headless API adapter uses the existing native UI |
+| Mornye | 2.2.5, commit `7ed36577` | shared vendored source; headless API adapter uses the existing native UI |
 | RapidFuzz | 3.14.6, pure-Python implementation | no Android wheel for the native extension; `RAPIDFUZZ_IMPLEMENTATION=python` forces the Python backend |
 | `pydantic` / `pydantic-core` | 2.13.4 / 2.46.4 | real Pydantic with verified Flet Android arm64 native wheel for the REST service |
 

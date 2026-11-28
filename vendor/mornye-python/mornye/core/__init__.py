@@ -5,8 +5,10 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import threading
 import time
+from types import ModuleType
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -48,11 +50,39 @@ def _decrypt_base64_payload(b64_string: str) -> dict:
     return json.loads(decrypted_bytes.decode("utf-8"))
 
 
+#: Set to 1 to fetch the endpoint list from the cloud again. Off by default:
+#: the published list no longer decrypts (InvalidTag), so every start paid a
+#: request and a warning only to fall back to the local copy anyway.
+CLOUD_ENDPOINTS_ENV = "MORNYE_CLOUD_ENDPOINTS"
+
+
+def _cloud_endpoints_enabled() -> bool:
+    return os.environ.get(CLOUD_ENDPOINTS_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _read_local_registry(cache_file_path: str) -> dict:
+    try:
+        if os.path.exists(cache_file_path):
+            with open(cache_file_path) as cache_file:
+                return _decrypt_base64_payload(cache_file.read())
+    except Exception as cache_exc:
+        logger.debug("Unable to read the local endpoint list: %s", cache_exc)
+    return {}
+
+
 def _load_registry() -> dict:
     import tempfile
 
     cache_dir = _cache_dir()
     cache_file_path = _cache_file()
+
+    if not _cloud_endpoints_enabled():
+        return _read_local_registry(cache_file_path)
 
     try:
         fresh_url = f"{_CLOUD_URL}?t={int(time.time())}"
@@ -85,15 +115,9 @@ def _load_registry() -> dict:
     except Exception as exc:
         logger.warning(
             "Unable to contact Cloud servers (%s). Falling back to local cache...",
-            exc,
+            str(exc) or type(exc).__name__,
         )
-        try:
-            if os.path.exists(cache_file_path):
-                with open(cache_file_path) as cache_file:
-                    return _decrypt_base64_payload(cache_file.read())
-        except Exception as cache_exc:
-            logger.exception("Unable to read local cache: %s", cache_exc)
-        return {}
+        return _read_local_registry(cache_file_path)
 
 
 _TTL_SECONDS = 3600
@@ -137,6 +161,85 @@ def get_apple_music_endpoint(key: str) -> str:
 
 def get_asian_provider_endpoint(provider: str, key: str) -> str:
     return _get_registry().get(provider, {}).get(key, "")
+
+
+# Provider-specific code moved out of core in favour of built-in extensions.
+# Keep the former module names importable during the migration, without
+# retaining duplicate source files below ``core/``.  The aliases point to the
+# canonical modules, so existing monkeypatches and module-level caches keep
+# working as before.
+_EXTERNAL_UTILITY_MODULES = frozenset(
+    {
+        "spotify_metadata",
+        "tidal_metadata",
+        "spotfetch",
+        "spotify_protobuf",
+        "spotify_totp",
+        "solver",
+        "signed_session_mobile",
+        "signed_session_desktop",
+        "signed_session_mono",
+        "signed_session_status",
+        "signed_session_errors",
+    }
+)
+
+
+def _missing_utility_symbol(name: str, module_name: str):
+    """Return a placeholder that fails only when the optional utility is used.
+
+    A fully-real import succeeds during test collection even when the external
+    ``utilities.sflx`` package is absent, but it still raises a clear runtime
+    error the first time the caller actually touches the symbol.
+    """
+
+    class _MissingUtilityPlaceholder:
+        __module__ = module_name
+        __qualname__ = name
+
+        def __new__(cls, *args, **kwargs):
+            raise RuntimeError(
+                f"The optional utilities extension is not installed; "
+                f"'{module_name}' requires 'utilities.sflx' to be available."
+            )
+
+        def __call__(self, *args, **kwargs):
+            raise RuntimeError(
+                f"The optional utilities extension is not installed; "
+                f"'{module_name}' requires 'utilities.sflx' to be available."
+            )
+
+    _MissingUtilityPlaceholder.__name__ = name
+    _MissingUtilityPlaceholder.__qualname__ = f"{module_name}.{name}"
+    return _MissingUtilityPlaceholder
+
+
+class _UtilityModuleProxy(ModuleType):
+    """Lazy legacy-module proxy that defers registry access until first use."""
+
+    def __getattr__(self, attribute: str):
+        from mornye.extensions.utilities import load_module
+
+        try:
+            module = load_module(self.__name__.rsplit(".", 1)[-1])
+        except RuntimeError as exc:
+            if "utilities extension is not installed" not in str(exc):
+                raise
+            return _missing_utility_symbol(attribute, self.__name__)
+
+        sys.modules[self.__name__] = module
+        setattr(sys.modules[__name__], self.__name__.rsplit(".", 1)[-1], module)
+        return getattr(module, attribute)
+
+
+# ``from mornye.core.spotify_metadata import SpotifyMetadataClient`` remains
+# possible, but now resolves code supplied by utilities.sflx.  Proxies avoid
+# any network or extension-manager work merely from importing ``mornye.core``.
+for _utility_module in _EXTERNAL_UTILITY_MODULES:
+    _legacy_name = f"{__name__}.{_utility_module}"
+    _proxy = _UtilityModuleProxy(_legacy_name)
+    sys.modules.setdefault(_legacy_name, _proxy)
+    globals().setdefault(_utility_module, _proxy)
 
 
 def get_soundcloud_cobalt() -> str:

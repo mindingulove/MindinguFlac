@@ -128,12 +128,67 @@ DEFAULT_FILE_SIZE_MB = 4096
 
 
 def sandbox_disabled() -> bool:
-    return env_value(DISABLE_ENV, "").strip().lower() in ("1", "true", "yes", "y")
+    return (env_value(DISABLE_ENV, "") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "y",
+    )
 
 
 def _passthrough_names() -> tuple[str, ...]:
-    raw = env_value(PASSTHROUGH_ENV, "")
+    raw = env_value(PASSTHROUGH_ENV, "") or ""
     return tuple(name.strip() for name in raw.split(",") if name.strip())
+
+
+#: Comma-separated hosts the extension's "grantsNetwork" settings point at.
+#: runtime.py sets it for every extension process; _netguard.js reads it.
+GRANTED_HOSTS_ENV = "MORNYE_EXT_GRANTED_HOSTS"
+
+
+def network_grants(
+    manifest: dict, settings: dict, *, local_network: bool = False
+) -> list[str]:
+    """Hosts of the URLs the user typed into ``grantsNetwork`` settings.
+
+    Mirrors the Mornye app: only ``string`` settings marked
+    ``"grantsNetwork": true`` count, an empty value falls back to the
+    setting's default, and anything that is not an ``http(s)`` URL with a
+    host and no credentials is ignored.
+
+    ``local_network`` is the user's per-extension "Allow local network
+    access" (extensions/local_network.py). It widens the rule to every
+    non-secret ``string`` setting, for manifests such as Jellyfin's that
+    take a server address without marking it ``grantsNetwork``. Still only
+    the hosts the user typed: the rest of the LAN stays blocked.
+    """
+    hosts: list[str] = []
+    schema = manifest.get("settings") if isinstance(manifest, dict) else None
+    for entry in schema if isinstance(schema, list) else []:
+        if not isinstance(entry, dict) or entry.get("type") != "string":
+            continue
+        if entry.get("grantsNetwork") is not True and (
+            not local_network or entry.get("secret")
+        ):
+            continue
+        key = entry.get("key")
+        value = settings.get(key) if isinstance(settings, dict) else None
+        if not isinstance(value, str) or not value.strip():
+            value = entry.get("default")
+        if not isinstance(value, str):
+            continue
+        try:
+            parsed = urlparse(value.strip())
+            host = parsed.hostname
+        except ValueError:
+            continue
+        if parsed.scheme not in ("http", "https") or not host:
+            continue
+        if parsed.username or parsed.password:
+            continue
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
 
 
 def build_env(extra: dict[str, str] | None = None) -> dict[str, str]:

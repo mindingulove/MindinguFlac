@@ -10,6 +10,34 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
+_COPYRIGHT_MARK = re.compile(r"^\s*(?:[©℗]|\([cp]\))\s*", re.IGNORECASE)
+
+
+def collapse_copyright(value: str) -> str:
+    """Merge a © line and a ℗ line that say the same thing into one.
+
+    Providers that expose the composition and the recording rights separately
+    (Spotify's C / P entries) often join them with " · ", and for most
+    releases both read "2026 Label, distributed by X", so the same sentence
+    showed up twice in the UI and in the written COPYRIGHT tag.
+    """
+    parts = [p.strip() for p in str(value or "").split(" · ") if p.strip()]
+    if len(parts) < 2:
+        return str(value or "").strip()
+    seen: dict[str, str] = {}
+    marks: set[str] = set()
+    for part in parts:
+        mark = _COPYRIGHT_MARK.match(part)
+        if mark:
+            marks.add(mark.group(0).strip().upper())
+        key = " ".join(_COPYRIGHT_MARK.sub("", part).casefold().split())
+        seen.setdefault(key, part)
+    if len(seen) == 1 and {"©", "℗"} <= marks:
+        text = _COPYRIGHT_MARK.sub("", next(iter(seen.values())))
+        return f"©℗ {text}"
+    return " · ".join(seen.values())
+
+
 # ---------------------------------------------------------------------------
 # Track / Metadata
 # ---------------------------------------------------------------------------
@@ -58,6 +86,12 @@ class TrackMetadata(BaseModel):
     is_explicit: bool = False
     status: str = ""
     rank: str = ""
+
+    @field_validator("copyright", mode="after")
+    @classmethod
+    def _collapse_copyright(cls, v: str) -> str:
+        return collapse_copyright(v)
+
     description: str = ""
     avatar_url: str = ""
     header_url: str = ""
@@ -218,7 +252,7 @@ class TrackMetadata(BaseModel):
 #: is what extensions/provider._ext_to_fmt() produces. Every value of
 #: core.transcode.extension_for() must appear here or a transcoded download
 #: fails validation; tests/test_transcode_lossless.py enforces that.
-AudioFormat = Literal["flac", "mp3", "m4a", "wav", "aiff", "wv", "tta"]
+AudioFormat = Literal["flac", "mp3", "m4a", "mp4", "wav", "aiff", "wv", "tta", "opus"]
 
 
 class DownloadResult(BaseModel):
@@ -285,6 +319,54 @@ class DownloadResult(BaseModel):
 _UNSAFE_RE = re.compile(r'[\\/*?:"<>|]')
 _WHITESPACE = re.compile(r"\s+")
 
+#: Linux filesystems (ext4, btrfs, xfs — Docker volumes, most NAS shares)
+#: cap a single path component at 255 *bytes*, and a CJK character is three
+#: of them: a long classical or J-pop title failed with "File name too long"
+#: there while working on macOS, which counts characters. Track files stop
+#: well short of 255 because temporary names are longer than the final one
+#: (".part", "."+stem+".mornye-transcode"+ext); folders get nothing appended.
+MAX_FILENAME_BYTES = 200
+MAX_DIRNAME_BYTES = 240
+
+
+def fit_name_bytes(
+    name: str, max_bytes: int = MAX_FILENAME_BYTES, suffix: str = ""
+) -> str:
+    """`name` shortened so `name + suffix` fits in `max_bytes` of UTF-8.
+
+    Cut on a character boundary (never mid-sequence), then trailing spaces,
+    dots and dangling separators are dropped so the result is still a valid,
+    tidy name on every platform. `suffix` (an extension) is kept whole.
+    """
+    budget = max_bytes - len(suffix.encode("utf-8"))
+    encoded = name.encode("utf-8")
+    if len(encoded) <= budget:
+        return name + suffix
+    cut = encoded[: max(budget, 1)].decode("utf-8", errors="ignore")
+    cut = cut.rstrip(" .-_,;([{")
+    return (cut or "Unknown") + suffix
+
+
+def safe_dir_name(value: str, fallback: str = "Unknown") -> str:
+    """One folder name: unsafe characters replaced, length bounded in bytes."""
+    cleaned = re.sub(r'[<>:"/\\|?*]', "_", (value or "").strip())
+    cleaned = cleaned.strip(" .")
+    if not cleaned:
+        return fallback
+    return fit_name_bytes(cleaned, MAX_DIRNAME_BYTES).strip(" .") or fallback
+
+
+def album_dir_name(track: TrackMetadata, with_year: bool = False) -> str:
+    """The album subfolder of `track`: "Flower Boy", or "Flower Boy [2017]".
+
+    The year tells two editions of one album apart, which otherwise share a
+    folder (issue #291). Without a known year it is the plain album name.
+    """
+    album = (track.album or "").strip()
+    if with_year and track.year and album:
+        album = f"{album} [{track.year}]"
+    return safe_dir_name(album)
+
 
 def split_credit(value: str, known: list[str] | None = None) -> list[str]:
     """A joined credit string broken back into the artists it names.
@@ -350,7 +432,10 @@ def build_filename(
     or a user-supplied function.
 
     Supported placeholders: {title}, {artist}, {album}, {album_artist}, {year},
-    {date}, {disc}, {isrc}, {track}, {position}, {platform}, {id}.
+    {date}, {disc}, {isrc}, {track}, {position}, {platform}, {id}, {explicit}.
+
+    {explicit} is " (Explicit)" for a track marked explicit and nothing
+    otherwise, so "{title}{explicit}" reads right either way (issue #290).
 
     {platform} is the name of the provider/extension that will serve this file
     (e.g. "ext:tidal-web"); {id} is that provider's own native ID for the
@@ -408,9 +493,7 @@ def build_filename(
             raise ValueError(msg)
         result = sanitize(result)
         result = _WHITESPACE.sub(" ", result).strip() or "Unknown"
-        if not result.lower().endswith(extension):
-            result += extension
-        return result
+        return _with_extension(result, extension)
 
     artist = sanitize(metadata.first_artist if first_artist_only else metadata.artists)
     album_artist = sanitize(
@@ -441,6 +524,7 @@ def build_filename(
             .replace("{position}", f"{position:02d}")
             .replace("{platform}", sanitize(platform, fallback=""))
             .replace("{id}", sanitize(native_id, fallback=""))
+            .replace("{explicit}", " (Explicit)" if metadata.is_explicit else "")
         )
 
         if metadata.track_number > 0:
@@ -460,7 +544,11 @@ def build_filename(
             result = f"{track_number:02d}. {result}"
 
     result = _WHITESPACE.sub(" ", result).strip() or "Unknown"
-    if not result.lower().endswith(extension):
-        result += extension
+    return _with_extension(result, extension)
 
-    return result
+
+def _with_extension(stem: str, extension: str) -> str:
+    """`stem` + `extension`, bounded to MAX_FILENAME_BYTES."""
+    if extension and stem.lower().endswith(extension.lower()):
+        stem = stem[: -len(extension)]
+    return fit_name_bytes(stem, MAX_FILENAME_BYTES, extension)

@@ -27,12 +27,13 @@ from __future__ import annotations
 import asyncio
 import asyncio.subprocess as _subproc
 import contextlib
+import functools
 import logging
 import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from collections.abc import Mapping
 
 from .errors import ErrorKind, MornyeError
 from .tagger import transfer_tags_async
@@ -46,6 +47,8 @@ WAV = "wav"
 AIFF = "aiff"
 WAVPACK = "wavpack"
 TTA = "tta"
+AAC = "aac"
+OPUS = "opus"
 
 DEFAULT_MP3_BITRATE = "320k"
 
@@ -53,7 +56,7 @@ DEFAULT_MP3_BITRATE = "320k"
 #: the choice. Spelled out rather than generated from SUPPORTED_FORMATS so a
 #: menu can say what each format is actually *for*; the extensions still come
 #: from `extension_for()`. It lives here rather than in one frontend because
-#: the wizard, the TUI and the GUI have to offer the same seven targets, and
+#: the wizard, the TUI and the GUI have to offer the same targets, and
 #: the only way to be sure of that is for them to read the same tuple.
 TRANSCODE_CHOICES: tuple[tuple[str, str | None], ...] = (
     ("Keep the provider's format (no conversion)", None),
@@ -63,8 +66,33 @@ TRANSCODE_CHOICES: tuple[tuple[str, str | None], ...] = (
     ("TTA (.tta) — lossless, fast to decode", "tta"),
     ("WAV — uncompressed PCM, for DJ software and editors", "wav"),
     ("AIFF — uncompressed PCM, the Apple flavour", "aiff"),
+    ("AAC (.m4a) — lossy, better than MP3 at the same bitrate", "aac"),
+    ("Opus — lossy, the most efficient; not every player reads it", "opus"),
     ("MP3 — lossy, for players that read nothing else", "mp3"),
 )
+
+
+def conversion_targets() -> list[dict[str, object]]:
+    """The formats a user can convert a file *to*, for the "Convert" dialog.
+
+    Derived from TRANSCODE_CHOICES (minus "no conversion") so the dialog can
+    never offer something the encoder table does not know. `label` is the
+    short name (the text before the dash), `hint` the rest of the menu line.
+    """
+    targets: list[dict[str, object]] = []
+    for label, value in TRANSCODE_CHOICES:
+        if not value:
+            continue
+        name, _, hint = label.partition(" — ")
+        targets.append(
+            {
+                "value": value,
+                "label": name,
+                "hint": hint,
+                "lossless": is_lossless(value),
+            },
+        )
+    return targets
 
 
 def transcode_label(fmt: str | None) -> str:
@@ -172,6 +200,24 @@ _FORMAT_SPECS: tuple[FormatSpec, ...] = (
         muxer="tta",
         encoder="tta",
         aliases=("trueaudio", "true audio"),
+    ),
+    FormatSpec(
+        # Same MPEG-4 container as ALAC, so the codec — not the extension —
+        # tells the two apart (see _already_in_target_format).
+        name=AAC,
+        extension=".m4a",
+        lossless=False,
+        muxer="ipod",
+        encoder="aac",
+        aliases=("aac-lc", "m4a-aac", "mp4a"),
+    ),
+    FormatSpec(
+        name=OPUS,
+        extension=".opus",
+        lossless=False,
+        muxer="opus",
+        encoder="libopus",
+        aliases=("ogg-opus",),
     ),
 )
 
@@ -417,6 +463,16 @@ def _probe_depth_with_ffprobe(src: Path) -> int:
         return 0
 
 
+def source_is_lossless(src: Path | str) -> bool:
+    """True when the file at `src` carries a lossless signal.
+
+    Public wrapper over the probe transcode_file_async() already runs, so a
+    caller can refuse "MP3 → FLAC" up front instead of producing a bigger
+    file that is no better than the source.
+    """
+    return _probe_source(Path(src))[1]
+
+
 def _probe_source(src: Path) -> tuple[int, bool]:
     """Returns `(bit_depth, source_is_lossless)` for an audio file.
 
@@ -438,6 +494,159 @@ def _probe_source(src: Path) -> tuple[int, bool]:
     if src.suffix.lower() in _LOSSLESS_SUFFIXES:
         return 24, True
     return 16, False
+
+
+#: libmp3lame stops at 48 kHz. A Hi-Res source has to be resampled for MP3,
+#: and the ratio is clean only within a rate family: 88.2/176.4 kHz → 44.1,
+#: 96/192 kHz → 48.
+MP3_MAX_SAMPLE_RATE = 48_000
+#: SoX resampler precision, in bits. 28 is SoX's "very high quality".
+SOXR_PRECISION = 28
+
+
+def _family_rate_at_most(source_rate: int, ceiling: int) -> int:
+    """The highest rate <= `ceiling` in `source_rate`'s family (44.1k/48k
+    multiples), so the resampling ratio stays an integer when it can."""
+    base = 44_100 if source_rate % 44_100 == 0 else 48_000
+    best = 0
+    multiple = base
+    while multiple <= ceiling:
+        best = multiple
+        multiple *= 2
+    return best or ceiling
+
+
+def mp3_target_sample_rate(source_rate: int) -> int | None:
+    """The rate to resample a source to for MP3, or None to leave it."""
+    if not source_rate or source_rate <= MP3_MAX_SAMPLE_RATE:
+        return None
+    return _family_rate_at_most(source_rate, MP3_MAX_SAMPLE_RATE)
+
+
+#: Bit depths a lossless conversion can be capped to.
+CAPPABLE_BIT_DEPTHS = (16, 24)
+
+#: Sample formats per encoder, for a capped bit depth. 24-bit audio travels
+#: in 32-bit containers with bits_per_raw_sample telling the encoder the
+#: real width.
+_SAMPLE_FMT: Mapping[str, Mapping[int, str]] = {
+    "flac": {16: "s16", 24: "s32"},
+    "alac": {16: "s16p", 24: "s32p"},
+    "wavpack": {16: "s16p", 24: "s32p"},
+    "tta": {16: "s16", 24: "s32"},
+}
+
+
+#: The dither added when a conversion drops bits, as Mornye mobile 5.4.5
+#: offers it: plain TPDF spreads the added noise evenly across all
+#: frequencies; high-pass TPDF moves it up where it is harder to hear.
+#: Values are the setting (`transcode_dither`), mapped to aresample's
+#: dither_method.
+DITHER_METHODS: Mapping[str, str] = {"tpdf": "triangular", "tpdf_hp": "triangular_hp"}
+DEFAULT_DITHER = "tpdf"
+
+
+def normalize_dither(value: object) -> str:
+    """`tpdf` or `tpdf_hp`; ffmpeg's own names and loose spellings
+    ("TPDF HP", "triangular_hp", "high-pass") are understood too."""
+    text = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if text in DITHER_METHODS:
+        return text
+    if text in ("triangular_hp", "tpdfhp", "hp", "high_pass", "highpass"):
+        return "tpdf_hp"
+    if text in ("triangular", "plain", ""):
+        return DEFAULT_DITHER
+    raise ValueError(f"Unknown dither type: {value!r} (tpdf or tpdf_hp)")
+
+
+def plan_resample(
+    spec: FormatSpec,
+    source_rate: int,
+    source_depth: int,
+    *,
+    max_sample_rate: int = 0,
+    max_bit_depth: int = 0,
+) -> tuple[int | None, int | None]:
+    """(target rate, target bit depth); None for each left untouched.
+
+    The target format sets the first limit (lame and AAC stop at 48 kHz,
+    Opus only runs at 48 kHz); the user's caps set the second. A lossless
+    target is never touched unless a cap asks for it.
+    """
+    rate: int | None = None
+    if spec.name in (MP3, AAC):
+        rate = mp3_target_sample_rate(source_rate)
+    elif spec.name == OPUS and source_rate and source_rate != 48_000:
+        rate = 48_000
+    effective = rate or source_rate
+    if max_sample_rate and effective and effective > max_sample_rate:
+        rate = _family_rate_at_most(source_rate or effective, max_sample_rate)
+
+    depth: int | None = None
+    if (
+        spec.lossless
+        and max_bit_depth
+        and source_depth
+        and source_depth > max_bit_depth
+    ):
+        depth = max_bit_depth
+    return rate, depth
+
+
+def exceeds_caps(
+    src: Path | str, *, max_sample_rate: int = 0, max_bit_depth: int = 0
+) -> bool:
+    """Whether `src` is above either cap — and so needs converting even
+    when it is already in the target format."""
+    if not (max_sample_rate or max_bit_depth):
+        return False
+    path = Path(src)
+    if max_sample_rate and _probe_sample_rate(path) > max_sample_rate:
+        return True
+    if max_bit_depth:
+        depth, lossless = _probe_source(path)
+        return lossless and depth > max_bit_depth
+    return False
+
+
+@functools.lru_cache(maxsize=1)
+def soxr_available() -> bool:
+    """Whether this ffmpeg was built with libsoxr.
+
+    `ffmpeg -h filter=aresample` lists `soxr` as a choice whether or not
+    the library is compiled in, and asking for it without it fails the
+    whole conversion — so the build configuration is what decides.
+    """
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-buildconf"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--enable-libsoxr" in (out.stdout + out.stderr)
+
+
+def _probe_sample_rate(src: Path) -> int:
+    try:
+        from mutagen import File as MutagenFile
+
+        info = getattr(MutagenFile(str(src)), "info", None)
+        return int(getattr(info, "sample_rate", 0) or 0)
+    except Exception:
+        return 0
+
+
+#: ffprobe's names for the Dolby codecs an Atmos stream comes in.
+_DOLBY_CODECS = frozenset({"eac3", "ac3", "ac4"})
+
+
+def is_dolby_source(src: Path | str) -> bool:
+    """Whether `src` carries Dolby (E-AC-3 / AC-3 / AC-4) audio."""
+    return _audio_codec(Path(src)) in _DOLBY_CODECS
 
 
 def _audio_codec(src: Path) -> str:
@@ -481,14 +690,14 @@ def _already_in_target_format(src: Path, spec: FormatSpec) -> bool:
     """
     if src.suffix.lower() != spec.extension:
         return False
-    if spec.name != ALAC:
+    if spec.extension not in _EXT_MP4:
         return True
     codec = _audio_codec(src)
     if not codec:
         # ffprobe had no answer. Fall back to the older, looser test rather
         # than re-encoding a file that may well already be right.
         _, lossless = _probe_source(src)
-        return lossless
+        return lossless == spec.lossless
     return codec == spec.encoder
 
 
@@ -502,13 +711,48 @@ def already_in_target_format(src: Path | str, fmt: str) -> bool:
     return _already_in_target_format(Path(src), format_spec(fmt))
 
 
+#: libopus refuses more than 256 kb/s per channel, and a mono source is one
+#: channel; past ~192k Opus is transparent anyway, so the MP3-oriented
+#: default of 320k is simply lowered rather than failing the conversion.
+OPUS_MAX_BITRATE = 256_000
+
+
+def _bitrate_bps(value: str) -> int:
+    text = (value or "").strip().lower()
+    try:
+        if text.endswith("k"):
+            return int(float(text[:-1]) * 1000)
+        return int(float(text))
+    except ValueError:
+        return 0
+
+
+def _bitrate_for(spec: FormatSpec, bitrate: str) -> str:
+    if spec.name == OPUS and _bitrate_bps(bitrate) > OPUS_MAX_BITRATE:
+        return f"{OPUS_MAX_BITRATE // 1000}k"
+    return bitrate
+
+
 def _encode_command(
     spec: FormatSpec,
     src: Path,
     dest: Path,
     bitrate: str,
     bit_depth: int,
+    *,
+    sample_rate: int = 0,
+    max_sample_rate: int = 0,
+    max_bit_depth: int = 0,
+    dither: str = DEFAULT_DITHER,
 ) -> list[str]:
+    target_rate, target_depth = plan_resample(
+        spec,
+        sample_rate,
+        bit_depth,
+        max_sample_rate=max_sample_rate,
+        max_bit_depth=max_bit_depth,
+    )
+    encoder = spec.encoder_for(target_depth or bit_depth)
     cmd = [
         "-y",
         "-hide_banner",
@@ -524,16 +768,40 @@ def _encode_command(
         "-map_metadata",
         "0",
         "-c:a",
-        spec.encoder_for(bit_depth),
+        encoder,
     ]
 
+    if not spec.lossless:
+        cmd += ["-b:a", _bitrate_for(spec, bitrate)]
     if spec.name == MP3:
-        cmd += ["-b:a", bitrate, "-id3v2_version", "3", "-write_id3v1", "1"]
+        cmd += ["-id3v2_version", "3", "-write_id3v1", "1"]
     elif spec.name == FLAC:
         cmd += ["-compression_level", str(DEFAULT_FLAC_COMPRESSION)]
 
-    # No -ar / -sample_fmt anywhere: leaving the rate and depth untouched is
-    # what makes the lossless targets actually lossless.
+    # Rate and depth change only when the target format or a user cap asks:
+    # left alone, the lossless targets stay bit-identical to the source.
+    # The rate is chosen explicitly rather than left to ffmpeg, which picks
+    # the nearest rate an encoder supports and so turns 88.2 kHz into 48 kHz.
+    # SoXR when this ffmpeg has it, as the mobile app uses; TPDF dither
+    # (plain or high-pass, `dither`) whenever bits are dropped, so the
+    # truncation is noise rather than distortion.
+    options: list[str] = []
+    if target_rate and soxr_available():
+        options += [str(target_rate), "resampler=soxr", f"precision={SOXR_PRECISION}"]
+    if target_depth:
+        options.append(f"dither_method={DITHER_METHODS[normalize_dither(dither)]}")
+    if options:
+        cmd += ["-af", "aresample=" + ":".join(options)]
+    if target_rate:
+        cmd += ["-ar", str(target_rate)]
+    if target_depth:
+        sample_fmt = _SAMPLE_FMT.get(encoder, {}).get(target_depth)
+        if spec.pcm_codecs is not None:
+            sample_fmt = "s16" if target_depth == 16 else "s32"
+        if sample_fmt:
+            cmd += ["-sample_fmt", sample_fmt]
+        if target_depth == 24 and spec.pcm_codecs is None:
+            cmd += ["-bits_per_raw_sample", "24"]
     cmd += ["-f", spec.muxer, str(dest)]
     return cmd
 
@@ -544,6 +812,9 @@ async def transcode_file_async(
     fmt: str = MP3,
     bitrate: str = DEFAULT_MP3_BITRATE,
     keep_original: bool = False,
+    max_sample_rate: int = 0,
+    max_bit_depth: int = 0,
+    dither: str = DEFAULT_DITHER,
 ) -> Path:
     """Converts `source` to `fmt`, preserving tags, cover art and lyrics.
 
@@ -562,9 +833,27 @@ async def transcode_file_async(
     src = Path(source)
     spec = format_spec(fmt)
 
+    if await asyncio.to_thread(is_dolby_source, src):
+        # Dolby Atmos is the reason the file was fetched: decoding it to PCM
+        # for ALAC/FLAC/MP3 keeps at best the 5.1 bed of an E-AC-3 stream
+        # and drops the objects, and AC-4 (Amazon's Atmos) has no ffmpeg
+        # decoder at all. The download is kept as it arrived.
+        logger.info(
+            "[transcode] %s is Dolby (Atmos) audio: kept as is, not converted " "to %s",
+            src.name,
+            spec.name.upper(),
+        )
+        return src
+
     dest = transcoded_path(src, spec.name)
-    if _already_in_target_format(src, spec):
-        # The provider already produced the requested format
+    if _already_in_target_format(src, spec) and not await asyncio.to_thread(
+        exceeds_caps,
+        src,
+        max_sample_rate=max_sample_rate,
+        max_bit_depth=max_bit_depth,
+    ):
+        # The provider already produced the requested format, within the caps.
+        # (One above a cap is re-encoded in place, under the same name.)
         return src
 
     if not await asyncio.to_thread(src.is_file):
@@ -584,7 +873,20 @@ async def transcode_file_async(
         )
 
     tmp = dest.with_name(f".{dest.stem}.mornye-transcode{spec.extension}")
-    rc, stderr = await _run_ffmpeg(*_encode_command(spec, src, tmp, bitrate, bit_depth))
+    sample_rate = await asyncio.to_thread(_probe_sample_rate, src)
+    rc, stderr = await _run_ffmpeg(
+        *_encode_command(
+            spec,
+            src,
+            tmp,
+            bitrate,
+            bit_depth,
+            sample_rate=sample_rate,
+            max_sample_rate=max_sample_rate,
+            max_bit_depth=max_bit_depth,
+            dither=dither,
+        )
+    )
 
     if rc != 0 or not transcoded_file_exists(tmp):
         with contextlib.suppress(OSError):
@@ -622,5 +924,125 @@ async def transcode_file_async(
         src.name,
         dest.name,
         bitrate if not spec.lossless else f"{bit_depth}-bit lossless",
+    )
+    return dest
+
+
+# ── Dolby Digital Plus → Dolby Digital, for S/PDIF ──────────────────────────
+#: The highest bit rate Dolby Digital (AC-3) allows.
+AC3_BITRATE = "640k"
+#: What an S/PDIF (coaxial or optical) link carries as Dolby Digital.
+AC3_MAX_CHANNELS = 6
+
+
+def _audio_channels(src: Path) -> int:
+    """The first audio stream's channel count; 0 when unknown."""
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=channels",
+                "-of",
+                "default=nw=1:nk=1",
+                str(src),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        return int(out or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def dolby_ac3_path(src: Path | str, keep_original: bool) -> Path:
+    """Where the Dolby Digital copy of `src` goes.
+
+    Beside the original under " (AC-3)" when the original stays — a Tidal
+    E-AC-3 download is already an .m4a, the very name the copy would take —
+    and under the original's own name, as .m4a, when it replaces it.
+    """
+    src = Path(src)
+    if keep_original:
+        return src.with_name(f"{src.stem} (AC-3).m4a")
+    return src.with_suffix(".m4a")
+
+
+async def convert_dolby_to_ac3_async(
+    source: Path | str,
+    *,
+    keep_original: bool = True,
+) -> Path | None:
+    """A Dolby Digital (AC-3) copy of a Dolby Digital Plus (E-AC-3) file.
+
+    For a receiver fed by S/PDIF — coaxial, or optical from a TV — which
+    carries Dolby Digital at up to 5.1 but not Dolby Digital Plus. The copy
+    is 5.1 (a 7.1 source is folded down) at 640 kb/s, the AC-3 maximum, in
+    an M4A with the original's tags and cover. Dolby Atmos height and object
+    information does not survive: neither Dolby Digital nor S/PDIF has room
+    for it, and decoding E-AC-3 keeps its channel bed.
+
+    Returns None for anything that is not E-AC-3: AC-3 already plays as is,
+    and AC-4 (Amazon's Atmos) has no ffmpeg decoder to start from. Raises
+    MornyeError when ffmpeg fails; the original is then left untouched.
+    """
+    src = Path(source)
+    if await asyncio.to_thread(_audio_codec, src) != "eac3":
+        return None
+    channels = await asyncio.to_thread(_audio_channels, src)
+    out_channels = min(channels or AC3_MAX_CHANNELS, AC3_MAX_CHANNELS)
+    dest = dolby_ac3_path(src, keep_original)
+    tmp = dest.with_name(f".{dest.stem}.mornye-ac3.m4a")
+
+    rc, stderr = await _run_ffmpeg(
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(src),
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "ac3",
+        "-b:a",
+        AC3_BITRATE,
+        "-ac",
+        str(out_channels),
+        "-f",
+        "mp4",
+        str(tmp),
+    )
+    if rc != 0 or not await asyncio.to_thread(transcoded_file_exists, tmp):
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(tmp.unlink, True)
+        msg = f"ffmpeg failed to convert {src.name} to Dolby Digital: {stderr}"
+        raise MornyeError(ErrorKind.FILE_IO, msg)
+
+    try:
+        await transfer_tags_async(src, tmp)
+    except Exception as exc:
+        logger.warning(
+            "[ac3] tag transfer failed for %s — %s may have no tags: %s",
+            src.name,
+            dest.name,
+            exc,
+        )
+
+    if not keep_original:
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(src.unlink)
+    await asyncio.to_thread(os.replace, tmp, dest)
+    logger.info(
+        "[ac3] %s → %s (Dolby Digital %d.%d, %s)",
+        src.name,
+        dest.name,
+        5 if out_channels == 6 else out_channels,
+        1 if out_channels == 6 else 0,
+        AC3_BITRATE,
     )
     return dest

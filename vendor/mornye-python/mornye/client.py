@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from typing_extensions import Self
+from typing import Self
 
 from .application import DownloadService, LegacyDownloadAdapter, MetadataService
 from .core.animated_artwork import (
@@ -16,13 +16,13 @@ from .core.animated_artwork import (
 )
 from .core.config import DownloadReport, DownloadRequest, MornyeConfig
 from .core.http import NetworkManager
-from .core.spotify_metadata import SpotifyMetadataClient, parse_spotify_url
 from .downloader import DownloadOptions
 
 if TYPE_CHECKING:
     from types import TracebackType
 
     from .core.models import TrackMetadata
+    from .core.spotify_metadata import SpotifyMetadataClient
 
 logger = logging.getLogger("mornye")
 
@@ -113,7 +113,9 @@ class AsyncMornye:
         use_album_track_numbers: bool = False,
         use_artist_subfolders: bool = False,
         use_album_subfolders: bool = False,
+        album_folder_year: bool = False,
         create_playlist_subfolders: bool = False,
+        library_scan_dirs: list[str] | None = None,
         allow_fallback: bool = True,
         quality: str = "LOSSLESS",
         first_artist_only: bool = False,
@@ -141,6 +143,11 @@ class AsyncMornye:
         transcode_to: str | None = None,
         transcode_bitrate: str = "320k",
         transcode_keep_original: bool = False,
+        transcode_max_sample_rate: int = 0,
+        transcode_max_bit_depth: int = 0,
+        transcode_dither: str = "tpdf",
+        dolby_to_ac3: bool = True,
+        dolby_ac3_keep_original: bool = True,
         tidal_custom_api: str | None = None,
         timeout_s: int | None = None,
         max_concurrent_downloads: int = 2,
@@ -164,7 +171,9 @@ class AsyncMornye:
             use_album_track_numbers=use_album_track_numbers,
             use_artist_subfolders=use_artist_subfolders,
             use_album_subfolders=use_album_subfolders,
+            album_folder_year=album_folder_year,
             create_playlist_subfolders=create_playlist_subfolders,
+            library_scan_dirs=list(library_scan_dirs or []),
             allow_fallback=allow_fallback,
             quality=quality,
             first_artist_only=first_artist_only,
@@ -186,7 +195,7 @@ class AsyncMornye:
             ),
             animated_artwork_api_url=animated_artwork_api_url or artwork_api_url(),
             enrich_metadata=enrich_metadata,
-            enrich_providers=enrich_providers or ["deezer", "apple", "qobuz", "tidal"],
+            enrich_providers=enrich_providers or ["deezer", "apple"],
             qobuz_token=qobuz_token,
             qobuz_local_api_url=qobuz_local_api_url,
             track_max_retries=track_max_retries,
@@ -197,6 +206,11 @@ class AsyncMornye:
             transcode_to=transcode_to,
             transcode_bitrate=transcode_bitrate,
             transcode_keep_original=transcode_keep_original,
+            transcode_max_sample_rate=transcode_max_sample_rate,
+            transcode_max_bit_depth=transcode_max_bit_depth,
+            transcode_dither=transcode_dither,
+            dolby_to_ac3=dolby_to_ac3,
+            dolby_ac3_keep_original=dolby_ac3_keep_original,
             tidal_custom_api=tidal_custom_api,
             timeout_s=timeout_s,
             max_concurrent_downloads=max_concurrent_downloads,
@@ -339,6 +353,8 @@ class AsyncMornye:
         self._ensure_entered()
         client = self._get_metadata_client()
         if url_or_id.startswith(("http", "spotify:")):
+            from .core.spotify_metadata import parse_spotify_url
+
             info = parse_spotify_url(url_or_id)
             return await client.get_track_async(info["id"])
         return await client.get_track_async(url_or_id)
@@ -378,6 +394,8 @@ class AsyncMornye:
 
     def _get_metadata_client(self) -> SpotifyMetadataClient:
         if self._metadata_client is None:
+            from .core.spotify_metadata import SpotifyMetadataClient
+
             self._metadata_client = SpotifyMetadataClient()
         return self._metadata_client
 
@@ -403,7 +421,9 @@ def Mornye(
     use_album_track_numbers: bool = False,
     use_artist_subfolders: bool = False,
     use_album_subfolders: bool = False,
+    album_folder_year: bool = False,
     create_playlist_subfolders: bool = False,
+    library_scan_dirs: list[str] | None = None,
     loop: int | None = None,
     allow_fallback: bool = True,
     quality: str = "LOSSLESS",
@@ -432,6 +452,11 @@ def Mornye(
     transcode_to: str | None = None,
     transcode_bitrate: str = "320k",
     transcode_keep_original: bool = False,
+    transcode_max_sample_rate: int = 0,
+    transcode_max_bit_depth: int = 0,
+    transcode_dither: str = "tpdf",
+    dolby_to_ac3: bool = True,
+    dolby_ac3_keep_original: bool = True,
     tidal_custom_api: str | None = None,
     timeout_s: int | None = None,
     max_concurrent_downloads: int = 2,
@@ -474,7 +499,9 @@ def Mornye(
             use_album_track_numbers=use_album_track_numbers,
             use_artist_subfolders=use_artist_subfolders,
             use_album_subfolders=use_album_subfolders,
+            album_folder_year=album_folder_year,
             create_playlist_subfolders=create_playlist_subfolders,
+            library_scan_dirs=library_scan_dirs,
             allow_fallback=allow_fallback,
             quality=quality,
             first_artist_only=first_artist_only,
@@ -504,6 +531,11 @@ def Mornye(
             transcode_to=transcode_to,
             transcode_bitrate=transcode_bitrate,
             transcode_keep_original=transcode_keep_original,
+            transcode_max_sample_rate=transcode_max_sample_rate,
+            transcode_max_bit_depth=transcode_max_bit_depth,
+            transcode_dither=transcode_dither,
+            dolby_to_ac3=dolby_to_ac3,
+            dolby_ac3_keep_original=dolby_ac3_keep_original,
             tidal_custom_api=tidal_custom_api,
             timeout_s=timeout_s,
             max_concurrent_downloads=max_concurrent_downloads,

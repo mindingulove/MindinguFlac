@@ -32,6 +32,7 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,7 @@ SESSION_COOKIE = "mornye_session"
 
 #: Unauthenticated liveness probe — see the endpoint for why.
 HEALTH_PATH = "/healthz"
+SUBSONIC_PREFIX = "/rest/"
 
 
 def resolve_web_token(explicit: str | None) -> str | None:
@@ -102,6 +104,10 @@ def _token_matches(candidate: str | None, expected: str) -> bool:
     return secrets.compare_digest(candidate, expected)
 
 
+#: Seconds a Connect device outlives its tab's last /ws socket.
+CONNECT_GRACE_S = 10.0
+
+
 # Methods safe to expose directly over HTTP. This is an explicit allowlist —
 # window-chrome methods (minimize/maximize/resize/move/destroy, which only
 # make sense for a native pywebview window) are intentionally excluded; the
@@ -110,7 +116,21 @@ def _token_matches(candidate: str | None, expected: str) -> bool:
 ALLOWED_METHODS: set[str] = {
     "get_version",
     "get_latest_version",
+    "get_pypi_version",
+    "get_network_shares",
+    "get_staged_queue",
+    "add_to_staged_queue",
+    "remove_staged_items",
+    "clear_staged_queue",
+    "retry_staged_items",
+    "start_staged_items",
+    "get_download_history",
+    "remove_download_history",
+    "clear_download_history",
+    "clear_fetch_history",
     "get_artist_images",
+    "get_artist_overview",
+    "load_track_for_queue",
     "get_ffmpeg_status",
     "get_node_status",
     "save_settings",
@@ -128,14 +148,18 @@ ALLOWED_METHODS: set[str] = {
     "load_profile_data",
     "cache_image",
     "get_spotify_home_feed",
+    # Explore's other sources: extensions with a home feed
+    # (core/extension_home_feed.py). Read-only.
+    "get_home_feed_sources",
+    "get_extension_home_feed",
     "search_provider",
     "search_provider_async",
     "get_metadata_sources",
     "remove_history_item",
     "save_profile_data",
     "delete_profile_data",
-    "check_qobuz_api",
-    "check_tidal_api",
+    "check_animated_artwork_api",
+    "get_download_dir",
     "set_download_dir",
     "list_network_destinations",
     "save_network_destination",
@@ -150,12 +174,71 @@ ALLOWED_METHODS: set[str] = {
     "download_album_cover",
     "download_all_covers",
     "download_all_lyrics",
+    "save_playlist_m3u",
     "get_track_preview",
     "fetch_metadata",
     "download_tracks",
+    "stop_all_downloads",
+    "finish_current_downloads",
     "run_health_check",
     "scan_local",
     "apply_local_tags",
+    "get_convert_formats",
+    "convert_local_files",
+    "read_file_tags",
+    "fetch_file_lyrics",
+    "save_file_tags",
+    "analyze_audio_file",
+    "probe_audio_quality",
+    "get_cli_command",
+    "save_density",
+    "save_style",
+    "get_reorganize_defaults",
+    "plan_library_reorganize",
+    "apply_library_reorganize",
+    "prepare_playback",
+    "get_library_default_folder",
+    "scan_music_library",
+    "cancel_music_library_scan",
+    "cancel_local_scan",
+    "get_track_thumb",
+    "get_track_thumbs",
+    "get_artist_photos",
+    "get_player_playlists",
+    "create_player_playlist",
+    "update_player_playlist",
+    "delete_player_playlist",
+    "add_player_playlist_tracks",
+    "remove_player_playlist_track",
+    "reorder_player_playlist_tracks",
+    "export_player_playlist",
+    "fetch_player_playlist_import",
+    "fetch_player_playlist_search_import",
+    "preview_player_playlist_import",
+    "import_player_playlist",
+    "import_player_playlist_collection",
+    "sync_player_playlist",
+    "set_player_playlist_source",
+    "link_player_playlist_tracks",
+    "get_weekly_releases",
+    "get_lyrics_ai_config",
+    "save_lyrics_ai_config",
+    "translate_lyrics",
+    "track_share_links",
+    # Listening record, personal Home and profile (api_mixins/personal.py),
+    # all scoped to the caller.
+    "record_listening",
+    "clear_listening_record",
+    "get_personal_home",
+    "get_home_recommendations",
+    "save_home_layout",
+    "reset_home_layout",
+    "pin_to_home",
+    "unpin_from_home",
+    "move_home_pin",
+    "get_home_pin_songs",
+    "get_listener_profile",
+    "save_translated_lyrics",
     "get_dedup_status",
     "scan_for_duplicates",
     "scan_library_duplicates",
@@ -176,9 +259,13 @@ ALLOWED_METHODS: set[str] = {
     "set_subscription_enabled",
     "set_subscription_interval",
     "reset_subscription",
+    "refresh_subscription_details",
     "check_subscriptions",
-    # Extension health (read-only, plus a counter reset).
+    # Extension health (read-only, plus a counter reset), and each
+    # extension's own manifest `serviceHealth` checks (read-only GETs to the
+    # URLs the installed manifests declare).
     "get_extension_health",
+    "check_extension_health",
     "reset_extension_health",
     # Signed sessions (core/signed_session_status.py). The listing never
     # carries a secret; clearing and pruning only drop credentials the next
@@ -202,6 +289,55 @@ ALLOWED_METHODS: set[str] = {
     # pointed at a path on the host.
     "preview_csv",
     "fetch_csv",
+    # Each JS extension's own settings (api_mixins/extension_settings.py).
+    # Secrets are never returned; the writes are admin-only in multi-user
+    # mode, since one install's extensions serve every account.
+    "list_extension_settings",
+    # Mornye Link (api_mixins/link.py): pairing the phone app. Admin-only in
+    # multi-user mode (LINK_ADMIN_METHODS): a paired phone sees the library.
+    "link_status",
+    "link_set_enabled",
+    "link_begin_pairing",
+    "link_end_pairing",
+    "link_revoke_device",
+    "link_answer_pair_request",
+    "link_set_trust_network",
+    "link_connect_computer",
+    "link_computers",
+    "link_find_computers",
+    "link_pair_computer",
+    "link_remove_computer",
+    # Mornye Connect (api_mixins/connect.py): this account's playing devices.
+    # Each account has its own hub, so a page sees and steers only the
+    # devices of whoever is signed in.
+    "connect_register",
+    "connect_heartbeat",
+    "connect_unregister",
+    "connect_rename",
+    "connect_devices",
+    "connect_report_state",
+    "connect_command",
+    "connect_transfer",
+    "connect_resolve",
+    "connect_speaker_status",
+    "connect_speaker_set",
+    # Settings › Storage (api_mixins/storage.py). Clearing and compacting are
+    # admin-only in multi-user mode (STORAGE_ADMIN_METHODS).
+    "storage_usage",
+    "storage_clear",
+    "storage_compact",
+    "get_extension_settings",
+    # Extensions that supply lyrics (core/extension_lyrics.py): read-only.
+    "get_lyrics_extensions",
+    "save_extension_settings",
+    "reset_extension_settings",
+    "run_extension_setting_action",
+    # Lets one extension reach the server typed into its own settings on the
+    # LAN (extensions/local_network.py). Widens the sandbox: admin-only.
+    "set_extension_local_network",
+    # Probes the self-hosted endpoint typed in (or saved) for tidal-web /
+    # qobuz-web: an outbound request to a user-chosen URL, so admin-only.
+    "test_custom_endpoint",
 }
 
 NETWORK_DESTINATION_ADMIN_METHODS = {
@@ -209,9 +345,51 @@ NETWORK_DESTINATION_ADMIN_METHODS = {
     "remove_network_destination",
 }
 
+LINK_ADMIN_METHODS = {
+    "link_status",
+    "link_set_enabled",
+    "link_begin_pairing",
+    "link_end_pairing",
+    "link_revoke_device",
+    "link_answer_pair_request",
+    "link_set_trust_network",
+    "link_connect_computer",
+    "link_computers",
+    "link_find_computers",
+    "link_pair_computer",
+    "link_remove_computer",
+}
+
+#: The server speaker plays out loud where the server stands, from any file
+#: it can read (core/connect/speaker.py): turning it on is the admin's call.
+CONNECT_ADMIN_METHODS = {
+    "connect_speaker_set",
+}
+
+STORAGE_ADMIN_METHODS = {
+    "storage_clear",
+    "storage_compact",
+}
+
+EXTENSION_SETTINGS_ADMIN_METHODS = {
+    "save_extension_settings",
+    "reset_extension_settings",
+    "run_extension_setting_action",
+    "set_extension_local_network",
+    "test_custom_endpoint",
+}
+
 # Deliberately absent from ALLOWED_METHODS, even though they exist on the Api
 # object (keep this list next to the allowlist so a future "why isn't X
 # exposed?" has an answer here rather than in a commit message):
+#
+#   cast_devices / cast_connect / cast_load / cast_command / cast_status /
+#   cast_disconnect
+#       Casting drives DLNA and FCast receivers on the LAN of the machine
+#       running Mornye (api_mixins/cast.py). Over --web that would let a
+#       remote browser steer the server's network; the web player keeps
+#       playing in the browser. (Receivers reach --web through Mornye
+#       Connect's server speaker switch instead: admin-only, opt-in.)
 #
 #   add_trusted_key / remove_trusted_key
 #       These write ~/.mornye/trusted_keys.json — the Ed25519 root of trust
@@ -229,6 +407,23 @@ NETWORK_DESTINATION_ADMIN_METHODS = {
 #
 #   choose_folder and the window-chrome methods
 #       See the note above the allowlist — those are native-window only.
+#
+#   native_player_* (api_mixins/native_player.py)
+#       The native audio engine plays on the machine running Mornye. In
+#       --web the music must come out of the listener's device, and over
+#       HTTP these would let anyone who reaches the port play files on the
+#       server's speakers and list its audio devices. The web UI always
+#       uses the browser engine. The one way to play on the server is
+#       Mornye Connect's server speaker (core/connect/speaker.py): off until
+#       an admin turns it on, and offered to admin accounts only.
+#
+#   set_now_playing / get_discord_presence / save_discord_presence /
+#   get_lastfm / save_lastfm / connect_lastfm / disconnect_lastfm /
+#   retry_lastfm
+#       (api_mixins/integrations.py) Discord Rich Presence talks to the
+#       Discord client of the machine running Mornye, and Last.fm signs in
+#       one account per install. Over --web both would be the server's,
+#       not the listener's (record_listening skips the scrobble there too).
 
 
 class LoginRateLimiter:
@@ -426,207 +621,42 @@ def _safe_username(username: str) -> str:
     return f"{cleaned[:55]}-{digest}"
 
 
-def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
-    """`multiuser=True` gives every account its own MornyeAPI instance,
-    download folder and event stream — see the note on SESSION_COOKIE above
-    for what is isolated and what is still shared machine-wide.
+def _page_security_headers(request) -> dict[str, str]:
+    """Headers of the page itself (F1, docs/redesign-plan.md).
+
+    Scripts only from this origin: index.html has no inline script and no
+    onclick="" attributes any more (frontend/inline-handlers.js binds the
+    data-on* ones without eval). Styles keep 'unsafe-inline': the markup and
+    app.js set style="" and el.style, which a style hash cannot cover.
+    Covers, artist pictures and track previews come from the providers'
+    hosts, over https and sometimes plain http. The WebSocket is this host.
+    frame-ancestors 'none' (and X-Frame-Options for old engines): nothing
+    may frame the app and click through it.
     """
-    manager = ConnectionManager()
-    # The shared instance. In single-user mode it is the only one, and its
-    # events go to every connected browser (owner=None), exactly as before.
-    api = MornyeAPI()
-    setattr(api, "_ws_broadcast", manager.broadcast)
-
-    registry = ApiRegistry(manager, api.download_dir)
-
-    def api_for(request: Request) -> MornyeAPI:
-        """The Api instance a request should act on.
-
-        Single-user mode has exactly one; multi-user mode has one per
-        account, so two people searching at the same time no longer
-        overwrite each other's `current_tracks`.
-        """
-        if not multiuser:
-            return api
-        return registry.get(getattr(request.state, "username", None))
-
-    # Exposed on app.state so tests (and anything embedding this app) can
-    # observe which instance a request actually reached, rather than having
-    # to infer it from a response that would look identical either way.
-    app_state_api = api
-    sessions: Any = None
-    job_queue: Any = None
-    login_limiter = LoginRateLimiter()
-    if multiuser:
-        from .core.job_queue import JobQueue, QueueFullError
-        from .core.web_users import SessionStore, check_quota
-
-        sessions = SessionStore()
-
-        def _quota_check(owner: str) -> None:
-            """Refuses a submission that would exceed the account's quota.
-
-            Injected into JobQueue rather than implemented there: the queue
-            deliberately knows nothing about accounts (see its docstring), and
-            "how much may this person download" is a question about accounts.
-            """
-            check_quota(owner)
-
-        def _run_queued_download(payload: dict) -> dict:
-            # The owner rides in the payload so the worker downloads into
-            # *their* folder and their browser gets the progress events —
-            # the queue thread has no request to read it from.
-            owner_api = registry.get(payload.get("owner"))
-
-            # Two shapes reach this handler. The frontend submits tracks it
-            # has already fetched, by index into the account's current_tracks
-            # (`selected_indices`); /api/v1/downloads submits a bare URL,
-            # because a REST client has no notion of a fetch that happened
-            # earlier in someone's browser session. Resolving a URL is the
-            # same fetch_metadata() the GUI runs, so both end up on one path.
-            # A third shape comes from the scheduler: a subscription's new
-            # tracks, carried whole (see api_mixins/subscriptions.py), which
-            # run_download_job() can execute without a tracklist in memory.
-            if "tracks" in payload:
-                return owner_api.run_download_job(payload)
-            if "selected_indices" in payload:
-                owner_api.download_tracks(
-                    payload["selected_indices"], payload.get("config", {})
-                )
-            else:
-                from .core.config import DownloadRequest, MornyeConfig
-
-                config = MornyeConfig()
-                queue_config = payload.get("config") or {}
-                if "quality" in queue_config:
-                    config.download.quality = queue_config["quality"]
-                if "output_dir" in queue_config:
-                    config.output.directory = Path(
-                        queue_config["output_dir"]
-                    ).expanduser()
-                request = DownloadRequest(
-                    sources=[payload["url"]],
-                    config=config,
-                )
-                asyncio.run(application_download_service.download(request))
-            return {"status": "dispatched"}
-
-        job_queue = JobQueue(
-            handler=_run_queued_download,
-            workers=1,
-            # Survives a restart — see core/job_queue.py's docstring. This is
-            # the deployment the queue exists for (headless, on a NAS), and
-            # the one where a lost backlog is least likely to be noticed.
-            persist=True,
-            quota_check=_quota_check,
-            # Its own rows only: single-user --web persists into the same
-            # table (see below), with payloads this handler cannot read.
-            kind="multiuser",
+    host = request.headers.get("host", "")
+    ws = f" ws://{host} wss://{host}" if host else ""
+    csp = "; ".join(
+        (
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data: blob: https: http:",
+            "media-src 'self' data: blob: https: http:",
+            "font-src 'self' data:",
+            f"connect-src 'self'{ws}",
+            "worker-src 'self'",
+            "manifest-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'self'",
+            "frame-ancestors 'none'",
         )
-        # Every account Api built from here on gets it (see _build); none has
-        # been built yet — the first is created by the first request.
-        registry.download_queue = job_queue
+    )
+    return {"Content-Security-Policy": csp, "X-Frame-Options": "DENY"}
 
-    # Single-user --web runs its downloads through a persisted queue as well,
-    # and for the reason multi-user's exists: this is the headless deployment,
-    # restarted by container updates and reboots nobody is watching. Each
-    # batch is written down before it starts — the tracks themselves, not
-    # positions in a tracklist that lives only in memory — and whatever a
-    # restart cut short is put back and runs again, skipping what is already
-    # on disk (see MornyeAPI.download_tracks). Kept apart from
-    # `job_queue`: that is multi-user's account-aware queue, and /api/metrics
-    # and the v1 API read its presence as "multi-user".
-    download_queue: Any = None
-    if not multiuser:
-        from .core.job_queue import JobQueue
 
-        download_queue = JobQueue(
-            handler=api.run_download_job,
-            workers=1,
-            persist=True,
-            kind="single-user",
-        )
-        api._download_queue = download_queue
-
-    @asynccontextmanager
-    async def _lifespan(_app: FastAPI):
-        manager.bind_loop(asyncio.get_running_loop())
-        # Mirrors what _on_loaded() does for the desktop window, minus the
-        # window-specific bits (there is no self._window in web mode, so
-        # every push below goes out over the WebSocket only).
-        await run_in_threadpool(
-            api.log, "Python backend connected (web mode).", "debug"
-        )
-        await run_in_threadpool(
-            api.log,
-            f"Default download folder: {api.download_dir}",
-            "debug",
-        )
-        await run_in_threadpool(api._check_ffmpeg_startup)
-        await run_in_threadpool(api._check_node_startup)
-        try:
-            from .extensions.manager import ExtensionManager
-
-            # Explicit, because the comment that used to sit here said "no
-            # auto-install by default" while the constructor's default is
-            # True — so it did bootstrap, and had done all along. Behaviour
-            # unchanged; only the claim about it was wrong. In practice this
-            # is a no-op under `mornye --web`: launcher.amain() has already
-            # run the bootstrap, and ExtensionManager skips a repeat within
-            # $MORNYE_EXT_UPDATE_INTERVAL (_startup_registry_checks). It
-            # matters when webapp is started directly, e.g.
-            # `python -m mornye.webapp`. Later updates need no hook here:
-            # every download re-runs the same check once the interval is up.
-            await run_in_threadpool(ExtensionManager, auto_install_downloads=True)
-        except Exception as e:
-            await run_in_threadpool(api.log, f"Extension init error: {e}", "warn")
-        api._push("loadHistoryAndProfiles")
-        api._push("__set_version_label", api.app_version)
-        if download_queue is not None:
-            # Nothing has been submitted yet at this point, so anything queued
-            # or running is what the queue restored from the last process.
-            waiting = [
-                job
-                for job in download_queue.list_all()
-                if job.status.value in ("queued", "running")
-            ]
-            if waiting:
-                tracks = sum(len(job.payload.get("tracks") or []) for job in waiting)
-                await run_in_threadpool(
-                    api.log,
-                    f"Resuming {len(waiting)} download(s) ({tracks} track(s)) cut "
-                    "short by the last restart; tracks already on disk are skipped.",
-                    "info",
-                )
-        # Scheduled subscriptions (Following view). In multi-user mode each
-        # subscription is checked, and downloaded, by its own account's Api
-        # instance — into that account's folder.
-        scheduler = api._start_subscription_scheduler(
-            (lambda owner: registry.get(owner or None)) if multiuser else None
-        )
-        yield
-        # Everything else here is process-lifetime state (threads, in-memory
-        # sessions/queue) that dies with the process anyway; the scheduler is
-        # stopped so an app torn down in-process stops checking.
-        await run_in_threadpool(scheduler.stop)
-
-    app = FastAPI(title="Mornye Web", lifespan=_lifespan)
-    app.state.shared_api = app_state_api
-    app.state.api_registry = registry
-    app.state.job_queue = job_queue
-    app.state.download_queue = download_queue
-
-    @app.middleware("http")
-    async def _no_cache_frontend(request, call_next):
-        response = await call_next(request)
-        if request.url.path.endswith((".js", ".css", ".html")):
-            response.headers["Cache-Control"] = (
-                "no-store, no-cache, must-revalidate, max-age=0"
-            )
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
-        return response
-
+def _install_token_gate(app: FastAPI, token: str | None) -> None:
+    """The opt-in shared-secret gate (--web-token). Split out of create_app (M2)."""
     if token:
         # Opt-in shared-secret gate (see --web-token / MORNYE_WEB_TOKEN):
         # every request — page, static asset, or /api/* call — must present
@@ -642,6 +672,11 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             # reason that has nothing to do with health. It discloses only
             # that the process is answering.
             if request.url.path == HEALTH_PATH:
+                return await call_next(request)
+            # The Subsonic API (/rest) authenticates every call itself, with
+            # the credentials its clients send; they have no way to carry a
+            # ?token= or the cookie (webapi/subsonic.py).
+            if request.url.path.startswith(SUBSONIC_PREFIX):
                 return await call_next(request)
             supplied = request.query_params.get(
                 WEB_TOKEN_QUERY_PARAM
@@ -666,7 +701,21 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
                 )
             return response
 
+
+def _register_multiuser_routes(
+    app: FastAPI,
+    multiuser: bool,
+    sessions: Any,
+    job_queue: Any,
+    login_limiter: LoginRateLimiter,
+) -> None:
+    """Login, logout, accounts and the per-user job queue (--web-multiuser).
+
+    Split out of create_app (M2).
+    """
     if multiuser:
+        from .core.job_queue import QueueFullError
+
         # Gates /api/* behind a logged-in session — see the "Multi-user mode"
         # note on SESSION_COOKIE above for what this does and doesn't isolate
         # between accounts. /ws is gated separately, inside ws_endpoint: HTTP
@@ -736,6 +785,7 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
                         "owner": request.state.username,
                         "selected_indices": payload.get("selected_indices", []),
                         "config": payload.get("config", {}),
+                        "list_id": payload.get("list_id"),
                     },
                 )
             except QueueFullError as exc:
@@ -851,6 +901,18 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             assert job_queue is not None
             return JSONResponse({"jobs": [j.to_dict() for j in job_queue.list_all()]})
 
+
+def _register_ops_routes(
+    app: FastAPI,
+    api: MornyeAPI,
+    manager: ConnectionManager,
+    token: str | None,
+    multiuser: bool,
+    sessions: Any,
+    job_queue: Any,
+) -> None:
+    """Liveness (/healthz), metrics and the auth status probe. Split out of create_app (M2)."""
+
     # ── Operations: liveness and metrics ──────────────────────────────────
     #
     # /healthz is deliberately outside /api/, and therefore outside the
@@ -937,6 +999,15 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
         username = sessions.username_for(request.cookies.get(SESSION_COOKIE))
         return JSONResponse({"multiuser": True, "logged_in": username is not None})
 
+
+def _register_method_dispatch(
+    app: FastAPI, api_for: Callable[[Request], MornyeAPI], multiuser: bool
+) -> None:
+    """POST /api/<method>: every method in ALLOWED_METHODS, as the shim calls it.
+
+    Split out of create_app (M2).
+    """
+
     # ── Dynamic dispatcher for every whitelisted Api method ────────────────
     @app.post("/api/{method_name}")
     async def call_method(
@@ -959,12 +1030,18 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
         ):
             return JSONResponse(
                 {
-                    "error": "SMB passwords may only be sent to this web interface "
+                    "error": "Network destination passwords may only be sent to this web interface "
                     "over HTTPS. Use the desktop app or configure TLS."
                 },
                 status_code=400,
             )
-        if multiuser and method_name in NETWORK_DESTINATION_ADMIN_METHODS:
+        if multiuser and method_name in (
+            NETWORK_DESTINATION_ADMIN_METHODS
+            | EXTENSION_SETTINGS_ADMIN_METHODS
+            | LINK_ADMIN_METHODS
+            | STORAGE_ADMIN_METHODS
+            | CONNECT_ADMIN_METHODS
+        ):
             from .core.web_users import is_admin
 
             if not await run_in_threadpool(
@@ -1013,6 +1090,14 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
 
         return JSONResponse({"result": result})
 
+
+def _register_file_routes(
+    app: FastAPI, api_for: Callable[[Request], MornyeAPI], multiuser: bool
+) -> None:
+    """The server-side folder browser, media streaming and the home folder.
+
+    Split out of create_app (M2).
+    """
     # ── Server-side folder browser (replaces the native folder dialog) ─────
     #
     # Both handlers below answer with one account's private view of the
@@ -1023,8 +1108,11 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
     # single-user mode there is nobody to reuse it for, so nothing is added.
     _private_headers = {"Cache-Control": "no-store"} if multiuser else None
 
+    # `def`, not `async def`: listing a directory is blocking I/O (slow on a
+    # NAS share), and FastAPI runs a plain function in its threadpool instead
+    # of on the event loop that also carries the progress WebSocket.
     @app.get("/api/browse-folder")
-    async def browse_folder(request: Request, path: str | None = None) -> JSONResponse:
+    def browse_folder(request: Request, path: str | None = None) -> JSONResponse:
         target_api = api_for(request)
         # In multi-user mode the only approved root is the caller's own
         # download folder, and it is also where browsing starts — landing
@@ -1083,6 +1171,48 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             headers=_private_headers,
         )
 
+    # Also a plain `def`, for the same reason as the folder browser above.
+    @app.get("/api/media")
+    def media(request: Request, path: str):
+        """Streams an audio file (or a player copy of it) with Range support,
+        so the in-page player can seek. Same approved roots as the folder
+        browser: in multi-user mode only the caller's own download folder."""
+        from .core.media_server import content_type_for
+        from .core.paths import cache_path
+
+        target_api = api_for(request)
+        if not path or "\x00" in path:
+            return PlainTextResponse("Bad path", status_code=400)
+        roots = [
+            os.path.realpath(target_api.download_dir),
+            os.path.realpath(cache_path("playback")),
+        ]
+        if not multiuser:
+            roots.append(os.path.realpath(Path.home()))
+            # A mounted network share the Player was pointed at, as the
+            # desktop window's media server allows (api_mixins/library_tools).
+            from .core.network_paths import network_roots
+
+            roots.extend(os.path.realpath(root) for root in network_roots())
+        try:
+            full = os.path.realpath(os.path.expanduser(path))
+        except (OSError, ValueError):
+            return PlainTextResponse("Bad path", status_code=400)
+        # Containment first, existence second: a path outside the approved
+        # roots is never probed on disk, so it cannot be told apart from a
+        # missing one. Only `full`, after this check, is ever used.
+        # (A file is never a root itself, so "inside" is a plain prefix test.)
+        for root in roots:
+            if full.startswith(root.rstrip(os.sep) + os.sep):
+                if not os.path.isfile(full):
+                    break
+                return FileResponse(
+                    full,
+                    media_type=content_type_for(Path(full)),
+                    headers={"Cache-Control": "no-store"},
+                )
+        return PlainTextResponse("Not found", status_code=404)
+
     @app.get("/api/get-home-dir")
     async def get_home_dir(request: Request) -> JSONResponse:
         """Where the folder browser should start.
@@ -1098,6 +1228,37 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
                 headers=_private_headers,
             )
         return JSONResponse({"home_dir": str(Path.home())})
+
+
+def _register_websocket(
+    app: FastAPI,
+    manager: ConnectionManager,
+    registry: ApiRegistry,
+    token: str | None,
+    multiuser: bool,
+    sessions: Any,
+) -> None:
+    """The /ws push channel (log, progress, metadata). Split out of create_app (M2)."""
+
+    # Mornye Connect: a tab names its device in ``/ws?device=<id>``. When its
+    # last socket closes the device leaves the account's hub, after a grace
+    # period so a reload (or a dropped Wi-Fi second) does not make it vanish.
+    connect_sockets: dict[tuple[str | None, str], int] = {}
+
+    def connect_device_closed(owner: str | None, device: str) -> None:
+        key = (owner, device)
+        connect_sockets[key] = connect_sockets.get(key, 1) - 1
+        if connect_sockets[key] > 0:
+            return
+
+        def gone() -> None:
+            if connect_sockets.get(key, 0) <= 0:
+                connect_sockets.pop(key, None)
+                from .core.connect.hub import get_connect_hub
+
+                get_connect_hub(owner).unregister(device)
+
+        asyncio.get_running_loop().call_later(CONNECT_GRACE_S, gone)
 
     # ── WebSocket: push channel for log/progress/metadata/etc. ─────────────
     @app.websocket("/ws")
@@ -1125,6 +1286,10 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             # somewhere to be addressed even before its first API call.
             registry.get(ws_owner)
         await manager.connect(ws, owner=ws_owner)
+        device = (ws.query_params.get("device") or "").strip()[:128]
+        if device:
+            key = (ws_owner, device)
+            connect_sockets[key] = connect_sockets.get(key, 0) + 1
         try:
             while True:
                 # The frontend doesn't need to send anything; this just
@@ -1134,7 +1299,25 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             manager.disconnect(ws)
         except Exception:
             manager.disconnect(ws)
+        finally:
+            if device:
+                connect_device_closed(ws_owner, device)
 
+
+def _register_v1_api(
+    app: FastAPI,
+    api_for: Callable[[Request], MornyeAPI],
+    manager: ConnectionManager,
+    token: str | None,
+    multiuser: bool,
+    job_queue: Any,
+) -> Any:
+    """The versioned REST API under /api/v1. Split out of create_app (M2).
+
+    Returns its DownloadService: the --web-multiuser queue handler set up at
+    the top of create_app runs downloads through it, and looks the name up
+    when a job runs, so create_app binds it before any job can start.
+    """
     # ── The versioned REST API (/api/v1) ──────────────────────────────────
     #
     # Additive: the RPC bridge above is untouched and the frontend still uses
@@ -1186,7 +1369,13 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             event_name,
             broadcast_application_event,
         )
-    application_download_service = DownloadService(event_bus=application_events)
+    from .application.metadata_service import MetadataService
+
+    application_download_service = DownloadService(
+        event_bus=application_events,
+        # Real metadata, not the compatibility stub (see app.py).
+        metadata_service=MetadataService(compatibility_fallback=False),
+    )
     application_job_service = JobService(
         download_service=application_download_service,
         event_bus=application_events,
@@ -1217,20 +1406,38 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             )
         )
     )
+    return application_download_service
+
+
+def _register_frontend(app: FastAPI) -> None:
+    """The page itself (with the shim and security headers), and the static files.
+
+    Split out of create_app (M2).
+    """
 
     # ── Frontend: same static files the desktop build uses, with a small
     #    script injected so window.pywebview.api exists in a plain browser.
     @app.get("/")
-    async def index() -> HTMLResponse:
+    async def index(request: Request) -> HTMLResponse:
         html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
-        inject = (
-            "<script>window.__MORNYE_WEB_MODE__ = true;</script>\n"
-            '<script src="/web-shim.js?v=20261021"></script>\n'
-        )
-        html = html.replace(
-            '<script src="toast-system.js?v=20261021"></script>',
-            inject + '<script src="toast-system.js?v=20261021"></script>',
-        )
+        # A file, not inline script: the page's Content-Security-Policy runs
+        # scripts only from this origin (F1). web-shim.js sets
+        # window.__MORNYE_WEB_MODE__ itself.
+        inject = '<script src="/web-shim.js"></script>\n'
+        # Before the first app script. index.html marks the spot with a
+        # comment, because matching the script tag itself silently dropped the
+        # shim (and with it every API call) whenever that tag changed shape —
+        # a bumped `?v=` once, the timestamped loader another time.
+        marker = "<!--MORNYE-APP-SCRIPTS"
+        if marker in html:
+            html = html.replace(marker, inject + marker, 1)
+        else:
+            html = re.sub(
+                r'(<script src="toast-system\.js[^"]*"></script>)',
+                lambda m: inject + m.group(1),
+                html,
+                count=1,
+            )
         # Marks the document as browser-served before the first paint, so CSS
         # can drop the chrome that only makes sense in the pywebview window
         # (the frameless titlebar and its traffic-light buttons, which call
@@ -1253,7 +1460,7 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
                 + '<body class="web-mode">'
                 + html[body_at + len("<body>") :]
             )
-        return HTMLResponse(html)
+        return HTMLResponse(html, headers=_page_security_headers(request))
 
     @app.get("/web-shim.js")
     async def web_shim() -> FileResponse:
@@ -1261,10 +1468,319 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
             FRONTEND_DIR / "web-shim.js", media_type="application/javascript"
         )
 
-    # Everything else (app.js, styles.css, assets/...) served as-is.
+    # Everything else (app.js, css/, assets/...) served as-is.
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIR)), name="frontend")
 
+
+def queued_url_config(
+    queue_config: dict, download_dir: str, saved_settings: dict | None = None
+):
+    """The config a queued POST /api/v1/downloads job runs with.
+
+    The job starts from the account's own download folder. MornyeConfig()
+    alone defaults it to ./Downloads, relative to the working directory, so
+    in the Docker image (WORKDIR /app) every REST download of a multi-user
+    account landed in a shared /app/Downloads instead of the account's folder
+    the Web UI uses (issue #288). The route already drops a request's
+    output_dir in multi-user mode; one that does reach here wins.
+
+    Its folder layout and filename format are the saved Settings, so a REST
+    client (an Apple Shortcut) gets the same Artist/Album folders as the Web
+    UI rather than every file loose in the folder.
+    """
+    from .core.config import MornyeConfig, apply_output_layout
+
+    config = MornyeConfig()
+    config.output.directory = Path(download_dir).expanduser()
+    apply_output_layout(config.output, saved_settings)
+    if "quality" in queue_config:
+        config.download.quality = queue_config["quality"]
+    if "output_dir" in queue_config:
+        config.output.directory = Path(queue_config["output_dir"]).expanduser()
+    return config
+
+
+def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
+    """`multiuser=True` gives every account its own MornyeAPI instance,
+    download folder and event stream — see the note on SESSION_COOKIE above
+    for what is isolated and what is still shared machine-wide.
+    """
+    manager = ConnectionManager()
+    # The shared instance. In single-user mode it is the only one, and its
+    # events go to every connected browser (owner=None), exactly as before.
+    api = MornyeAPI()
+    setattr(api, "_ws_broadcast", manager.broadcast)
+
+    registry = ApiRegistry(manager, api.download_dir)
+
+    if multiuser:
+        # Mornye Link is one per process, and a paired phone sees the whole
+        # library: its Connect devices are an admin's (the first one's).
+        from .link_server import get_link_server
+
+        def link_connect_owner() -> str | None:
+            from .core.web_users import list_users
+
+            admins = [u["username"] for u in list_users() if u.get("role") == "admin"]
+            return admins[0] if admins else None
+
+        get_link_server().connect_owner = link_connect_owner
+
+    def api_for(request: Request) -> MornyeAPI:
+        """The Api instance a request should act on.
+
+        Single-user mode has exactly one; multi-user mode has one per
+        account, so two people searching at the same time no longer
+        overwrite each other's `current_tracks`.
+        """
+        if not multiuser:
+            return api
+        return registry.get(getattr(request.state, "username", None))
+
+    # Exposed on app.state so tests (and anything embedding this app) can
+    # observe which instance a request actually reached, rather than having
+    # to infer it from a response that would look identical either way.
+    app_state_api = api
+    sessions: Any = None
+    job_queue: Any = None
+    login_limiter = LoginRateLimiter()
+    if multiuser:
+        from .core.job_queue import JobQueue
+        from .core.web_users import SessionStore, check_quota
+
+        sessions = SessionStore()
+
+        def _quota_check(owner: str) -> None:
+            """Refuses a submission that would exceed the account's quota.
+
+            Injected into JobQueue rather than implemented there: the queue
+            deliberately knows nothing about accounts (see its docstring), and
+            "how much may this person download" is a question about accounts.
+            """
+            check_quota(owner)
+
+        def _run_queued_download(payload: dict) -> dict:
+            # The owner rides in the payload so the worker downloads into
+            # *their* folder and their browser gets the progress events —
+            # the queue thread has no request to read it from.
+            owner_api = registry.get(payload.get("owner"))
+
+            # Two shapes reach this handler. The frontend submits tracks it
+            # has already fetched, by index into the account's current_tracks
+            # (`selected_indices`); /api/v1/downloads submits a bare URL,
+            # because a REST client has no notion of a fetch that happened
+            # earlier in someone's browser session. Resolving a URL is the
+            # same fetch_metadata() the GUI runs, so both end up on one path.
+            # A third shape comes from the scheduler: a subscription's new
+            # tracks, carried whole (see api_mixins/subscriptions.py), which
+            # run_download_job() can execute without a tracklist in memory.
+            if "tracks" in payload:
+                return owner_api.run_download_job(payload)
+            if "selected_indices" in payload:
+                owner_api.download_tracks(
+                    payload["selected_indices"],
+                    payload.get("config", {}),
+                    payload.get("list_id"),
+                )
+            else:
+                from .core.config import DownloadRequest
+
+                config = queued_url_config(
+                    payload.get("config") or {},
+                    owner_api.download_dir,
+                    owner_api.load_settings(),
+                )
+                request = DownloadRequest(
+                    sources=[payload["url"]],
+                    config=config,
+                )
+                asyncio.run(application_download_service.download(request))
+            return {"status": "dispatched"}
+
+        job_queue = JobQueue(
+            handler=_run_queued_download,
+            workers=1,
+            # Survives a restart — see core/job_queue.py's docstring. This is
+            # the deployment the queue exists for (headless, on a NAS), and
+            # the one where a lost backlog is least likely to be noticed.
+            persist=True,
+            quota_check=_quota_check,
+            # Its own rows only: single-user --web persists into the same
+            # table (see below), with payloads this handler cannot read.
+            kind="multiuser",
+        )
+        # Every account Api built from here on gets it (see _build); none has
+        # been built yet — the first is created by the first request.
+        registry.download_queue = job_queue
+
+    # Single-user --web runs its downloads through a persisted queue as well,
+    # and for the reason multi-user's exists: this is the headless deployment,
+    # restarted by container updates and reboots nobody is watching. Each
+    # batch is written down before it starts — the tracks themselves, not
+    # positions in a tracklist that lives only in memory — and whatever a
+    # restart cut short is put back and runs again, skipping what is already
+    # on disk (see MornyeAPI.download_tracks). Kept apart from
+    # `job_queue`: that is multi-user's account-aware queue, and /api/metrics
+    # and the v1 API read its presence as "multi-user".
+    download_queue: Any = None
+    if not multiuser:
+        from .core.job_queue import JobQueue
+
+        download_queue = JobQueue(
+            handler=api.run_download_job,
+            workers=1,
+            persist=True,
+            kind="single-user",
+            # One user, so no one to crowd out: the per-owner cap only
+            # refused (and, for a subscription check, lost) the 51st of a
+            # large batch of new releases (issue #271).
+            max_pending_per_owner=None,
+        )
+        api._download_queue = download_queue
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        manager.bind_loop(asyncio.get_running_loop())
+        # Mirrors what _on_loaded() does for the desktop window, minus the
+        # window-specific bits (there is no self._window in web mode, so
+        # every push below goes out over the WebSocket only).
+        await run_in_threadpool(
+            api.log, "Python backend connected (web mode).", "debug"
+        )
+        await run_in_threadpool(
+            api.log,
+            f"Default download folder: {api.download_dir}",
+            "debug",
+        )
+        await run_in_threadpool(api._check_ffmpeg_startup)
+        await run_in_threadpool(api._check_node_startup)
+        try:
+            from .extensions.manager import ExtensionManager
+
+            # Explicit, because the comment that used to sit here said "no
+            # auto-install by default" while the constructor's default is
+            # True — so it did bootstrap, and had done all along. Behaviour
+            # unchanged; only the claim about it was wrong. In practice this
+            # is a no-op under `mornye --web`: launcher.amain() has already
+            # run the bootstrap, and ExtensionManager skips a repeat within
+            # $MORNYE_EXT_UPDATE_INTERVAL (_startup_registry_checks). It
+            # matters when webapp is started directly, e.g.
+            # `python -m mornye.webapp`. Later updates need no hook here:
+            # every download re-runs the same check once the interval is up.
+            await run_in_threadpool(ExtensionManager, auto_install_downloads=True)
+        except Exception as e:
+            await run_in_threadpool(api.log, f"Extension init error: {e}", "warn")
+        api._push("loadHistoryAndProfiles")
+        api._push("__set_version_label", api.app_version)
+        if download_queue is not None:
+            # Nothing has been submitted yet at this point, so anything queued
+            # or running is what the queue restored from the last process.
+            waiting = [
+                job
+                for job in download_queue.list_all()
+                if job.status.value in ("queued", "running")
+            ]
+            if waiting:
+                tracks = sum(len(job.payload.get("tracks") or []) for job in waiting)
+                await run_in_threadpool(
+                    api.log,
+                    f"Resuming {len(waiting)} download(s) ({tracks} track(s)) cut "
+                    "short by the last restart; tracks already on disk are skipped.",
+                    "info",
+                )
+        # Scheduled subscriptions (Following view). In multi-user mode each
+        # subscription is checked, and downloaded, by its own account's Api
+        # instance — into that account's folder.
+        # Mornye Link (link_server.py): back on if it was left on.
+        api._link_autostart()
+        scheduler = api._start_subscription_scheduler(
+            (lambda owner: registry.get(owner or None)) if multiuser else None
+        )
+        yield
+        # Everything else here is process-lifetime state (threads, in-memory
+        # sessions/queue) that dies with the process anyway; the scheduler is
+        # stopped so an app torn down in-process stops checking.
+        await run_in_threadpool(scheduler.stop)
+
+    app = FastAPI(title="Mornye Web", lifespan=_lifespan)
+    app.state.shared_api = app_state_api
+    app.state.api_registry = registry
+    app.state.job_queue = job_queue
+    app.state.download_queue = download_queue
+
+    @app.middleware("http")
+    async def _no_cache_frontend(request, call_next):
+        response = await call_next(request)
+        # F1: on every response. nosniff stops a browser running an uploaded
+        # or proxied file as a script or stylesheet of another type; the
+        # referrer stays on this origin (cover and preview hosts are told
+        # nothing about the page that asked).
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.url.path.endswith((".js", ".css", ".html")):
+            response.headers["Cache-Control"] = (
+                "no-store, no-cache, must-revalidate, max-age=0"
+            )
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
+    _install_token_gate(app, token=token)
+    _register_multiuser_routes(
+        app,
+        multiuser=multiuser,
+        sessions=sessions,
+        job_queue=job_queue,
+        login_limiter=login_limiter,
+    )
+    _register_ops_routes(
+        app,
+        api=api,
+        manager=manager,
+        token=token,
+        multiuser=multiuser,
+        sessions=sessions,
+        job_queue=job_queue,
+    )
+    _register_method_dispatch(app, api_for=api_for, multiuser=multiuser)
+    _register_file_routes(app, api_for=api_for, multiuser=multiuser)
+    _register_websocket(
+        app,
+        manager=manager,
+        registry=registry,
+        token=token,
+        multiuser=multiuser,
+        sessions=sessions,
+    )
+    application_download_service = _register_v1_api(
+        app,
+        api_for=api_for,
+        manager=manager,
+        token=token,
+        multiuser=multiuser,
+        job_queue=job_queue,
+    )
+    _register_subsonic(app, api)
+    _register_frontend(app)
+
     return app
+
+
+def _register_subsonic(app: FastAPI, api: MornyeAPI) -> None:
+    """The Subsonic API under /rest (webapi/subsonic.py). Answers only once
+    MORNYE_SUBSONIC_PASSWORD or MORNYE_SUBSONIC_API_KEY is set; a scan syncs
+    the download folder and the existing library folders."""
+    from .core.env import env_value
+    from .webapi.subsonic import build_subsonic_router
+
+    def roots() -> list[str]:
+        extra = env_value("MORNYE_LIBRARY_SCAN_DIRS", "") or ""
+        folders = [api.download_dir, *(p.strip() for p in extra.split(","))]
+        return list(dict.fromkeys(f for f in folders if f))
+
+    # Registered before the frontend: its StaticFiles mount at "/" would
+    # otherwise answer /rest/... with a 404.
+    app.include_router(build_subsonic_router(roots))
 
 
 def _warn_if_exposed(host: str, token: str | None) -> None:

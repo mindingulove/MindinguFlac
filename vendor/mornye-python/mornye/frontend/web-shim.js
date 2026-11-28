@@ -15,6 +15,12 @@
 
 (function () {
   'use strict';
+  // The page is served by webapp.py: audio streams through /api/media.
+  window.__mornyeWeb = true;
+  // Read by boot-tail.js (service worker) and app.js. Set here rather than in
+  // an inline <script> webapp.py used to inject: the page's
+  // Content-Security-Policy runs scripts only from files (F1).
+  window.__MORNYE_WEB_MODE__ = true;
 
   async function callApi(name, args) {
     const res = await fetch('/api/' + name, {
@@ -157,15 +163,16 @@
   }
 
   const REMOTE_METHODS = [
-    'get_version', 'get_latest_version', 'get_artist_images', 'get_ffmpeg_status', 'get_node_status',
+    'get_version', 'get_latest_version', 'get_pypi_version', 'get_network_shares', 'get_staged_queue', 'add_to_staged_queue', 'remove_staged_items', 'clear_staged_queue', 'retry_staged_items', 'start_staged_items', 'get_download_history', 'remove_download_history', 'clear_download_history', 'clear_fetch_history', 'get_artist_images', 'get_artist_overview', 'load_track_for_queue', 'get_ffmpeg_status', 'get_node_status',
     'save_settings', 'save_theme', 'load_settings', 'get_registries', 'add_registry', 'remove_registry',
-    'get_history', 'get_profiles', 'load_profile_data', 'cache_image', 'get_spotify_home_feed',
+    'get_history', 'get_profiles', 'load_profile_data', 'cache_image', 'get_home_feed_sources', 'get_extension_home_feed', 'get_spotify_home_feed',
     'search_provider', 'search_provider_async', 'get_metadata_sources', 'remove_history_item',
-    'save_profile_data', 'delete_profile_data', 'check_qobuz_api',
-    'check_tidal_api', 'open_config_folder', 'open_url', 'download_track_lyrics',
+    'save_profile_data', 'delete_profile_data', 'check_animated_artwork_api',
+    'get_download_dir', 'open_config_folder', 'open_url', 'download_track_lyrics',
     'download_track_cover', 'download_cover', 'download_album_cover', 'download_all_covers',
-    'download_all_lyrics', 'get_track_preview', 'fetch_metadata', 'download_tracks',
-    'run_health_check', 'scan_local', 'apply_local_tags', 'set_download_dir',
+    'download_all_lyrics', 'save_playlist_m3u', 'get_track_preview', 'fetch_metadata', 'download_tracks',
+    'stop_all_downloads', 'finish_current_downloads',
+    'run_health_check', 'scan_local', 'apply_local_tags', 'get_convert_formats', 'convert_local_files', 'read_file_tags', 'fetch_file_lyrics', 'save_file_tags', 'analyze_audio_file', 'probe_audio_quality', 'get_cli_command', 'save_density', 'save_style', 'get_reorganize_defaults', 'plan_library_reorganize', 'apply_library_reorganize', 'prepare_playback', 'get_library_default_folder', 'scan_music_library', 'cancel_music_library_scan', 'cancel_local_scan', 'get_track_thumb', 'get_track_thumbs', 'get_artist_photos', 'get_player_playlists', 'create_player_playlist', 'update_player_playlist', 'delete_player_playlist', 'add_player_playlist_tracks', 'remove_player_playlist_track', 'reorder_player_playlist_tracks', 'export_player_playlist', 'fetch_player_playlist_import', 'fetch_player_playlist_search_import', 'preview_player_playlist_import', 'import_player_playlist', 'import_player_playlist_collection', 'sync_player_playlist', 'set_player_playlist_source', 'link_player_playlist_tracks', 'get_weekly_releases', 'get_lyrics_ai_config', 'save_lyrics_ai_config', 'translate_lyrics', 'track_share_links', 'save_translated_lyrics', 'set_download_dir',
     'get_registry_directories', 'add_registry_directory', 'remove_registry_directory',
     'discover_registries', 'get_download_services', 'get_dedup_status',
     'scan_for_duplicates',
@@ -174,10 +181,12 @@
     'get_trusted_keys',
     'get_subscriptions', 'add_subscription', 'remove_subscription',
     'set_subscription_enabled', 'set_subscription_interval',
-    'reset_subscription', 'check_subscriptions',
-    'get_extension_health', 'reset_extension_health',
+    'reset_subscription', 'refresh_subscription_details', 'check_subscriptions',
+    'get_extension_health', 'reset_extension_health', 'check_extension_health',
     'get_signed_sessions', 'clear_signed_session', 'prune_signed_sessions',
     'get_stats',
+    // Listening record, personal Home and profile (api_mixins/personal.py).
+    'record_listening', 'clear_listening_record', 'get_personal_home', 'get_home_recommendations', 'save_home_layout', 'reset_home_layout', 'pin_to_home', 'unpin_from_home', 'move_home_pin', 'get_home_pin_songs', 'get_listener_profile',
     'scan_smb_library',
     'get_failed_tracks', 'retry_failed_tracks', 'clear_failed_tracks',
     'list_network_destinations', 'save_network_destination',
@@ -185,6 +194,21 @@
     'retry_network_delivery',
     // CSV import sends the file's text, read in the browser — never a path.
     'preview_csv', 'fetch_csv',
+    // Each JS extension's own settings (api_mixins/extension_settings.py).
+    // Mornye Link pairing (api_mixins/link.py; admin-only in multi-user).
+    'link_status', 'link_set_enabled', 'link_begin_pairing', 'link_end_pairing', 'link_revoke_device',
+    'link_computers', 'link_find_computers', 'link_pair_computer', 'link_remove_computer',
+    'link_answer_pair_request', 'link_set_trust_network', 'link_connect_computer',
+    'storage_usage', 'storage_clear', 'storage_compact',
+    // Mornye Connect: this account's devices (api_mixins/connect.py).
+    'connect_register', 'connect_heartbeat', 'connect_unregister', 'connect_rename',
+    'connect_devices', 'connect_report_state', 'connect_command', 'connect_transfer',
+    'connect_resolve', 'connect_speaker_status', 'connect_speaker_set',
+    'list_extension_settings', 'get_extension_settings', 'get_lyrics_extensions',
+    'save_extension_settings', 'reset_extension_settings',
+    'run_extension_setting_action', 'set_extension_local_network',
+    // The Test buttons next to the self-hosted endpoints (admin-only).
+    'test_custom_endpoint',
   ];
 
   // Deliberately NOT here (and not in webapp.py's ALLOWED_METHODS):
@@ -324,17 +348,32 @@
     'app_library_dedup_error',
     'app_library_dedup_progress',
     'app_library_dedup_results',
+    'app_library_scan_cancelled',
+    'app_library_scan_chunk',
+    'app_library_scan_delta',
+    'app_library_scan_error',
+    'app_library_scan_finished',
+    'app_library_scan_progress',
+    'app_library_scan_synced',
     'app_local_apply_error',
     'app_local_apply_finished',
     'app_local_apply_progress',
+    'app_local_convert_error',
+    'app_local_convert_finished',
+    'app_local_convert_progress',
+    'app_local_scan_cancelled',
+    'app_local_scan_chunk',
+    'app_local_scan_done',
     'app_local_scan_error',
-    'app_local_scan_results',
+    'app_local_scan_progress',
     'app_log',
     'app_set_metadata',
     'app_set_progress',
     'app_smb_library_error',
     'app_smb_library_progress',
     'app_smb_library_results',
+    'app_staged_queue_changed',
+    'app_extensions_changed',
     'app_update_download_stats',
     'app_update_playcounts',
     'loadHistoryAndProfiles',
@@ -342,13 +381,37 @@
     'showNodeWarning',
     'showTracklist',
     'subscriptionsChecked',
+    // Desktop-only in practice (choose_folder() is replaced above here),
+    // listed so every event the backend can push has a dispatcher.
+    'openDownloadFolderBrowser',
     'updateFolderLabel',
     'updateHealthResults',
+    // Mornye Connect (api_mixins/connect.py): the account's devices, the
+    // playing one's state, and commands addressed to this page.
+    'app_connect_devices',
+    'app_connect_state',
+    'app_connect_command',
+    // A playlist changed elsewhere (core/connect/link_playlists.py).
+    'app_player_playlists_changed',
+    // A device asks to connect without a PIN (link_server.py).
+    'app_link_pair_request',
   ]);
 
   function connectWs() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(proto + '//' + location.host + '/ws');
+    // The socket names this tab's Connect device, so the server drops the
+    // device when the tab goes away (app.js reads the same id).
+    let device = '';
+    try {
+      device = sessionStorage.getItem('mornye-connect-id') || '';
+      if (!device) {
+        device = (crypto.randomUUID && crypto.randomUUID())
+          || (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+        sessionStorage.setItem('mornye-connect-id', device);
+      }
+    } catch (e) { device = ''; }
+    const query = device ? '?device=' + encodeURIComponent(device) : '';
+    const ws = new WebSocket(proto + '//' + location.host + '/ws' + query);
     ws.onmessage = (evt) => {
       let msg;
       try {

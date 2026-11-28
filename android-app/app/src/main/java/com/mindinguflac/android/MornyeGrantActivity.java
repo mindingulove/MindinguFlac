@@ -6,9 +6,8 @@ import android.os.Bundle;
 
 /**
  * Receives mornye://session-grant?grant=...&state=... from the provider check
- * in the Custom Tab, hands it to {@link MornyeVerification}, and returns to the
- * app (closing the tab). A separate activity, so the link never starts a
- * second MainActivity over the tab.
+ * hands it to {@link MornyeVerification}, and returns to the app. The in-app
+ * verification dialog handles this callback directly when possible.
  */
 public final class MornyeGrantActivity extends Activity {
     @Override

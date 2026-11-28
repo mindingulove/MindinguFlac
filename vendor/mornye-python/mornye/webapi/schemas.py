@@ -138,7 +138,7 @@ class DownloadRequest(BaseModel):
         default=None,
         min_length=8,
         max_length=64,
-        description="ID of a saved SMB destination; credentials are session-only.",
+        description="ID of a saved SMB, WebDAV or HTTP(S) upload destination; credentials are session-only.",
     )
 
     @field_validator("url")
@@ -296,6 +296,12 @@ class StatsTotals(BaseModel):
         description="How many of the tracks carried a duration. Durations are "
         "only recorded from schema v2 onwards, so an older history reports "
         "less listening time than it actually holds."
+    )
+    library_tracks: int = Field(
+        default=0,
+        description="Of `tracks`, how many are files in the Player's library "
+        "that Mornye did not download (they were there before it). Counted in "
+        "the totals and rankings, never in the timeline or the activity.",
     )
 
 

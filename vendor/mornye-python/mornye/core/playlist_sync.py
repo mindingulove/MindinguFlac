@@ -29,7 +29,7 @@ from .transcode import extension_for
 AudioIndex = dict[str, list[Path] | dict[str, list[Path]]]
 
 if TYPE_CHECKING:
-    from ..downloader import DownloadOptions
+    from ..application.download_engine import DownloadOptions
     from .models import TrackMetadata
 
 # Formats a track may already be on disk with. Ordered by preference: when the
@@ -318,6 +318,33 @@ def find_existing(
     return min(candidates, key=lambda p: (_extension_rank(p), str(p)))
 
 
+def library_scan_dirs_from(value: object) -> list[str]:
+    """The "existing library folders" setting as a list of paths (#272).
+
+    The GUI keeps it as one line of text, folders separated by ``;`` or new
+    lines; profiles and the Python API pass a list; the environment a
+    comma-separated string (see core/env_settings.py, which splits it before
+    it gets here). Blank entries are dropped, ``~`` is expanded.
+    """
+    if not value:
+        return []
+    if isinstance(value, str):
+        parts = re.split(r"[;\n]", value)
+    elif isinstance(value, (list, tuple)):
+        parts = [str(item) for item in value]
+    else:
+        return []
+    dirs: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        expanded = os.path.expanduser(part)
+        if expanded not in dirs:
+            dirs.append(expanded)
+    return dirs
+
+
 def find_existing_track(
     index: AudioIndex,
     track: TrackMetadata,
@@ -331,14 +358,22 @@ def find_existing_track(
     buckets = (
         isrc_index.get(normalized_isrc, ()) if isinstance(isrc_index, dict) else ()
     )
-    if not buckets:
-        buckets = (
-            identity_index.get(
-                _identity_key(track.title, track.first_artist, track.album), ()
-            )
-            if isinstance(identity_index, dict)
-            else ()
+    if not buckets and isinstance(identity_index, dict):
+        # The ARTIST tag holds every credited artist and reads back joined
+        # ("Lead, Guest"), so the lead artist alone never matches a
+        # collaboration. A followed playlist's listing has no ISRC, so this
+        # is the lookup that keeps those tracks in its rewritten M3U.
+        credits = (
+            track.first_artist,
+            track.artists,
+            ", ".join(track.artist_names),
         )
+        for artist in dict.fromkeys(credits):
+            buckets = identity_index.get(
+                _identity_key(track.title, artist, track.album), ()
+            )
+            if buckets:
+                break
     if not buckets:
         return find_existing(index, stem, transcode_to)
 
@@ -395,9 +430,16 @@ def entry_for(track: TrackMetadata, path: Path) -> M3UEntry:
 
 
 def _relative_to(path: Path, base: Path) -> str:
-    """Path as written in the playlist: relative and with forward slashes."""
+    """Path as written in the playlist: relative and with forward slashes.
+
+    Both sides are resolved first. A library reached through a symlink
+    (~/Music/Mornye -> ~/Music/unknown_folder) had the playlist under the
+    link and the track under its target, and relpath, which compares names
+    only, wrote "../../unknown_folder/<playlist>/x.flac" for a file in the
+    playlist's own folder (issue #277).
+    """
     try:
-        relative = os.path.relpath(path, base)
+        relative = os.path.relpath(os.path.realpath(path), os.path.realpath(base))
     except ValueError:
         # Different drive on Windows — an absolute path is the only option.
         return str(path)
@@ -415,6 +457,47 @@ def render_m3u(entries: list[M3UEntry], playlist_path: Path | str) -> str:
     for entry in entries:
         lines.append(f"#EXTINF:{entry.duration_s},{entry.artists} - {entry.title}")
         lines.append(_relative_to(entry.path, base))
+    return "\n".join(lines) + "\n"
+
+
+def _canonical_line(line: str, base: Path) -> str:
+    """An existing entry rewritten the way _relative_to() writes it now.
+
+    Playlists written through a symlinked library before #277 was fixed hold
+    "../../unknown_folder/<playlist>/x.flac" for "x.flac". Left as it was,
+    the entry would not match the new spelling of the same file, which would
+    then be listed twice; rewritten, the old playlist is repaired by the next
+    run that touches it. Comments and URLs are kept untouched.
+    """
+    text = line.strip()
+    if not text or text.startswith("#") or "://" in text:
+        return line
+    return _relative_to(base / text, base)
+
+
+def append_m3u(
+    existing: str, entries: list[M3UEntry], playlist_path: Path | str
+) -> str:
+    """Adds `entries` to an existing M3U, skipping paths it already lists.
+
+    Used when loose tracks are added to a playlist folder without the full
+    current playlist listing: existing entries keep their place and new ones
+    go at the end. An empty or missing file starts a fresh one.
+    """
+    base = Path(playlist_path).parent
+    lines = [
+        _canonical_line(line, base) for line in existing.splitlines() if line.strip()
+    ]
+    if not lines or lines[0].strip() != "#EXTM3U":
+        lines.insert(0, "#EXTM3U")
+    listed = {line.strip() for line in lines if not line.startswith("#")}
+    for entry in entries:
+        relative = _relative_to(entry.path, base)
+        if relative in listed:
+            continue
+        listed.add(relative)
+        lines.append(f"#EXTINF:{entry.duration_s},{entry.artists} - {entry.title}")
+        lines.append(relative)
     return "\n".join(lines) + "\n"
 
 

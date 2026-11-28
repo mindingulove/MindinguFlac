@@ -15,25 +15,26 @@ import json
 import logging
 import os
 import queue
-import re
 import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from typing_extensions import Self
+from typing import Self
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
-from .sandbox import build_env, describe
+from .sandbox import GRANTED_HOSTS_ENV, build_env, describe
+from .storage import ExtensionStorage
 
 logger = logging.getLogger(__name__)
-# A worker log line relayed by _bridge.js: "[EXT WARN] message".
-_EXT_STDERR_LEVEL = re.compile(r"^\[EXT (INFO|WARN|ERROR)\] (.*)$")
+
+#: How much of the extension's stdout one read takes (see _read_loop).
+_READ_CHUNK = 1 << 16
 
 _BRIDGE_JS = Path(__file__).parent / "_bridge.js"
 
@@ -92,8 +93,14 @@ class JSRuntime:
         session_handler: Callable[[str, str, Any, dict], Awaitable[dict]] | None = None,
         cancelled_probe: Callable[[], bool] | None = None,
         ext_name: str = "",
+        granted_hosts: Sequence[str] = (),
+        storage: ExtensionStorage | None = None,
     ) -> None:
         self.ext_path = Path(ext_path)
+        # Where `storage.set` lands between runs (extensions/storage.py).
+        # None — a bare runtime in a test — keeps the old memory-only
+        # behaviour.
+        self.storage = storage
         self.settings = settings or {}
         self.node_executable = node_executable
         self.startup_timeout = startup_timeout
@@ -109,6 +116,9 @@ class JSRuntime:
         # then (core/provider_cooldown.py). Unnamed — a bare JSRuntime in a
         # test — they stay on this module's logger, as they always were.
         self.ext_name = ext_name
+        # Hosts from the extension's "grantsNetwork" settings: _netguard.js
+        # lets these through even when they are private or local.
+        self.granted_hosts = tuple(granted_hosts)
         self._ext_logger = (
             logging.getLogger(f"{__name__}.{ext_name}") if ext_name else logger
         )
@@ -204,7 +214,14 @@ class JSRuntime:
                     f"{node_options} --require {quote_node_option(guard)}".strip()
                 )
 
-        env = build_env({"NODE_OPTIONS": node_options} if node_options else None)
+        extra_env = {GRANTED_HOSTS_ENV: ",".join(self.granted_hosts)}
+        if self.storage is not None:
+            saved = self.storage.load()
+            if saved:
+                extra_env["MORNYE_EXT_STORAGE"] = json.dumps(saved)
+        if node_options:
+            extra_env["NODE_OPTIONS"] = node_options
+        env = build_env(extra_env)
         logger.debug("[ExtRuntime] %s", describe())
 
         self._proc = subprocess.Popen(
@@ -317,8 +334,13 @@ class JSRuntime:
 
         # Replaces None with '__progress__' if the method has onProgress
         final_args = list(args)
-        if progress_cb is not None and final_args and final_args[-1] is None:
-            final_args[-1] = "__progress__"
+        if progress_cb is not None:
+            # download(id, quality, path, onProgress, options): the callback
+            # precedes options, so it is not necessarily the final argument.
+            if method == "download" and len(final_args) > 3 and final_args[3] is None:
+                final_args[3] = "__progress__"
+            elif final_args and final_args[-1] is None:
+                final_args[-1] = "__progress__"
             self._progress_cbs[seq] = progress_cb
 
         # The budget travels with the call so utils.getResolutionRemainingMs()
@@ -351,7 +373,7 @@ class JSRuntime:
             self._pending.pop(seq, None)
             self._progress_cbs.pop(seq, None)
             msg_0 = f"Timeout ({timeout}s) calling {method}"
-            raise ExtensionRuntimeError(msg_0)
+            raise ExtensionRuntimeError(msg_0) from None
         finally:
             self._progress_cbs.pop(seq, None)
 
@@ -363,38 +385,74 @@ class JSRuntime:
     # ─────────────────────── internals ────────────────────────
 
     def _read_loop(self) -> None:
-        """Reads Node.js stdout line by line and routes responses."""
+        """Reads Node.js stdout line by line and routes responses.
+
+        In blocks, not a byte at a time. stdout is an unbuffered pipe
+        (bufsize=0), so read(n) returns whatever has arrived, up to n,
+        without waiting for n. Reading one byte per call, appending it to
+        an immutable `bytes` and searching the whole buffer for a newline
+        each time made a large reply quadratic: a 1920-track playlist is
+        one JSON line of a few MB, and receiving it took a minute while the
+        extension had produced it in three seconds.
+        """
         proc = self._proc
         if proc is None or proc.stdout is None:
             return
-        buf = b""
-        while proc.poll() is None:
+        buf = bytearray()
+        while True:
             try:
-                chunk = proc.stdout.read(1)
+                chunk = proc.stdout.read(_READ_CHUNK)
             except Exception:
                 break
             if not chunk:
-                break
+                break  # EOF: the process has exited and the pipe is drained
+            searched = len(buf)
             buf += chunk
-            if b"\n" not in buf:
+            # Only the new bytes can hold a newline the last pass missed.
+            newline = buf.find(b"\n", searched)
+            if newline < 0:
                 continue
-            lines = buf.split(b"\n")
-            buf = lines[-1]
-            for raw in lines[:-1]:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                self._dispatch(msg)
+            start = 0
+            while newline >= 0:
+                raw = bytes(buf[start:newline]).strip()
+                start = newline + 1
+                if raw:
+                    try:
+                        msg = json.loads(raw)
+                    except json.JSONDecodeError:
+                        msg = None
+                    if isinstance(msg, dict):
+                        self._dispatch(msg)
+                newline = buf.find(b"\n", start)
+            del buf[:start]
 
-        # Empties pending with error
-        err = {"error": "Node.js process terminated unexpectedly"}
+        # Empties pending with error. Say why when Node said anything: the
+        # bare message left a crash mid-download (an extension sleeping out
+        # a 429, an out-of-memory) indistinguishable from a deliberate stop.
+        err = {"error": self._termination_reason(proc)}
         for q in list(self._pending.values()):
             q.put(err)
         self._pending.clear()
+
+    def _termination_reason(self, proc: Any) -> str:
+        reason = "Node.js process terminated unexpectedly"
+        code = None
+        try:
+            code = proc.wait(timeout=1)
+        except Exception:
+            pass
+        if code is not None:
+            reason += f" (exit code {code})"
+        # The drain thread may still be catching the last lines.
+        stderr_tail = getattr(self, "_stderr_tail", None) or ()
+        for _ in range(10):
+            if stderr_tail:
+                break
+            time.sleep(0.05)
+        tail = [line.strip() for line in list(stderr_tail)[-3:] if line.strip()]
+        if tail:
+            reason += ": " + " | ".join(tail)[:300]
+        return reason
 
     def _dispatch(self, msg: dict) -> None:
         if msg.get("type") == "ready":
@@ -414,11 +472,11 @@ class JSRuntime:
                     # when available (file.download now always provides them).
                     bytes_received = msg.get("bytesReceived")
                     bytes_total = msg.get("bytesTotal")
-                    if bytes_received is not None and bytes_total:
+                    if bytes_received is not None:
                         cb(
                             float(msg.get("value", 0.0)),
                             int(bytes_received),
-                            int(bytes_total),
+                            int(bytes_total or 0),
                         )
                     else:
                         cb(float(msg.get("value", 0.0)))
@@ -435,6 +493,23 @@ class JSRuntime:
             level = msg.get("level", "info")
             log = self._ext_logger
             getattr(log, level, log.info)("[EXT] %s", msg.get("msg", ""))
+            return
+        if msg.get("type") == "storage_write":
+            if self.storage is not None:
+                key = msg.get("key")
+                if not isinstance(key, str):
+                    logger.warning("[JSRuntime] ignored storage write with invalid key")
+                    return
+                try:
+                    self.storage.apply(
+                        str(msg.get("op", "")),
+                        key,
+                        msg.get("value"),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[JSRuntime] could not save extension storage: %s", exc
+                    )
             return
         if msg.get("type") == "session_signed_fetch":
             self._handle_session_signed_fetch(msg)
@@ -560,15 +635,6 @@ class JSRuntime:
                 line = raw.rstrip(b"\n").decode("utf-8", errors="replace").rstrip()
                 if line:
                     self._stderr_tail.append(line)
-                    # The worker's log.warn/error reach the bridge's main
-                    # thread, which relays them here as "[EXT WARN] ...".
-                    # Kept at debug they were invisible, and the extension's
-                    # 503 "try again in ..." never reached provider_cooldown.
-                    match = _EXT_STDERR_LEVEL.match(line)
-                    if match:
-                        level = match.group(1).lower()
-                        getattr(self._ext_logger, {"warn": "warning"}.get(level, level))("[EXT] %s", match.group(2))
-                    else:
-                        logger.debug("[EXT stderr] %s", line)
+                    logger.debug("[EXT stderr] %s", line)
         except Exception:
             pass

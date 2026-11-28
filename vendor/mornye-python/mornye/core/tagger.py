@@ -440,7 +440,6 @@ _ID3_SKIP = {
     "DISCNUMBER",
     "DISCTOTAL",
     "URL",
-    "DESCRIPTION",
 }
 
 
@@ -496,8 +495,9 @@ def _apply_id3_frames(
             # Fallback generico → TXXX
             audio.add(TXXX(encoding=3, desc=key_up, text=str(val)))
 
-    # ── commento / source tag ──────────────────────────────────────────────
-    audio.add(COMM(encoding=3, lang="eng", desc="", text=[SOURCE_TAG]))
+    # ── comment / track URL ────────────────────────────────────────────────
+    if tags.get("URL"):
+        audio.add(COMM(encoding=3, lang="eng", desc="", text=[tags["URL"]]))
 
     # ── URL if present ────────────────────────────────────────────────────
     if tags.get("URL"):
@@ -1466,6 +1466,9 @@ class EmbedOptions:
     #: for the genre, where enrichment's English names are preferred.
     #: Applied only when `enrich` is on.
     source_tags: dict[str, str] = field(default_factory=dict)
+    #: The extension the file was downloaded from ("tidal-web"). Enrichment
+    #: does not ask it again: its answer is `source_tags`.
+    source_extension: str = ""
     # When set, ARTIST/ALBUMARTIST are written as a single string joined
     # with this separator (e.g. ", " or " / ") instead of as a multi-value
     # Vorbis Comment field. Multi-value ARTIST fields are the "correct"
@@ -1527,6 +1530,9 @@ async def embed_metadata_async(
                 # to score its hits against.
                 album_name=metadata.album,
                 duration_ms=metadata.duration_ms,
+                skip_extensions=(
+                    (opts.source_extension,) if opts.source_extension else ()
+                ),
             )
             enriched_tags = enriched.as_tags()
             enriched_cover_url = enriched.cover_url_hd
@@ -1603,7 +1609,7 @@ async def embed_metadata_async(
 
     # ── 4. Build the base tag dict ──────────────────────────────────────────
     tags = metadata.as_flac_tags(first_artist_only=opts.first_artist_only)
-    tags["DESCRIPTION"] = SOURCE_TAG
+    tags["DESCRIPTION"] = f"Downloaded from: {SOURCE_TAG}"
 
     # Merge enrichment + extra (MusicBrainz, ecc.)
     merged_extra: dict[str, str] = {**enriched_tags}
@@ -1707,7 +1713,7 @@ async def embed_metadata_async(
             ErrorKind.FILE_IO,
             f"Failed to embed metadata in {path.name}: {exc}",
             cause=exc,
-        )
+        ) from exc
 
 
 async def _fetch_cover_async(url: str, session: Any | None = None) -> bytes | None:

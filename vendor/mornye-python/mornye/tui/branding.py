@@ -1,8 +1,9 @@
 """branding.py — The TUI's visual vocabulary, in one place.
 
-The look is modelled on MovieBox-Tui (Rust + Ratatui), which the plan names
-as the reference. Four things carry that identity, and they are all here so
-that no panel has to reinvent one of them:
+The layout grammar is modelled on MovieBox-Tui (Rust + Ratatui); the colours
+are Mornye's own, shared with the GUI through ``mornye/branding_tokens.py``
+(the default ``mornye-dark`` theme in ``app.py``). Four things carry the
+identity, and they are all here so that no panel has to reinvent one of them:
 
 * **The wordmark** — a centred ANSI-Shadow block letterform, with a two-row
   fallback for narrow terminals and a plain one for terminals that can draw
@@ -47,7 +48,7 @@ def plain_terminal() -> bool:
     Windows session to ASCII, block letterform and all, on terminals that
     draw the fancy form perfectly well.
     """
-    if env_value("MORNYE_PLAIN_TUI", "").strip().lower() in {
+    if (env_value("MORNYE_PLAIN_TUI", "") or "").strip().lower() in {
         "1",
         "true",
         "yes",
@@ -198,7 +199,10 @@ _MODE_GLYPHS: dict[str, tuple[str, str]] = {
     "download": ("↓", "v"),
     "search": ("⌕", "?"),
     "tracks": ("♪", "#"),
+    "staged": ("☰", "Q"),
     "queue": ("≡", "="),
+    "history": ("↺", "h"),
+    "following": ("★", "*"),
     "session": ("◷", "@"),
     "extensions": ("⧉", "+"),
     "health": ("♥", "!"),
@@ -259,14 +263,29 @@ def status_badge(status: str, *, plain: bool | None = None) -> tuple[str, str]:
 
 
 def badge_text(label: str, *, plain: bool | None = None) -> str:
-    """A badge's text: padded for a filled pill, bracketed when it cannot be.
+    """A badge's text: a bracketed readout, ``[HI-RES]``.
 
-    The spaces are the badge — a background colour flush against the text
-    reads as a highlight, not a label.
+    The console look (redesign §2) draws badges as readouts in the signal
+    colour, not as filled pills, so the brackets are the badge in every
+    terminal; ``plain`` is accepted for the callers that pass it.
     """
-    if plain is None:
-        plain = plain_terminal()
-    return f"[{label}]" if plain else f" {label} "
+    return f"[{label}]"
+
+
+def header_line(width: int = 80, *, plain: bool | None = None) -> str:
+    """The one-line masthead: ``MORNYE 2.0.6 ── lossless, from the terminal``.
+
+    Replaces the block-letter wordmark (redesign §2, "Solo TUI"). Cut to
+    ``width`` so it never wraps.
+    """
+    released = version()
+    rule = glyph("──", "--", plain=plain)
+    line = (
+        f"MORNYE {released} {rule} {TAGLINE}"
+        if released
+        else f"MORNYE {rule} {TAGLINE}"
+    )
+    return line[: max(1, width)]
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +354,38 @@ def notice(kind: str, message: str, *, plain: bool | None = None) -> tuple[str, 
     return f"{plain_mark if plain else fancy}  {message}", css
 
 
+#: The latest release on PyPI, once Banner has asked (see
+#: fetch_published_version). Shown in preference to the installed version so
+#: the TUI and the GUI print the same number — the one `pip install` gives.
+_PUBLISHED_VERSION = ""
+#: Off in the test suite (tests/conftest.py): no network from a pilot run.
+FETCH_PUBLISHED = True
+
+
+def fetch_published_version(timeout: float = 4.0) -> str:
+    """Ask PyPI for the latest released version; "" when it cannot."""
+    global _PUBLISHED_VERSION
+    if not FETCH_PUBLISHED:
+        return ""
+    try:
+        import json
+        import urllib.request
+
+        request = urllib.request.Request(
+            "https://pypi.org/pypi/mornye/json",
+            headers={"Accept": "application/json", "User-Agent": "Mornye-TUI"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            info = json.load(response).get("info") or {}
+        _PUBLISHED_VERSION = str(info.get("version") or "").strip()
+    except Exception:
+        return ""
+    return _PUBLISHED_VERSION
+
+
 def version() -> str:
+    if _PUBLISHED_VERSION:
+        return _PUBLISHED_VERSION
     try:
         from importlib.metadata import PackageNotFoundError, version as _version
 

@@ -19,7 +19,8 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, cast
+from typing import Any, Literal, cast
+from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -172,9 +173,8 @@ class _ErrorShapeRoute(APIRoute):
         return handler
 
 
-def build_v1_router(deps: ApiDeps) -> APIRouter:
-    router = APIRouter(prefix="/api/v1", tags=["v1"], route_class=_ErrorShapeRoute)
-
+def _instance_routes(router: APIRouter, deps: ApiDeps) -> None:
+    """The instance: what this server is. Split out of build_v1_router (M2)."""
     # ── Instance ──────────────────────────────────────────────────────────
 
     @router.get("/info", response_model=ApiInfo, summary="What this instance is")
@@ -186,6 +186,9 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
             authenticated=deps.multiuser or deps.token_required,
         )
 
+
+def _metadata_routes(router: APIRouter) -> None:
+    """Metadata: resolving links and searching. Split out of build_v1_router (M2)."""
     # ── Metadata ──────────────────────────────────────────────────────────
 
     @router.post(
@@ -195,7 +198,33 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
         summary="Resolve a URL to its tracks, without downloading anything",
     )
     async def resolve(payload: ResolveRequest) -> ResolveResponse:
+        from ..core.extension_metadata import (
+            ExtensionMetadataClient,
+            parse_catalogue_url,
+        )
         from ..core.spotify_metadata import SpotifyMetadataClient, parse_spotify_url
+
+        link = parse_catalogue_url(payload.url)
+        if link is not None:
+            try:
+                client = ExtensionMetadataClient.for_url(payload.url)
+                name, tracks, _cover = await client.get_url_async(
+                    payload.url,
+                    include_featuring=payload.include_featuring,
+                )
+            except Exception as exc:
+                logger.info("Could not resolve %s: %s", payload.url, exc)
+                raise _fail(
+                    400,
+                    "Could not resolve that URL.",
+                    "It may be private, unsupported, or not a media link.",
+                ) from exc
+            return ResolveResponse(
+                name=name or "",
+                kind=link.kind,
+                total=len(tracks),
+                tracks=[TrackOut.from_metadata(t) for t in tracks],
+            )
 
         client = SpotifyMetadataClient()
         try:
@@ -251,6 +280,23 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
             tracks=[TrackOut.from_metadata(t) for t in results.get("tracks") or []],
         )
 
+
+def _saved_layout(api: Any) -> dict[str, Any]:
+    """The folder layout of the Settings page, for a download made without it.
+
+    A REST request names a URL and a quality, never Artist/Album subfolders:
+    without this, a Shortcut's files landed loose in the download folder
+    while the Web UI's went into Artist/Album folders.
+    """
+    from ..core.config import saved_output_layout
+
+    load = getattr(api, "load_settings", None)
+    settings = load() if callable(load) else {}
+    return saved_output_layout(settings)
+
+
+def _download_routes(router: APIRouter, deps: ApiDeps) -> None:
+    """Downloads: jobs, their history and statistics. Split out of build_v1_router (M2)."""
     # ── Downloads ─────────────────────────────────────────────────────────
 
     @router.post(
@@ -278,6 +324,7 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
                     "services": payload.services,
                     "output_dir": payload.output_dir,
                     "network_destination_id": payload.network_destination_id,
+                    "output_layout": _saved_layout(api),
                 }
             )
             return JobOut(
@@ -340,17 +387,29 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
         # the CLI/client/GUI use. This keeps the REST boundary aligned with the
         # refactored app contract rather than doing a legacy side-path call.
         if deps.download_service is not None:
-            from ..core.config import DownloadRequest, MornyeConfig
+            from ..core.config import (
+                DownloadRequest,
+                MornyeConfig,
+                apply_output_layout,
+            )
 
             download_config = MornyeConfig()
             download_config.download.quality = payload.quality
+            apply_output_layout(download_config.output, _saved_layout(api))
             download_config.output.network_destination_id = (
                 payload.network_destination_id
             )
             if payload.services:
                 download_config.metadata.providers = list(payload.services)
-            if payload.output_dir and not deps.multiuser:
-                download_config.output.directory = Path(payload.output_dir)
+            # Without an output_dir the download goes to the instance's own
+            # download folder, as it does from the Web UI. MornyeConfig()
+            # alone would send it to ./Downloads under the working directory
+            # (issue #288).
+            download_config.output.directory = (
+                Path(payload.output_dir)
+                if payload.output_dir and not deps.multiuser
+                else Path(api.download_dir).expanduser()
+            )
             download_request = DownloadRequest(
                 sources=[payload.url],
                 config=download_config,
@@ -525,6 +584,9 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
         )
         return StatsResponse(**document)
 
+
+def _csv_routes(router: APIRouter) -> None:
+    """CSV input. Split out of build_v1_router (M2)."""
     # ── CSV input ─────────────────────────────────────────────────────────
 
     @router.post(
@@ -567,6 +629,9 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
             urls=resolution.urls,
         )
 
+
+def _subscription_routes(router: APIRouter, deps: ApiDeps) -> None:
+    """Subscriptions to artists and playlists. Split out of build_v1_router (M2)."""
     # ── Subscriptions ─────────────────────────────────────────────────────
 
     @router.get(
@@ -649,6 +714,9 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
             results=[SubscriptionCheckOut(**r.to_dict()) for r in results],
         )
 
+
+def _extension_routes(router: APIRouter, deps: ApiDeps) -> None:
+    """Extension health. Split out of build_v1_router (M2)."""
     # ── Extensions ────────────────────────────────────────────────────────
 
     @router.get(
@@ -663,6 +731,9 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
             raise _fail(500, "Could not read extension health.")
         return ExtensionHealthResponse(**data)
 
+
+def _library_routes(router: APIRouter, deps: ApiDeps) -> None:
+    """Library scans and duplicates. Split out of build_v1_router (M2)."""
     # ── Library ───────────────────────────────────────────────────────────
 
     @router.post(
@@ -741,4 +812,15 @@ def build_v1_router(deps: ApiDeps) -> APIRouter:
 
         return LibraryDuplicatesResponse(**report.to_dict(), database=database)
 
+
+def build_v1_router(deps: ApiDeps) -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["v1"], route_class=_ErrorShapeRoute)
+
+    _instance_routes(router, deps)
+    _metadata_routes(router)
+    _download_routes(router, deps)
+    _csv_routes(router)
+    _subscription_routes(router, deps)
+    _extension_routes(router, deps)
+    _library_routes(router, deps)
     return router

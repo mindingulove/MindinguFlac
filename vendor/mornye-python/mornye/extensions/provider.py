@@ -22,25 +22,32 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import queue
 import re
+import shutil
+import struct
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from typing_extensions import Self
+from typing import Self
 
 from mornye.core.base import BaseProvider
 from mornye.core.errors import ErrorKind, MornyeError
 from mornye.core.models import DownloadResult, TrackMetadata
 from mornye.core.output_lock import output_path_lock
 from mornye.core.link_resolver import LinkResolver
+from mornye.core.loop_runner import spawn
 from mornye.core.text_match import track_identity_mismatch
 from mornye.core.signed_session_mobile import SignedSessionClient
 
 from .manager import ExtensionManager, InstalledExtension
+from . import local_network
+from .sandbox import network_grants
+from .storage import ExtensionStorage
 from .runtime import ExtensionRuntimeError, JSRuntime
 from .runtime_features import signed_fetch, signed_session_client
 
@@ -54,6 +61,48 @@ def _human_bytes(size: float) -> str:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} GB"
+
+
+#: Setting values applied on top of what is saved for an extension, for
+#: the running process only. Filled from the legacy ``--tidal-api`` /
+#: ``--qobuz-local-api`` options by ``apply_legacy_endpoint_options``.
+_SETTING_OVERRIDES: dict[str, dict[str, Any]] = {}
+
+#: Legacy download option -> (extension, setting) it now stands for.
+LEGACY_ENDPOINT_SETTINGS: dict[str, tuple[str, str]] = {
+    "tidal_custom_api": ("tidal-web", "customEndpoint"),
+    "qobuz_local_api_url": ("qobuz-web", "customEndpoint"),
+}
+
+
+def set_setting_override(ext_name: str, key: str, value: Any) -> None:
+    """Override one setting of ``ext_name`` for this process; ``None`` or an
+    empty string removes the override."""
+    overrides = _SETTING_OVERRIDES.setdefault(ext_name, {})
+    if value is None or (isinstance(value, str) and not value.strip()):
+        overrides.pop(key, None)
+    else:
+        overrides[key] = value.strip() if isinstance(value, str) else value
+
+
+def apply_legacy_endpoint_options(options: object) -> None:
+    """Point tidal-web / qobuz-web at the endpoints in the legacy options.
+
+    ``tidal_custom_api`` and ``qobuz_local_api_url`` used to configure
+    built-in providers. They now set the extensions' ``customEndpoint``
+    setting for this process, without touching the saved settings; an
+    empty value removes the override again.
+    """
+    for attr, (ext_name, key) in LEGACY_ENDPOINT_SETTINGS.items():
+        set_setting_override(ext_name, key, str(getattr(options, attr, None) or ""))
+
+
+def _concatenate_files(parts: list[Any], destination: Path) -> None:
+    """Appends `parts` in order into `destination`, one buffer at a time."""
+    with open(destination, "wb") as out_f:
+        for part in parts:
+            with open(part, "rb") as part_f:
+                shutil.copyfileobj(part_f, out_f, 1024 * 1024)
 
 
 class _TransferProgress:
@@ -146,12 +195,17 @@ class JSExtensionProvider(BaseProvider):
             self._settings.update(settings)
         disk_settings = self._mgr.load_settings(ext_id)
         self._settings.update(disk_settings)
+        self._settings.update(_SETTING_OVERRIDES.get(self._ext.name, {}))
         if settings:
             self._settings.update(settings)
 
         # signedSession configuration
         self._signed_session: SignedSessionClient | None = None
         self._signed_session = signed_session_client(self._ext.manifest)
+
+        # Shared by every runtime in the pool below: what the extension saved
+        # with storage.set survives restarts, encrypted (extensions/storage.py).
+        self._storage = ExtensionStorage(self._ext.name)
 
         # --- RUNTIME POOL CONFIGURATION ---
         self._max_runtimes = 2
@@ -166,7 +220,7 @@ class JSExtensionProvider(BaseProvider):
 
     def set_progress_callback(self, cb) -> None:
         """Saves the progress callback provided by the Downloader."""
-        self._progress_cb = cb
+        super().set_progress_callback(cb)
 
     def set_stop_event_async(self, event: asyncio.Event) -> None:
         """Saves the stop event (timeout/cancellation) provided by the Downloader."""
@@ -187,6 +241,30 @@ class JSExtensionProvider(BaseProvider):
         """
         event = self._stop_event
         return event is not None and event.is_set()
+
+    # ─────────────────────── quality ──────────────────────────
+
+    @property
+    def quality_options(self) -> list[dict]:
+        """The ``qualityOptions`` this extension's manifest declares."""
+        from .quality_options import quality_options
+
+        manifest = getattr(getattr(self, "_ext", None), "manifest", None) or {}
+        return quality_options(manifest)
+
+    def select_quality(self, requested: Any, override: str | None = None) -> Any:
+        """The declared quality id for a Mornye tier, token or user pick.
+
+        See ``quality_options.pick_quality_option``. With no declared
+        options the request passes through unchanged.
+        """
+        from .quality_options import pick_quality_option
+
+        return pick_quality_option(
+            self.quality_options,
+            None if requested is None else str(requested),
+            override,
+        )
 
     # ─────────────────────── helpers ──────────────────────────
 
@@ -225,6 +303,12 @@ class JSExtensionProvider(BaseProvider):
             ),
             cancelled_probe=self._stop_requested,
             ext_name=self._ext.name,
+            granted_hosts=network_grants(
+                self._ext.manifest,
+                self._settings,
+                local_network=local_network.is_allowed(self._ext.name),
+            ),
+            storage=self._storage,
         )
         rt.start()
         return rt
@@ -253,7 +337,7 @@ class JSExtensionProvider(BaseProvider):
                     kind=ErrorKind.NETWORK_ERROR,
                     message="Timeout: all extension processes are busy.",
                     provider=self.name,
-                )
+                ) from None
 
         try:
             yield rt
@@ -261,7 +345,13 @@ class JSExtensionProvider(BaseProvider):
             # After work is done (e.g. download finished), put the process back in the pool
             self._idle_runtimes.put(rt)
 
-    def _call(self, method: str, *args, **kw) -> Any:
+    def _call(
+        self, method: str, *args, call_timeout_s: float | None = None, **kw
+    ) -> Any:
+        """Calls `method` in the extension. `call_timeout_s` overrides the
+        provider's timeout for this one call: one runtime serves quick
+        per-track calls and slow whole-page ones (a home feed built from a
+        dozen pages), and a single limit fitted one of them only."""
         if self._stop_requested():
             # Refused rather than queued: this runs in a pool thread, and by
             # the time one is free the run it belongs to may be long gone.
@@ -275,11 +365,19 @@ class JSExtensionProvider(BaseProvider):
         try:
             # Acquire a "worker" from the Pool and assign it the task
             with self._acquire_runtime() as rt:
-                return rt.call(method, *args, timeout=self._timeout_s, **kw)
+                timeout = self._timeout_s if call_timeout_s is None else call_timeout_s
+                return rt.call(method, *args, timeout=timeout, **kw)
         except ExtensionRuntimeError as e:
+            # An extension that has no such function is not a network
+            # problem: nothing was sent, and trying again cannot help.
+            missing = f"No method: {method}" in str(e)
             raise MornyeError(
-                kind=ErrorKind.NETWORK_ERROR,
-                message=str(e),
+                kind=ErrorKind.UNAVAILABLE if missing else ErrorKind.NETWORK_ERROR,
+                message=(
+                    f"the extension does not implement {method}()"
+                    if missing
+                    else str(e)
+                ),
                 provider=self.name,
             ) from e
         finally:
@@ -323,10 +421,11 @@ class JSExtensionProvider(BaseProvider):
 
         if self._signed_session is not None:
             try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._signed_session.aclose())
+                asyncio.get_running_loop()
             except RuntimeError:
                 asyncio.run(self._signed_session.aclose())
+            else:
+                spawn(self._signed_session.aclose())
 
     def __enter__(self) -> Self:
         return self
@@ -411,16 +510,22 @@ class JSExtensionProvider(BaseProvider):
         its own ISRC/title/artist fallback, so a resolver outage must never
         make a previously downloadable track unavailable.
         """
+        source = (
+            str((metadata.extra_info or {}).get("provider_id") or "").strip().lower()
+        )
+        track_hint: dict[str, Any] = {
+            "name": metadata.title,
+            "artists": metadata.artists,
+            "album_name": metadata.album,
+            "duration_ms": metadata.duration_ms,
+            "isrc": metadata.isrc,
+        }
+        if source:
+            track_hint["provider_id"] = source
         options: dict[str, Any] = {
             "duration_ms": metadata.duration_ms,
             "spotify_id": metadata.id,
-            "track": {
-                "name": metadata.title,
-                "artists": metadata.artists,
-                "album_name": metadata.album,
-                "duration_ms": metadata.duration_ms,
-                "isrc": metadata.isrc,
-            },
+            "track": track_hint,
         }
         spotify_url = self._spotify_track_url(metadata)
         if not spotify_url:
@@ -460,6 +565,182 @@ class JSExtensionProvider(BaseProvider):
 
     def handle_url(self, url: str) -> dict:
         return self._call("handleUrl", url) or {}
+
+    @staticmethod
+    def _url_metadata_cover(item: dict) -> str:
+        images = item.get("images")
+        image: Any
+        if isinstance(images, str):
+            image = images
+        elif isinstance(images, list) and images:
+            first = images[0]
+            image = (
+                first.get("url") or first.get("uri")
+                if isinstance(first, dict)
+                else first
+            )
+        else:
+            image = ""
+        return str(item.get("cover_url") or image or "")
+
+    @classmethod
+    def _url_metadata_track(
+        cls,
+        item: dict,
+        *,
+        collection: dict | None = None,
+        position: int = 0,
+        from_album: bool = False,
+    ) -> TrackMetadata:
+        if not isinstance(item, dict):
+            raise MornyeError(
+                ErrorKind.METADATA_ERROR,
+                "Extension returned a non-object track",
+            )
+        track_id = str(item.get("id") or "").strip()
+        title = str(item.get("name") or item.get("title") or "").strip()
+        if not track_id or not title:
+            raise MornyeError(
+                ErrorKind.METADATA_ERROR,
+                "Extension returned a track without an id or title",
+            )
+
+        collection = collection or {}
+        artists = (
+            item.get("artists") or item.get("artist") or collection.get("artists") or ""
+        )
+        album = item.get("album_name") or ""
+        if from_album:
+            album = album or collection.get("name") or ""
+        total_tracks = len(collection.get("tracks") or []) if from_album else 0
+        provider_id = str(item.get("provider_id") or "").strip().lower()
+        album_artist = item.get("album_artist") or (
+            collection.get("artists") if from_album else ""
+        )
+        return TrackMetadata(
+            id=track_id,
+            title=title,
+            artists=artists,
+            album=album,
+            album_artist=album_artist or artists,
+            isrc=str(item.get("isrc") or "").strip().upper(),
+            track_number=item.get("track_number") or (position if from_album else 0),
+            disc_number=item.get("disc_number") or 1,
+            total_tracks=item.get("total_tracks") or total_tracks,
+            total_discs=item.get("total_discs") or 1,
+            duration_ms=item.get("duration_ms") or 0,
+            release_date=str(item.get("release_date") or ""),
+            cover_url=cls._url_metadata_cover(item)
+            or cls._url_metadata_cover(collection),
+            external_url=str(
+                item.get("external_urls") or item.get("external_url") or ""
+            ),
+            copyright=str(item.get("copyright") or ""),
+            publisher=str(item.get("label") or item.get("publisher") or ""),
+            composer=str(item.get("composer") or ""),
+            genre=str(item.get("genre") or ""),
+            # The album's barcode, for the card's UPC row. Extensions that
+            # know it (Qobuz, Beatport, YT Music...) send it on the track or
+            # on the collection; it used to be dropped here.
+            upc=str(
+                item.get("upc")
+                or item.get("barcode")
+                or (
+                    collection.get("upc") or collection.get("barcode")
+                    if from_album
+                    else ""
+                )
+                or ""
+            ).strip(),
+            is_explicit=bool(item.get("explicit")),
+            preview_url=str(item.get("preview_url") or ""),
+            extra_info={"provider_id": provider_id} if provider_id else {},
+            album_id=str(
+                item.get("album_id")
+                or (collection.get("id") if from_album else "")
+                or ""
+            ),
+            album_url=str(item.get("album_url") or ""),
+            artist_id=str(item.get("artist_id") or ""),
+            artist_url=str(item.get("artist_url") or ""),
+        )
+
+    def get_url(
+        self, url: str, **_: Any
+    ) -> (
+        tuple[str, list[TrackMetadata], str]
+        | tuple[str, list[TrackMetadata], str, dict[str, Any]]
+    ):
+        """Adapt an extension's handleUrl result to the metadata client contract."""
+        response = self.handle_url(url)
+        if not isinstance(response, dict) or response.get("success") is False:
+            reason = response.get("error") if isinstance(response, dict) else ""
+            raise MornyeError(
+                ErrorKind.TRACK_NOT_FOUND,
+                str(reason or "Extension could not resolve the URL"),
+                self.name,
+            )
+
+        kind = str(response.get("type") or "")
+        if kind == "track":
+            item = response.get("track")
+            if not isinstance(item, dict):
+                raise MornyeError(
+                    ErrorKind.METADATA_ERROR,
+                    "Extension returned no track metadata",
+                    self.name,
+                )
+            track = self._url_metadata_track(item)
+            return track.title, [track], track.cover_url
+
+        collection = (
+            response.get(kind) if kind in {"album", "playlist", "artist"} else None
+        )
+        if not isinstance(collection, dict):
+            raise MornyeError(
+                ErrorKind.METADATA_ERROR,
+                f"Extension returned unsupported URL metadata: {kind or 'unknown'}",
+                self.name,
+            )
+        raw_tracks = (
+            collection.get("top_tracks")
+            if kind == "artist"
+            else collection.get("tracks")
+        )
+        if not isinstance(raw_tracks, list):
+            raise MornyeError(
+                ErrorKind.METADATA_ERROR,
+                "Extension returned no collection tracks",
+                self.name,
+            )
+        tracks = [
+            self._url_metadata_track(
+                item,
+                collection=collection,
+                position=position,
+                from_album=kind == "album",
+            )
+            for position, item in enumerate(raw_tracks, start=1)
+        ]
+        collection_name = str(
+            collection.get("name") or collection.get("title") or "Unknown"
+        )
+        collection_cover = self._url_metadata_cover(collection) or (
+            tracks[0].cover_url if tracks else ""
+        )
+        if kind == "artist":
+            from ..core.concerts import normalize_concerts
+
+            concerts = normalize_concerts(collection.get("concerts"))
+            if concerts:
+                # The artist card's concerts badge reads this.
+                return (
+                    collection_name,
+                    tracks,
+                    collection_cover,
+                    {"concerts": concerts},
+                )
+        return collection_name, tracks, collection_cover
 
     def get_track(self, track_id: str) -> dict:
         return self._call("getTrack", track_id) or {}
@@ -510,6 +791,16 @@ class JSExtensionProvider(BaseProvider):
         try:
             if callable(filename_format):
                 filename_format = filename_format(metadata)
+            # Native provider tokens are not necessarily extension tokens:
+            # Qobuz's JS extension treats an unrecognised "27" as CD quality.
+            # Always hand the extension one of the ids its manifest declares.
+            extension_quality = kwargs.pop("extension_quality", None)
+            quality = self.select_quality(quality, extension_quality)
+            if extension_quality:
+                # A per-service quality is the user's choice, and the host
+                # keeps whatever it delivers (_reject_quality_downgrade_async
+                # skips it), so the extension may still step down its ladder.
+                allow_fallback = True
             return await self._do_download_async(
                 metadata,
                 output_dir,
@@ -593,6 +884,11 @@ class JSExtensionProvider(BaseProvider):
         prepared_context = avail.get("prepared_context")
         if isinstance(prepared_context, dict):
             download_options["preparedContext"] = prepared_context
+        # Extensions that walk their own quality ladder (TIDAL: Atmos →
+        # Hi-Res → CD) need this to stop at the requested tier. Without it a
+        # failed Atmos request downloads a stereo file the host then deletes,
+        # instead of moving straight on to the next provider.
+        download_options["allowFallback"] = bool(allow_fallback)
 
         ext_hint = _quality_to_ext(quality)
         output_path = self._build_output_path(
@@ -606,6 +902,11 @@ class JSExtensionProvider(BaseProvider):
             extension=ext_hint,
             native_id=str(track_id),
         )
+        existing_atmos: Path | None = None
+        if _is_atmos_quality(quality):
+            output_path, existing_atmos = await _resolve_atmos_target(
+                output_path, self._file_exists
+            )
 
         # Everything below writes to output_path, so one download of a
         # given destination happens at a time. Two tracks can resolve to
@@ -627,7 +928,13 @@ class JSExtensionProvider(BaseProvider):
             except Exception:
                 pass
 
-            if self._file_exists(output_path):
+            if existing_atmos is not None:
+                return DownloadResult.skipped_result(
+                    self.name,
+                    str(existing_atmos),
+                    fmt=cast(Any, _ext_to_fmt(existing_atmos.suffix)),
+                )
+            if not _is_atmos_quality(quality) and self._file_exists(output_path):
                 return DownloadResult.skipped_result(
                     self.name,
                     str(output_path),
@@ -761,10 +1068,21 @@ class JSExtensionProvider(BaseProvider):
                 )
                 return DownloadResult.fail(self.name, err)
 
+            # ── Reassemble any segments (e.g., Tidal DASH via extension) ──
+            actual_path = await self._finalize_segments_async(dl_result, output_path)
+            if actual_path is None:
+                return DownloadResult.fail(
+                    self.name,
+                    "Download returned no usable audio (segments unmergeable)",
+                )
+
+            # Logged after the segments are merged: a segmenting extension
+            # leaves nothing at output_path until then, so the size read
+            # before it was always "0 B".
             written = transfer.bytes_on_disk
             with contextlib.suppress(OSError):
-                if output_path.exists():
-                    written = output_path.stat().st_size
+                if Path(actual_path).is_file():
+                    written = Path(actual_path).stat().st_size
             logger.info(
                 "[%s] Download finished: '%s' — %s in %.1fs%s",
                 self.name,
@@ -777,14 +1095,6 @@ class JSExtensionProvider(BaseProvider):
                     else ""
                 ),
             )
-
-            # ── Reassemble any segments (e.g., Tidal DASH via extension) ──
-            actual_path = await self._finalize_segments_async(dl_result, output_path)
-            if actual_path is None:
-                return DownloadResult.fail(
-                    self.name,
-                    "Download returned no usable audio (segments unmergeable)",
-                )
 
             if Path(actual_path).suffix.lower() in [".m4a", ".mp4"]:
                 codec = await _get_codec_async(actual_path)
@@ -826,8 +1136,45 @@ class JSExtensionProvider(BaseProvider):
                             "[%s] FLAC extraction failed, keeping the original file.",
                             self.name,
                         )
+                elif d_key:
+                    # AC-4 Atmos, E-AC-3 and Opus arrive CENC-encrypted
+                    # too, with the key beside them. Only the FLAC branch
+                    # above used to pass it to ffmpeg, so these were kept
+                    # encrypted — reported as a success, and unplayable.
+                    # Decrypted by stream copy: nothing is re-encoded (and
+                    # ffmpeg has no AC-4 encoder to re-encode with).
+                    if await _decrypt_mp4_async(actual_path, d_key):
+                        logger.info(
+                            "[%s] Decrypted %s stream (stream copy).",
+                            self.name,
+                            codec or "audio",
+                        )
+                    else:
+                        logger.warning(
+                            "[%s] Could not decrypt the %s stream; the file "
+                            "is left encrypted and will not play.",
+                            self.name,
+                            codec or "audio",
+                        )
 
             fmt = _ext_to_fmt(Path(actual_path).suffix)
+
+            # A strict run (quality fallback off) that got less than it asked
+            # for is deleted by the engine as soon as this returns
+            # (_reject_quality_downgrade_async). Looking it up first cost
+            # MusicBrainz, every enrichment service — each extension's own
+            # signed session and its captcha — and the lyrics servers, for a
+            # file nobody keeps.
+            if not allow_fallback and await asyncio.to_thread(
+                _below_requested_tier, actual_path, quality
+            ):
+                logger.debug(
+                    "[%s] below the requested quality: skipping enrichment "
+                    "and lyrics for a file the host will discard",
+                    self.name,
+                )
+                enrich_metadata = False
+                embed_lyrics = False
 
             # ── MusicBrainz, like in native providers (tidal.py, qobuz.py, etc.) ──
             mb_tags: dict[str, str] = {}
@@ -892,22 +1239,48 @@ class JSExtensionProvider(BaseProvider):
                 # download — but download() reports the title/artist/album it
                 # actually fetched, which is enough to catch a wrong match here,
                 # before the requested track's tags are written over it.
-                mismatch = track_identity_mismatch(
-                    expected_title=metadata.title,
-                    expected_artist=metadata.artists,
-                    expected_album=metadata.album,
-                    expected_isrc=metadata.isrc,
-                    found_title=str(
+                identity = {
+                    "expected_title": metadata.title,
+                    "expected_artist": metadata.artists,
+                    "expected_album": metadata.album,
+                    "found_title": str(
                         dl_result.get("title") or dl_result.get("name") or ""
                     ),
-                    found_artist=str(
+                    "found_artist": str(
                         dl_result.get("artist") or dl_result.get("artists") or ""
                     ),
-                    found_album=str(
+                    "found_album": str(
                         dl_result.get("album") or dl_result.get("album_name") or ""
                     ),
-                    found_isrc=str(dl_result.get("isrc") or ""),
+                }
+                found_isrc = str(dl_result.get("isrc") or "")
+                mismatch = track_identity_mismatch(
+                    **identity,
+                    expected_isrc=metadata.isrc,
+                    found_isrc=found_isrc,
                 )
+                # A conflicting ISRC is often a reissue of the same master
+                # (deluxe edition, remaster, compilation) rather than another
+                # take. When the names agree in every other respect, ask
+                # MusicBrainz whether one recording carries both ISRCs; only a
+                # positive answer overrides the rejection.
+                if mismatch.startswith(
+                    "different recording"
+                ) and not track_identity_mismatch(**identity):
+                    from mornye.core.musicbrainz import (
+                        isrcs_share_recording_async,
+                    )
+
+                    if await isrcs_share_recording_async(metadata.isrc, found_isrc):
+                        logger.info(
+                            "[%s] ISRC %s differs from requested %s, but "
+                            "MusicBrainz lists both on the same recording — "
+                            "accepting.",
+                            self.name,
+                            found_isrc,
+                            metadata.isrc,
+                        )
+                        mismatch = ""
                 if mismatch:
                     logger.warning("[%s] Wrong track: %s", self.name, mismatch)
                     with contextlib.suppress(OSError):
@@ -946,6 +1319,7 @@ class JSExtensionProvider(BaseProvider):
                         is_album=is_album,
                         extra_tags=mb_tags,
                         source_tags=source_tags,
+                        source_extension=self.name.removeprefix("ext:"),
                     ),
                 )
             except Exception as e:
@@ -1104,10 +1478,9 @@ class JSExtensionProvider(BaseProvider):
 
         raw_concat = output_path.with_suffix(".raw.tmp")
         try:
-            with open(raw_concat, "wb") as out_f:
-                for seg_path in segments:
-                    with open(seg_path, "rb") as seg_f:
-                        out_f.write(seg_f.read())
+            # Off the event loop: this copies the whole track, and on the
+            # loop it would freeze every other download's progress meanwhile.
+            await asyncio.to_thread(_concatenate_files, segments, raw_concat)
         except Exception as e:
             logger.exception("[%s] Segment concatenation failed: %s", self.name, e)
             if raw_concat.exists():
@@ -1245,8 +1618,57 @@ class JSExtensionProvider(BaseProvider):
 # ─────────────────────────────────────────────────────────────
 
 
+#: What a Dolby Atmos download is once it is on disk: E-AC-3 (with JOC) from
+#: TIDAL in an .m4a, AC-4 from Amazon in an .mp4. Only a file holding one of
+#: these codecs answers an Atmos request; see _resolve_atmos_target().
+_ATMOS_CODECS = frozenset({"eac3", "ac4"})
+_ATMOS_CONTAINERS = (".m4a", ".mp4")
+#: Added to the filename when its plain .m4a is already taken by a stereo
+#: file (an ALAC or AAC download of the same track).
+_ATMOS_NAME_SUFFIX = " (Dolby Atmos)"
+
+
+def _is_atmos_quality(quality: str) -> bool:
+    """True for the Atmos tier under any of the names it travels by.
+
+    core/quality.py accepts DOLBY_ATMOS, ATMOS, DOLBY, EAC3, EC3 and EAC3_JOC
+    for it, and extensions may report it as plain "atmos".
+    """
+    q = (quality or "").lower()
+    return "atmos" in q or q in {"dolby", "eac3", "ec3", "eac3_joc"}
+
+
+async def _resolve_atmos_target(
+    output_path: Path, file_exists: Callable[[Path], bool]
+) -> tuple[Path, Path | None]:
+    """Where an Atmos download goes, and the Atmos file already there, if any.
+
+    The "already downloaded" check used to look for output_path as built from
+    the quality, and _quality_to_ext() had no Atmos case, so it fell back to
+    .flac: asking for a track in Atmos found its Hi-Res FLAC under the same
+    name and skipped the download. A stereo .m4a (ALAC or AAC) of the same
+    track would have done the same once the extension was right. So a file
+    counts as the Atmos download only when ffprobe says it is E-AC-3 or AC-4,
+    and when the plain .m4a name is taken by something else the download gets
+    a name of its own instead of overwriting it.
+    """
+    names = (output_path.stem, output_path.stem + _ATMOS_NAME_SUFFIX)
+    for stem in names:
+        for suffix in _ATMOS_CONTAINERS:
+            candidate = output_path.with_name(stem + suffix)
+            if file_exists(candidate) and (
+                await _get_codec_async(str(candidate)) in _ATMOS_CODECS
+            ):
+                return candidate, candidate
+    if file_exists(output_path.with_suffix(".m4a")):
+        return output_path.with_name(names[1] + ".m4a"), None
+    return output_path.with_suffix(".m4a"), None
+
+
 def _quality_to_ext(quality: str) -> str:
     q = quality.lower()
+    if _is_atmos_quality(q):
+        return ".m4a"
     if "flac" in q:
         return ".flac"
     if "mp3" in q:
@@ -1258,8 +1680,36 @@ def _quality_to_ext(quality: str) -> str:
     return ".flac"
 
 
+def _below_requested_tier(path: str, quality: str) -> bool:
+    """Whether the file delivers less than `quality` asks for — the same
+    test the engine's strict-quality check applies after the download."""
+    from mornye.application.download_engine import (
+        _TIER_RANK,
+        _delivered_tier,
+        _required_tier,
+    )
+
+    try:
+        required = _required_tier(quality)
+        if required is None:
+            return False
+        delivered = _delivered_tier(path)
+        return delivered is not None and _TIER_RANK[delivered[0]] < _TIER_RANK[required]
+    except Exception:
+        return False
+
+
 def _ext_to_fmt(suffix: str) -> str:
-    return {".flac": "flac", ".mp3": "mp3", ".m4a": "m4a"}.get(suffix.lower(), "flac")
+    # ".mp4" is what Amazon's AC-4 Dolby Atmos keeps as its name: calling it
+    # "flac" printed "FLAC" for an Atmos download and sent it to the Hi-Res
+    # spectral check.
+    return {
+        ".flac": "flac",
+        ".mp3": "mp3",
+        ".m4a": "m4a",
+        ".mp4": "mp4",
+        ".opus": "opus",
+    }.get(suffix.lower(), "flac")
 
 
 async def _get_codec_async(filepath: str) -> str:
@@ -1315,6 +1765,115 @@ def _m4a_is_the_final_container(
         # An unknown target is not a reason to change what we do with the
         # download; the old path still produces a file that plays.
         return False
+
+
+def _decryption_key_candidates(raw_key: str) -> list[str]:
+    """The forms a key may arrive in, most literal first.
+
+    Same list as the Mornye app (lib/services/ffmpeg_decryption.dart): as
+    given, without a 0x prefix, as bare hex, and decoded from base64.
+    ffmpeg rejects a malformed key outright, so trying them in turn is safe.
+    """
+    import base64
+    import binascii
+
+    out: list[str] = []
+
+    def add(key: str) -> None:
+        key = key.strip()
+        if key and key not in out:
+            out.append(key)
+
+    trimmed = str(raw_key or "").strip()
+    if not trimmed:
+        return out
+    add(trimmed)
+    no_prefix = trimmed[2:] if trimmed.lower().startswith("0x") else trimmed
+    add(no_prefix)
+    compact = re.sub(r"[^0-9a-fA-F]", "", no_prefix)
+    if compact and len(compact) % 2 == 0:
+        add(compact)
+    with contextlib.suppress(binascii.Error, ValueError):
+        decoded = base64.b64decode(re.sub(r"\s+", "", no_prefix), validate=True)
+        if decoded:
+            add(decoded.hex())
+    return out
+
+
+def _restore_codec_config(original: bytes, target: Path) -> None:
+    """Put back the codec configuration ffmpeg's MOV muxer drops (AC-4's
+    `dac4`); see core/mp4_config.py. A failure keeps the decrypted file."""
+    from mornye.core.mp4_config import Mp4ConfigError, restore_codec_config
+
+    try:
+        added = restore_codec_config(original, target)
+    except (Mp4ConfigError, OSError, struct.error) as exc:
+        logger.warning("Could not restore the codec configuration: %s", exc)
+        return
+    if added:
+        logger.info("Restored the codec configuration (%s).", ", ".join(added))
+
+
+async def _decrypt_mp4_async(path: str, decryption_key: str) -> bool:
+    """Decrypt an encrypted MP4/M4A by ffmpeg stream copy, under its name.
+
+    The MP4 muxer first; then MOV, which accepts codecs the MP4 muxer
+    refuses — AC-4, Amazon's Dolby Atmos, fails with "Could not find tag
+    for codec ac4" — while the file keeps its .mp4/.m4a name. That is the
+    order the Mornye app uses for its `ffmpeg.mov_key` strategy. The result
+    is written beside the original and swapped in only on success, so a
+    failure leaves the download exactly as it was.
+    """
+    src = Path(path)
+    tmp = src.with_name(f"{src.stem}.decrypting{src.suffix}")
+    last_error = ""
+    try:
+        for key in _decryption_key_candidates(decryption_key):
+            for muxer in ("mp4", "mov"):
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-decryption_key",
+                    key,
+                    "-f",
+                    "mov",
+                    "-i",
+                    str(src),
+                    "-map",
+                    "0:a:0",
+                    "-c",
+                    "copy",
+                    "-f",
+                    muxer,
+                    str(tmp),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr = await proc.communicate()
+                # ffmpeg can exit 0 having written only a header (a demux
+                # error mid-stream is a warning to it); stream copy keeps the
+                # size close to the original, so far smaller is not the track.
+                written = tmp.stat().st_size if tmp.is_file() else 0
+                if proc.returncode == 0 and written >= src.stat().st_size // 2:
+                    original = src.read_bytes() if muxer == "mov" else b""
+                    os.replace(tmp, src)
+                    if muxer == "mov":
+                        logger.info(
+                            "Decrypted into a MOV container (the codec is not "
+                            "allowed in MP4)."
+                        )
+                        await asyncio.to_thread(_restore_codec_config, original, src)
+                    return True
+                last_error = stderr.decode(errors="ignore")[-200:].replace("\n", " ")
+                tmp.unlink(missing_ok=True)
+    except Exception as exc:
+        last_error = str(exc)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    logger.warning("ffmpeg decryption failed: %s", last_error)
+    return False
 
 
 async def _remux_to_flac_async(

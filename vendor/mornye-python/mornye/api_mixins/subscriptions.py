@@ -107,9 +107,42 @@ class SubscriptionsMixin:
                 interval_minutes=interval_minutes,
                 download_config=config,
             )
+            # Its picture and description, so the row is more than a link.
+            # Best effort: following works without them, and the page asks
+            # again (refresh_subscription_details) for a row still lacking.
+            sub = self._describe_subscription(sub) or sub
             return {"ok": True, "subscription": sub.to_dict()}
         except Exception as e:
             return {"ok": False, "error": str(e)}
+
+    def _describe_subscription(self, sub):
+        """Reads and stores `sub`'s name, picture and description. Returns
+        the updated subscription, or None when the lookup failed."""
+        from ..core.loop_runner import run_sync
+        from ..core.subscriptions import describe_async, set_details
+
+        try:
+            details = run_sync(describe_async(sub.url))
+        except Exception as exc:
+            self.log(f"Could not read details for {sub.url}: {exc}", "debug")
+            return None
+        return set_details(
+            sub.id,
+            name=details.get("name", ""),
+            image_url=details.get("image_url", ""),
+            subtitle=details.get("subtitle", ""),
+        )
+
+    def refresh_subscription_details(self, subscription_id: str) -> dict:
+        """Looks up the picture and description of a followed artist or
+        playlist again, for a row followed before they were stored."""
+        sub = self._owned_subscription(subscription_id)
+        if sub is None:
+            return {"ok": False, "error": "No such subscription."}
+        updated = self._describe_subscription(sub)
+        if updated is None:
+            return {"ok": False, "error": "Could not read its details."}
+        return {"ok": True, "subscription": updated.to_dict()}
 
     def remove_subscription(self, subscription_id: str) -> dict:
         try:
@@ -210,7 +243,9 @@ class SubscriptionsMixin:
         )
         self._push("subscriptionsChecked", {"results": payload, "new": total_new})
 
-        if download and total_new:
+        if download:
+            # Also with nothing new: a followed playlist that only lost or
+            # reordered tracks still gets its M3U rewritten (issue #280).
             self._download_subscription_results(results, config)
 
     def _run_scheduled_check(self, sub) -> None:
@@ -231,7 +266,7 @@ class SubscriptionsMixin:
             "subscriptionsChecked",
             {"results": [result.to_dict()], "new": len(result.new), "scheduled": True},
         )
-        if result.new:
+        if not result.error:
             self._download_subscription_results([result])
 
     def _download_subscription_results(
@@ -245,21 +280,45 @@ class SubscriptionsMixin:
         own fetch does before a download.
         """
         unfetched = 0
+        unqueued = 0
         for result in results:
             sub = result.subscription
             settings = dict(config or sub.download_config or {})
-            if result.new_tracks:
-                self._queue_subscription_tracks(
-                    result.new_tracks, sub.url, settings, whole=False
+            if result.error:
+                continue
+            if (
+                sub.kind == "playlist"
+                and result.playlist_tracks
+                and not result.new_tracks
+            ):
+                # Nothing to download, but the playlist may have lost or
+                # reordered tracks since the last check: its M3U follows the
+                # current listing, as the download job does when tracks were
+                # added (issue #280).
+                self._refresh_subscription_m3u(
+                    settings,
+                    result.artist_name or sub.name or "",
+                    result.playlist_tracks,
                 )
+                continue
+            if result.new_tracks:
+                if not self._queue_subscription_tracks(
+                    result.new_tracks,
+                    sub.url,
+                    settings,
+                    whole=False,
+                    playlist_name=result.artist_name or sub.name or "",
+                    playlist_tracks=result.playlist_tracks,
+                ):
+                    unqueued += 1
                 continue
             for release in result.new:
                 try:
                     tracks = self._release_tracks(release.url)
-                    if tracks:
-                        self._queue_subscription_tracks(
-                            tracks, release.url, settings, whole=True
-                        )
+                    if tracks and not self._queue_subscription_tracks(
+                        tracks, release.url, settings, whole=True
+                    ):
+                        unqueued += 1
                 except Exception as e:
                     # Quiet, then counted: a check that covers many
                     # subscriptions can fail on many releases at once.
@@ -271,17 +330,63 @@ class SubscriptionsMixin:
                 "see the Logs view for which.",
                 "warn",
             )
+        if unqueued:
+            # One line for the whole check, like `unfetched` above: a large
+            # sync used to log an error per release it could not queue
+            # (issue #271).
+            self.log(
+                f"{unqueued} new release(s) could not be queued for download — "
+                "see the Logs view for why.",
+                "error",
+            )
+
+    def _refresh_subscription_m3u(
+        self, settings: dict, playlist_name: str, tracks: list
+    ) -> None:
+        """Rewrites a followed playlist's M3U to its current listing.
+
+        Never fails the check: a playlist not downloaded yet, or one with
+        playlist files switched off, simply has no M3U to rewrite.
+        """
+        writer = getattr(self, "_write_playlist_m3u", None)
+        if writer is None or not playlist_name.strip():
+            return
+        try:
+            result = writer(settings, playlist_name, tracks, quiet=True)
+        except Exception as exc:
+            self.log(
+                f"Could not update the playlist file of {playlist_name}: {exc}",
+                "warn-quiet",
+            )
+            return
+        if not result.get("ok"):
+            self.log(
+                f"Playlist file of {playlist_name} not updated: {result.get('error')}",
+                "debug",
+            )
 
     def _release_tracks(self, url: str) -> list:
         from ..core.tracklist import metadata_client_for
-        from ..downloader import _call_metadata_get_url
+        from ..application.download_engine import _call_metadata_get_url
 
         result = run_sync(_call_metadata_get_url(metadata_client_for(url), url))
         return list(result[1] or [])
 
     def _queue_subscription_tracks(
-        self, tracks: list, source_url: str, config: dict, *, whole: bool
-    ) -> None:
+        self,
+        tracks: list,
+        source_url: str,
+        config: dict,
+        *,
+        whole: bool,
+        playlist_name: str = "",
+        playlist_tracks: list | None = None,
+    ) -> bool:
+        """Queues one batch; False when it could not be queued.
+
+        Failures are logged quietly here and summed up by the caller, so a
+        check that finds many releases reports one line, not one each.
+        """
         # A self-contained job (see MornyeAPI.run_download_job): queued in
         # --web mode, where it survives a restart, and run right away
         # otherwise. No "session", so it finishes as a background download —
@@ -293,10 +398,20 @@ class SubscriptionsMixin:
             "whole": whole,
             "config": dict(config),
         }
+        if playlist_name:
+            # Only the added tracks are downloaded, so the batch runs as
+            # loose tracks and never learns it came from a playlist: the
+            # name rides along so they land in the same playlist subfolder
+            # a full download of it would have made (issue #263).
+            payload["playlist_name"] = playlist_name
+        if playlist_tracks is not None:
+            payload["playlist_tracks"] = [
+                track.model_dump(mode="json") for track in playlist_tracks
+            ]
         queue = getattr(self, "_subscription_download_queue", None)
         if queue is None:
             self._start_download_job(payload)
-            return
+            return True
 
         # Multi-user --web: through the account-aware queue, so a scheduled
         # download is quota-checked and survives a restart like every other
@@ -308,9 +423,16 @@ class SubscriptionsMixin:
         # job set on these instances would re-queue itself forever.
         owner = self._subscription_owner()
         try:
-            queue.submit(owner, {**payload, "owner": owner})
+            # Past the per-owner pending cap, which guards the submit
+            # endpoint against a looping client, not the scheduler: the
+            # account quota still applies (issue #271).
+            queue.submit(
+                owner, {**payload, "owner": owner}, enforce_pending_limit=False
+            )
         except Exception as exc:
             self.log(
                 f"Could not queue {len(tracks)} new track(s) for download: {exc}",
-                "error",
+                "warn-quiet",
             )
+            return False
+        return True

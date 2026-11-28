@@ -917,6 +917,8 @@ def main() -> None:
             background_color=DARK_BACKGROUND,
         )
         log_step("pywebview window object created")
+        import mornye_runtime
+        mornye_runtime.set_verification_window(window)
         install_youtube_login(window)
         install_system_notifications(window)
         install_macos_dock_menu(window, app.get_dock_recent_items)

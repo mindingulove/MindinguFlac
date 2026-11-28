@@ -34,11 +34,14 @@ _PROFILES_FILE = cache_path("profiles.json")
 class ProfileConfig(BaseModel):
     output_dir: str = "./Downloads"
     services: list[str] = Field(default_factory=lambda: ["tidal"])
+    preferred_service: str | None = None
+    fallback_services: bool = True
     filename_format: str = "{title} - {artist}"
     use_track_numbers: bool = False
     use_album_track_numbers: bool = False
     use_artist_subfolders: bool = False
     use_album_subfolders: bool = False
+    album_folder_year: bool = False
     first_artist_only: bool = False
     artist_separator: str | None = None
     allow_fallback: bool = True
@@ -63,15 +66,26 @@ class ProfileConfig(BaseModel):
     animated_artwork_api_url: str = Field(default_factory=artwork_api_url)
     enrich_metadata: bool = True
     enrich_providers: list[str] = Field(
-        default_factory=lambda: ["deezer", "apple", "qobuz", "tidal"],
+        default_factory=lambda: ["deezer", "apple"],
     )
     transcode_to: str | None = None
     transcode_bitrate: str = "320k"
     transcode_keep_original: bool = False
+    dolby_to_ac3: bool = True
+    dolby_ac3_keep_original: bool = True
+    transcode_max_sample_rate: int = 0
+    transcode_max_bit_depth: int = 0
+    #: "tpdf" or "tpdf_hp": the dither a bit-depth cap adds (core/transcode.py).
+    transcode_dither: str = "tpdf"
     m3u_format: str = "m3u8"
     track_max_retries: int = 0
     post_download_action: str = "none"
     post_download_command: str = ""
+    #: Per-service quality id from each extension's qualityOptions, e.g.
+    #: {"amazon": "ac4"}. A service missing here uses `quality`.
+    extension_quality: dict[str, str] = Field(default_factory=dict)
+    #: Deprecated: kept so older profiles load. Nothing reads them — the
+    #: provider APIs are each JS extension's own settings now.
     qobuz_local_api_url: str | None = None
     tidal_custom_api: str | None = None
     timeout_s: int | None = None
@@ -79,9 +93,15 @@ class ProfileConfig(BaseModel):
     watch: int | None = None
     log_level: int | None = None
     output_path: str | None = None
+    network_destination: str | None = None
     smb_destination: str | None = None
     include_featuring: bool = True
     max_concurrent_downloads: int = 2
+    metadata_delay_min_s: float = 0.0
+    metadata_delay_max_s: float = 0.0
+    provider_delay_min_s: float = 0.0
+    provider_delay_max_s: float = 0.0
+    auto_rate_limit_cooldown: bool = True
     # `extra: ignore` below means a field missing here is silently dropped
     # when a profile is saved, so anything the CLI can set has to be listed.
     resume: bool = True

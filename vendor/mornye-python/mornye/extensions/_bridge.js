@@ -32,12 +32,13 @@ const fs     = require('fs');
 const path   = require('path');
 const rl     = require('readline');
 const { URL } = require('url');
+const { spawnSync } = require('child_process');
 
 // ─────────────────────────────────────────────────────────────
 //  WORKER THREAD
 // ─────────────────────────────────────────────────────────────
 if (!isMainThread) {
-  const { sharedBuf, extPath, settings } = workerData;
+  const { sharedBuf, extPath, settings, storage: savedStorage } = workerData;
 
   const STATE  = new Int32Array(sharedBuf, 0, 1);   // [0] stato
   const LEN    = new Uint32Array(sharedBuf, 4, 1);  // [0] lunghezza payload
@@ -71,10 +72,6 @@ if (!isMainThread) {
   const BRIDGE_TIMEOUT_MS   = 60_000;
   const TRANSFER_TIMEOUT_MS  = 30 * 60_000;
   const TRANSFER_METHODS = new Set(['file.download', 'file.downloadSegments']);
-  //: A signed request may first wait for the user to pass the provider's
-  //: verification (up to ~2.5 min on Android). The flat 60s abandoned it
-  //: mid-check; this stays under the host's 180s call timeout.
-  const SIGNED_FETCH_TIMEOUT_MS = 170_000;
 
   /** Calls the main thread *synchronously* via SharedArrayBuffer. */
   function bridgeCall(method, args) {
@@ -98,8 +95,7 @@ if (!isMainThread) {
     // for minutes, so it gets its own cap. The flat 60s used to sit *below*
     // nodeFileDownload's own 120s socket timeout, which meant a slow album
     // track failed here while the main thread was still happily writing it.
-    const limit = TRANSFER_METHODS.has(method) ? TRANSFER_TIMEOUT_MS
-      : method === 'session.signedFetch' ? SIGNED_FETCH_TIMEOUT_MS : BRIDGE_TIMEOUT_MS;
+    const limit = TRANSFER_METHODS.has(method) ? TRANSFER_TIMEOUT_MS : BRIDGE_TIMEOUT_MS;
     let waited = 0;
     while (Atomics.load(STATE, 0) !== 2) {
       const r = Atomics.wait(STATE, 0, 1, 200);
@@ -115,7 +111,20 @@ if (!isMainThread) {
   }
 
   // ── Globals esposti all'estensione ───────────────────────────
-  const _mem = {};
+  // Seeded from what Python saved last time (extensions/storage.py) and
+  // sent back whole on every change, so the extension's tokens and session
+  // state survive a restart. Python owns the file; Node never writes it.
+  const _mem = (savedStorage && typeof savedStorage === 'object') ? savedStorage : {};
+  // One message per change, not the whole object: a provider may run
+  // several of these processes at once, and a full snapshot from one would
+  // erase keys another had just written.
+  const _persistStorage = (op, key, value) => {
+    try {
+      const msg = { type: 'storage_write', op, key: String(key) };
+      if (op === 'set') msg.value = JSON.parse(JSON.stringify(value === undefined ? null : value));
+      parentPort.postMessage(msg);
+    } catch (_) { /* a value JSON cannot carry stays in memory only */ }
+  };
 
   // Headers are passed flat, as the app's own runtime takes them
   // (`http.get(url, {"User-Agent": ...})`). Some extensions written for the
@@ -159,35 +168,19 @@ if (!isMainThread) {
     delete: (url, headers)       => methodCall('DELETE', url, null, headers),
   };
 
-  // The mobile runtime's fetch() is synchronous (extension_runtime_http.go):
-  // amazon writes `var res = fetch(url, {...}); if (!res.ok) ...`. Node's own
-  // fetch hands back a Promise there, so `res.ok` and `res.status` read as
-  // undefined and every SongLink/Songstats/showSearch lookup "failed" with a
-  // blank status. Extensions that `await fetch(...)` still work: awaiting a
-  // plain object yields the object.
+  // The mobile runtime's `fetch(url, {method, headers, body})` answers at
+  // once, not with a Promise: extensions written for it read `res.status`
+  // on the next line. Left undefined here, the name resolved to Node's own
+  // asynchronous fetch, every such read came back undefined, and amazon and
+  // ytmusic saw each of their requests as "no result". `await fetch(...)`
+  // still works on this one — awaiting a plain value just yields it.
   global.fetch = (url, opts) => {
-    const o = opts && typeof opts === 'object' ? opts : {};
-    const raw = methodCall(String(o.method || 'GET').toUpperCase(), String(url), o.body,
-      o.headers && typeof o.headers === 'object' ? o.headers : {}) || {};
-    if (raw.error && !raw.statusCode) throw new TypeError(`fetch failed: ${raw.error}`);
-    const status = raw.statusCode || 0;
-    const body = typeof raw.body === 'string' ? raw.body : String(raw.body || '');
-    const headerMap = {};
-    for (const [k, v] of Object.entries(raw.headers || {})) headerMap[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
-    return {
-      ok: status >= 200 && status < 300,
-      status,
-      statusCode: status,
-      statusText: '',
-      url: raw.url || String(url),
-      headers: Object.assign({}, headerMap, {
-        get: (name) => headerMap[String(name).toLowerCase()] ?? null,
-        has: (name) => String(name).toLowerCase() in headerMap,
-      }),
-      body,
+    const res = global.http.request(String(url), opts) || {};
+    const body = typeof res.body === 'string' ? res.body : '';
+    return Object.assign(res, {
       text: () => body,
-      json: () => JSON.parse(body),
-    };
+      json: () => { try { return JSON.parse(body); } catch (_) { return null; } },
+    });
   };
 
   // `matching`, as the mobile runtime defines it (extension_runtime_matching.go).
@@ -255,19 +248,39 @@ if (!isMainThread) {
 
   global.storage = {
     get:    (k)    => (_mem[k] !== undefined ? _mem[k] : null),
-    set:    (k, v) => { _mem[k] = v; return true; },
-    delete: (k)    => { delete _mem[k]; return true; },
+    set:    (k, v) => { _mem[k] = v; _persistStorage('set', k, v); return true; },
+    delete: (k)    => {
+      if (Object.prototype.hasOwnProperty.call(_mem, k)) {
+        delete _mem[k];
+        _persistStorage('delete', k);
+      }
+      return true;
+    },
+  };
+
+  // The mobile runtime's `credentials`: a second key/value store, for
+  // secrets. Here both live in the same per-extension file, which is already
+  // encrypted (extensions/storage.py), so this is storage under a prefix the
+  // extension's own keys cannot collide with. Without it Jellyfin could not
+  // keep its login token and signed in again on every start.
+  const _credKey = (k) => `__credentials__:${String(k)}`;
+  global.credentials = {
+    store:  (k, v) => global.storage.set(_credKey(k), v),
+    get:    (k)    => global.storage.get(_credKey(k)),
+    remove: (k)    => global.storage.delete(_credKey(k)),
+    has:    (k)    => global.storage.get(_credKey(k)) !== null,
   };
 
   global.file = {
     download: (url, outputPath, opts) =>
       bridgeCall('file.download', { url, outputPath, opts: opts || {} }),
 
-    // downloadSegments@1 — one file built from an ordered list of segment
-    // URLs. A DASH/HLS provider cannot express this with download(): the
-    // manifest's init segment plus its media segments only form a playable
-    // stream once concatenated in manifest order. See
-    // nodeFileDownloadSegments in the main thread for the transfer itself.
+    // downloadSegments@1 — one file built from an ordered list of segments.
+    // A segment is a URL string or {url, headers} for byte-range manifests.
+    // A DASH/HLS provider cannot express this with download(): the manifest's
+    // init segment plus its media segments only form a playable stream once
+    // concatenated in manifest order. See nodeFileDownloadSegments in the
+    // main thread for the transfer itself.
     //
     // opts.onProgress is dropped on the way across (JSON.stringify does not
     // carry functions) — deliberately: progress reaches the host from the
@@ -430,6 +443,63 @@ if (!isMainThread) {
     }
   };
 
+  // ffmpeg.convert — the remux step of a segmented download. ffmpeg runs as
+  // a child process, so neither _fsguard.js nor _netguard.js sees what it
+  // opens: with -y it would overwrite any file the user can write (the
+  // trusted-keys file included), and it reads and writes any URL it
+  // understands (http, tcp, concat, ...). Both paths are therefore checked
+  // here the way the guards would check them, and handed to ffmpeg as file:
+  // paths with nothing but the file protocol allowed.
+  global.ffmpeg = {
+    convert: (inputPath, outputPath, opts) => {
+      opts = opts || {};
+      const codec = String(opts.codec || 'copy');
+      if (!/^[A-Za-z0-9_]+$/.test(codec)) {
+        return { success: false, error: `invalid audio codec: ${codec}` };
+      }
+      if (typeof inputPath !== 'string' || !inputPath ||
+          typeof outputPath !== 'string' || !outputPath) {
+        return { success: false, error: 'inputPath and outputPath must be file paths' };
+      }
+      const input = path.resolve(inputPath);
+      const output = path.resolve(outputPath);
+      try {
+        if (!fs.statSync(input).isFile()) throw new Error('not a file');
+      } catch (e) {
+        return { success: false, error: `input is not a local file: ${inputPath}` };
+      }
+      if (input === output) {
+        return { success: false, error: 'inputPath and outputPath must differ' };
+      }
+      // Opening the output through fs is what puts it in front of
+      // _fsguard.js: a path outside the download target, the extension's own
+      // folder and the temp directory is refused exactly as a direct write.
+      try {
+        fs.closeSync(fs.openSync(output, 'w'));
+      } catch (e) {
+        return { success: false, error: e.message };
+      }
+      const result = spawnSync('ffmpeg', [
+        '-hide_banner', '-nostdin', '-y',
+        '-protocol_whitelist', 'file',
+        '-i', `file:${input}`,
+        '-vn', '-c:a', codec,
+        `file:${output}`,
+      ], { encoding: 'utf8', timeout: 30 * 60_000, maxBuffer: 8 * 1024 * 1024 });
+      if (result.error) {
+        return { success: false, error: result.error.message };
+      }
+      if (result.status !== 0) {
+        return {
+          success: false,
+          error: `ffmpeg exited with code ${result.status}: ` +
+            String(result.stderr || '').slice(-2000),
+        };
+      }
+      return { success: true, path: output };
+    },
+  };
+
   global.log = {
     info:  (...a) => parentPort.postMessage({ type: 'log', level: 'info',  msg: a.join(' ') }),
     debug: (...a) => {},
@@ -497,6 +567,17 @@ if (!isMainThread) {
       const m = hmacInput(message);
       if (!k || !m) return [];
       return Array.from(require('crypto').createHmac('sha1', k).update(m).digest());
+    },
+
+    // What may not be in a file name on any of the three desktop systems,
+    // replaced the way the mobile runtime does it. Jellyfin names a file
+    // with this when the host gave it only a folder.
+    sanitizeFilename: (name) => {
+      const cleaned = String(name == null ? '' : name)
+        .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+        .replace(/\s+/g, ' ')
+        .replace(/^[\s.]+|[\s.]+$/g, '');
+      return cleaned || 'untitled';
     },
 
     // Mobile exposes this as gobackend.getLocalTime; gobackend is utils here.
@@ -632,7 +713,10 @@ if (!isMainThread) {
     _cancelledAt = 0;
     _cancelled = false;
     try {
-      const fn = _ext[call];
+      // The mobile registry's extensions spell the link handler both ways
+      // (`handleUrl`, and `handleURL` in Jellyfin); the host asks for one.
+      const alias = { handleUrl: 'handleURL', handleURL: 'handleUrl' }[call];
+      const fn = typeof _ext[call] === 'function' ? _ext[call] : _ext[alias];
       if (typeof fn !== 'function') {
         parentPort.postMessage({ id, error: `No method: ${call}` });
         return;
@@ -991,7 +1075,7 @@ function nodeFileDownload(rawUrl, outputPath, opts, callId) {
 
 /**
  * downloadSegments@1 — writes one file at `outputPath` from an ordered list
- * of segment URLs.
+ * of segments, each a URL string or `{url, headers}`.
  *
  * `file.download` cannot express this: a DASH/HLS track is an init segment
  * plus N media segments, and only their concatenation *in manifest order* is
@@ -1011,7 +1095,9 @@ function nodeFileDownloadSegments(urls, outputPath, opts, callId) {
     global.__mornyeAllowWrite(outputPath);
   }
 
-  const list = (urls || []).filter((u) => typeof u === 'string' && u);
+  const list = (urls || []).filter((u) =>
+    (typeof u === 'string' && u) ||
+    (u && typeof u.url === 'string' && u.url));
   if (!list.length) {
     return Promise.resolve({ success: false, error: 'no segment URLs given' });
   }
@@ -1067,7 +1153,9 @@ function nodeFileDownloadSegments(urls, outputPath, opts, callId) {
   const PROGRESS_THRESHOLD = 128 * 1024;
 
   /** One segment to one file, following redirects. */
-  function fetchSegment(rawUrl, dest, depth) {
+  function fetchSegment(segment, dest, depth) {
+    const rawUrl = typeof segment === 'string' ? segment : segment.url;
+    const segmentHeaders = typeof segment === 'string' ? {} : segment.headers || {};
     return new Promise((resolve) => {
       if (depth > 5) { resolve({ ok: false, error: 'too many redirects' }); return; }
       let u;
@@ -1080,13 +1168,13 @@ function nodeFileDownloadSegments(urls, outputPath, opts, callId) {
         port:     u.port || (u.protocol === 'https:' ? 443 : 80),
         path:     u.pathname + u.search,
         method:   'GET',
-        headers:  Object.assign({}, headers),
+        headers:  Object.assign({}, headers, segmentHeaders),
       }, (res) => {
         const status = res.statusCode;
         const loc = res.headers['location'];
         if (status >= 300 && status < 400 && loc) {
           res.resume();
-          fetchSegment(new URL(loc, rawUrl).toString(), dest, depth + 1).then(resolve);
+          fetchSegment({ url: new URL(loc, rawUrl).toString(), headers: segmentHeaders }, dest, depth + 1).then(resolve);
           return;
         }
         if (status >= 400) {
@@ -1194,8 +1282,18 @@ function nodeFileDownloadSegments(urls, outputPath, opts, callId) {
 }
 
 // ── Avvia Worker ────────────────────────────────────────────
+// The saved storage arrives in the environment rather than argv so it does
+// not show in a process listing, and is removed before the worker (and the
+// extension in it) gets a copy of process.env.
+let EXT_STORAGE = {};
+try {
+  const raw = process.env.MORNYE_EXT_STORAGE;
+  if (raw) EXT_STORAGE = JSON.parse(raw) || {};
+} catch (_) { EXT_STORAGE = {}; }
+delete process.env.MORNYE_EXT_STORAGE;
+
 const worker = new Worker(__filename, {
-  workerData: { sharedBuf, extPath: EXT_PATH, settings: EXT_SETTINGS },
+  workerData: { sharedBuf, extPath: EXT_PATH, settings: EXT_SETTINGS, storage: EXT_STORAGE },
 });
 
 worker.on('error', (e) => {
@@ -1218,6 +1316,10 @@ worker.on('message', async (msg) => {
   }
   if (msg.type === 'progress') {
     process.stdout.write(JSON.stringify({ type: 'progress', callId: msg.callId, value: msg.value }) + '\n');
+    return;
+  }
+  if (msg.type === 'storage_write') {
+    process.stdout.write(JSON.stringify({ type: 'storage_write', op: msg.op, key: msg.key, value: msg.value }) + '\n');
     return;
   }
   // Response to a Python command

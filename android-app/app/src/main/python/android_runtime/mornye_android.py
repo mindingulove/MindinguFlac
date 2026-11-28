@@ -1,14 +1,12 @@
-"""Android pieces Mornye's JS providers need: Node.js and a challenge solver.
+"""Android pieces Mornye's JS providers need: Node.js and manual verification.
 
 Node ships in the APK as ``libmindinguflac_node.so`` because Android only lets
 an app execute files from its native library directory. Mornye looks ``node``
 up on PATH, so a ``node`` symlink to it goes first on PATH.
 
 Mornye's ``core.solver`` drives a desktop Chromium through pydoll and cannot
-import here. Signed-session providers call its ``solve_with_callback`` when a
-challenge must be passed; the stand-in registered below opens it in a Chrome
-Custom Tab (MornyeVerification.java), as Mornye's own Android app does. The
-grant comes back through the deep link mornye://session-grant.
+import here. The stand-in opens a confirmation and an in-app WebView dialog;
+MornyeVerification receives the grant from the page or its callback link.
 """
 from __future__ import annotations
 
@@ -121,19 +119,13 @@ def solve_with_callback(sitekey: str, siteurl: str, timeout: int = 45, hold_open
 
 
 def install_solver() -> None:
-    """Register the Custom Tab solver as ``mornye.core.solver`` if pydoll's cannot load."""
-    if "mornye.core.solver" in sys.modules:
-        return
-    try:
-        import mornye.core.solver  # noqa: F401  (a desktop-style runtime, if ever present)
-        return
-    except Exception:
-        pass
+    """Use Android's Custom Tab solver instead of the desktop utility proxy."""
+    import mornye.core as core
     module = types.ModuleType("mornye.core.solver")
     module.solve_with_callback = solve_with_callback
     module._kill_by_profile_dir = lambda profile_dir: None
     sys.modules["mornye.core.solver"] = module
-    import mornye.core as core
+    sys.modules["mornye.extensions_plugins.solver"] = module
     core.solver = module
 
 

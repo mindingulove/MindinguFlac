@@ -25,6 +25,12 @@ _base_url = ""
 _token = ""
 _session = requests.Session()
 _session.trust_env = False  # Loopback must not use a user's external proxy.
+_verification_window = None
+
+
+def set_verification_window(window):
+    global _verification_window
+    _verification_window = window
 
 
 def _configure_node_runtime():
@@ -85,6 +91,8 @@ def configure():
         os.environ[key] = str(path)
     root.mkdir(parents=True, exist_ok=True)
     _adopt_installed_extensions(root)
+    if os.environ.get("MINDINGUFLAC_ANDROID") != "1":
+        _seed_desktop_extensions(root / "extensions")
     if os.environ.get("MINDINGUFLAC_ANDROID") == "1":
         # A fresh phone has no extensions and no registry install path; the
         # APK carries the providers (vendor/mornye-extensions).
@@ -95,6 +103,38 @@ def configure():
         else:
             seed_extensions(root / "extensions")
     return root
+
+
+def _seed_desktop_extensions(target):
+    """Install bundled runtime utilities and newer Tidal provider copies."""
+    from packaging.version import InvalidVersion, Version
+
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    bundled = base / "vendor" / "mornye-extensions"
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("utilities", "tidal-web"):
+        source, destination = bundled / name, target / name
+        try:
+            offered = Version(json.loads((source / "manifest.json").read_text())["version"])
+            current = Version(json.loads((destination / "manifest.json").read_text())["version"]) if destination.exists() else None
+        except (OSError, ValueError, KeyError, InvalidVersion):
+            continue
+        if current is not None and current >= offered:
+            continue
+        temporary = target / (".bundled-" + secrets.token_hex(8))
+        retired = target / (".retired-" + secrets.token_hex(8))
+        try:
+            shutil.copytree(source, temporary, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            if destination.exists():
+                destination.rename(retired)
+            temporary.rename(destination)
+        except OSError:
+            if retired.exists() and not destination.exists():
+                retired.rename(destination)
+            raise
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+            shutil.rmtree(retired, ignore_errors=True)
 
 
 def _adopt_installed_extensions(root):
@@ -136,6 +176,9 @@ def start():
         if _thread is not None and _thread.is_alive() and _server.started:
             return _base_url
         configure()
+        if _verification_window is not None and sys.platform == "darwin":
+            import mornye_verification
+            mornye_verification.install(_verification_window)
         import uvicorn
         from mornye.webapp import create_app
 

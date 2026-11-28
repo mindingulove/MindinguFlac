@@ -40,7 +40,7 @@ If you are a copyright holder or an authorized representative and believe this r
 
 ## Why Python (instead of the standalone apps)
 
-The standalone apps is built for direct, immediate use: open it, paste a link, download. Python exists for a different case — **integrating** this logic into something else.
+The standalone apps are built for direct, immediate use: open it, paste a link, download. Python exists for a different case — **integrating** this logic into something else.
 
 It makes sense to start here if:
 
@@ -50,7 +50,7 @@ It makes sense to start here if:
 - **You need to run headless**, on a server, a NAS, or inside Docker, possibly as part of a larger pipeline.
 - **You want full control over which extensions get loaded** and from which registry, instead of relying on a fixed set baked into an app.
 
-If you just want a GUI for personal use, with no code involved, the [Mobile](https://github.com/mornyeapp/Mornye) app remain the simpler choice — this module is the building block those (and similar projects) can be built on top of.
+If you just want a GUI for personal use, with no code involved, the [Mobile](https://github.com/mornyeapp/Mornye) app remains the simpler choice — this module is the building block those (and similar projects) can be built on top of.
 
 ---
 
@@ -60,17 +60,21 @@ If you just want a GUI for personal use, with no code involved, the [Mobile](htt
 - Modular JavaScript and Python Extension system (bring-your-own registry — nothing bundled)
 - Automatic fallback among the extensions *you* have installed
 - Built-in GUI, as a native window or served locally in a browser (`--gui` / `--web`)
-- Guided terminal UI (`--tui`), with the download queue live on screen
+- Guided terminal UI (`--tui`) with catalogue search, staged and live queues, download history, network-library tools, and extension management
 - Docker support
 - Configuration Profiles
 - MusicBrainz metadata enrichment
 - Synchronized lyrics — embedded in the tag and, optionally, written out as `.lrc` files; word-by-word where the source has it, or line-synced if you prefer
 - Optional Canvas sidecars — the short looping visual a track carries, saved next to it as a video file (off by default; no media server reads these on its own)
 - Optional animated Apple Music album artwork — saved as `cover.webp` beside downloaded tracks and compatible with Navidrome (off by default)
-- Optional MP3 320 kbps transcoding
+- Optional conversion to FLAC, ALAC, WavPack, TTA, WAV, AIFF, MP3, AAC or Opus, with optional sample-rate and bit-depth caps
 - Watch mode: re-sync a playlist/album/artist/URL on an interval, indefinitely
+- **Existing library folders** — tracks you already have elsewhere are not downloaded again, and playlist M3Us still list them
+- **Tracks still missing** — every failed track stays listed, survives a restart, and can be retried back into its playlist or cleared
+- **CUE splitting** — turn a single-file album plus its `.cue` into one tagged file per track (`--split-cue`)
 - Optional shared-secret or per-account authentication for `--web`, plus a queued, per-user download history in multi-user mode
 - Extension discovery directories, and optional Ed25519 signature verification on top of registry checksums
+- Per-extension quality choices and settings, plus metadata fallback and field-by-field merging for Spotify, Apple Music, and Tidal links
 - Local-library duplicate detection by acoustic fingerprint, independent of tags/ISRC
 - Extension scaffolding + dry-run validation for developing your own
 - Installable as a PWA in `--web` mode (Add to Home Screen / standalone window)
@@ -78,10 +82,17 @@ If you just want a GUI for personal use, with no code involved, the [Mobile](htt
 - **Library upgrade** — find files below a target quality (including fake Hi-Res) and re-fetch them
 - **Outbound notifications** — webhook, Discord, Telegram or ntfy, per track or one summary per run
 - **Versioned REST API** at `/api/v1`, with an OpenAPI document at `/docs`
-- **CSV input** — hand it a playlist export (Exportify, Soundiiz, a bare list of links) and it downloads what the file lists, matching rows that carry no link and reporting the ones it cannot
+- **Subsonic / OpenSubsonic API** — play the library from Symfonium, Feishin, DSub and other Subsonic apps, with stars, playlists, play counts and a play queue that follows you between devices
+- **CSV and M3U input** — hand it a playlist export (Exportify, Soundiiz, an M3U/M3U8, a bare list of links) and it downloads what the file lists, matching rows that carry no link and reporting the ones it cannot
+- **Built-in music player** — browse the local library by songs, albums and artists, with a queue, shuffle/repeat, synced lyrics and the system's media keys / Now Playing. It never lowers the quality: FLAC (Hi-Res included), MP3, WAV, Ogg, Opus and AAC play byte for byte, while formats the window cannot decode on its own (ALAC, AIFF, WavPack, TTA, APE, WMA) are decoded once to a lossless FLAC copy with the same sample rate and bit depth
+- **Native audio engine for the player (desktop, optional)** — with libmpv available (built into the Windows release; elsewhere `brew install mpv` or the distro's libmpv) the player sends AC-3/DTS in **bitstream** to an S/PDIF or HDMI receiver (E-AC-3, DTS-HD and TrueHD over HDMI), picks the **output device**, takes it in **exclusive mode** for bit-perfect output, and adds gapless playback, ReplayGain, audio delay, a 10-band and parametric equalizer (with AutoEQ import/export), output channels with downmix/upmix, normalization, speed, A-B repeat, playback statistics and MPC-HC-style keys — see [The Player](docs/guide/player.md)
+- **Listening, connected** — a personal Home and a listener profile made from what the Player has played; "Listening to" on your **Discord** profile and **Last.fm** scrobbling (desktop); **Mornye Link** pairs the Mornye phone app with the computer, **Mornye Connect** moves playback between devices, and the Player **casts** to DLNA/UPnP and FCast receivers — see [The Player](docs/guide/player.md)
+- **Dolby Digital copy for home-theatre receivers** — Dolby Digital Plus (E-AC-3) downloads also get a Dolby Digital 5.1 (AC-3, 640 kbps) copy, the format a coaxial or optical S/PDIF link can carry, so a player that bitstreams it (Mornye's own native engine, MPC-HC/LAV, Kodi…) reaches the receiver in 5.1. On by default; only E-AC-3 files are touched
+- **Player playlists** — create playlists from the local library, import M3U/M3U8 files and direct links, or import a playlist found through Mornye (from its page or from the search results) with its cover, description and every song — the ones you have not downloaded yet stay in the list marked "Not downloaded" and become playable as soon as they are in the library; add, reorder and export tracks, and save a description and cover photo
+- **Two looks** — the monospace "console" look, or a music-app look with the recommendations on Home (Settings › General › Interface Style)
 - **Dashboard** — what you have actually downloaded, as numbers: top artists, genres, decades, providers, listening time, activity by weekday and streaks (`--stats`, or the Stats screen)
-- **Durable queue and download log** (SQLite): a restart no longer loses queued work
-- **SMB destinations** — use an OS-mounted share or the optional SMB2/SMB3 backend, with staged and verified remote delivery
+- **Persistent staged download queue** (JSON) and **download log/history** (SQLite): queued work survives a restart, and completed downloads remain recorded
+- **Network destinations** — use OS-mounted folders, SMB2/SMB3, or WebDAV, with staged and verified remote delivery
 - **Per-account quotas and an admin role** in `--web-multiuser`
 - **Extension health panel** — success rate, latency and last error per provider
 - **Wrong-recording guard** — a provider that answers with a karaoke take, a clean edit of an explicit track, or another artist's cover is rejected and the download falls through to the next one, instead of producing a file that carries the right tags and the wrong audio
@@ -90,11 +101,29 @@ If you just want a GUI for personal use, with no code involved, the [Mobile](htt
 
 ## Installation
 
+**Desktop app** — from the [latest release](https://github.com/mornyeapp/Mornye-Python/releases/latest): `Mornye-Windows-Setup.exe` (Windows installer), `Mornye-macOS.dmg` (Apple Silicon) or `Mornye-Linux-x86_64.AppImage`. They open the GUI on a double-click; the release notes cover the first-launch prompts of the unsigned builds.
+
+**Python package** — for the command line, the web interface, the terminal UI and scripts:
+
 ```bash
 pip install mornye
 ```
 
-> **Important:** out of the box, Mornye does nothing but resolve metadata — it ships with **no built-in provider and no default extension source**. Before you can download anything, you need to point it at an extension registry of your own choosing and install at least one extension. See [Extensions](docs/guide/extensions.md#extensions) below.
+> **Important:** out of the box, Mornye does nothing but resolve metadata — it ships with **no built-in provider and no default extension source**. Before you can download anything, you need to point it at an extension registry of your own choosing and install at least one extension. See [Extensions](docs/guide/extensions.md#extensions).
+
+---
+
+## Templates (headless, NAS, scripts)
+
+New to it, or setting up a NAS? Start from a template in [`templates/`](templates/) instead of a blank file:
+
+| Template | For |
+| --- | --- |
+| [`templates/download.py`](templates/download.py) | Download one link from a Python script |
+| [`templates/nas_sync.py`](templates/nas_sync.py) | Keep a list of playlists and albums downloaded on a NAS, re-checking every few hours |
+| [`templates/mornye-web.service`](templates/mornye-web.service) | The web interface as a systemd service on a headless Linux machine |
+| [`docker-compose.portainer.yml`](docker-compose.portainer.yml) | The web interface in Docker (Portainer, Synology, Unraid…) |
+
 ---
 
 ## Documentation
@@ -108,16 +137,18 @@ renders it usefully. Every page below is the same text that used to be here.
 | [Quick Start](docs/guide/quick-start.md) | Every way to run it — GUI, web, CLI, terminal UI, Python — and the URL types it accepts |
 | [Terminal UI](docs/guide/tui.md) | `--tui`, the guided mode: every setting on one screen, and the download queue live |
 | [Extensions](docs/guide/extensions.md) | Registries, installing providers, signature verification and trust tiers |
+| [Writing a Python Extension](docs/guide/python-extensions.md) | Building a download-provider extension: `BaseProvider`, the `core` toolbox, a full example, packaging and publishing |
 | [Downloading from a CSV](docs/guide/csv.md) | Feeding it a file of tracks instead of a link: supported exports, how rows without a link are matched, and the unmatched-row report |
 | [Your library in numbers](docs/guide/dashboard.md) | The dashboard built from what you have actually downloaded — top artists, genres, decades, activity |
 | [Configuration](docs/guide/configuration.md) | Every option: naming, quality, lyrics, enrichment, transcoding, watch mode, profiles |
-| [Network Destinations](docs/guide/network-destinations.md) | Mounted paths, native SMB profiles, safe transfers, CLI and Docker |
+| [Network Destinations](docs/guide/network-destinations.md) | Mounted paths, SMB and WebDAV profiles, safe transfers, CLI and Docker |
 | [API Reference](docs/guide/api-reference.md) | `Mornye` and `AsyncMornye`, and the objects they return |
 | [Migration Guide](docs/guide/migration.md) | Moving from the old distribution, CLI, environment, and local state |
 | [Local Tagging](docs/guide/local-tagging.md) | Retagging an existing library, MusicBrainz enrichment, download validation |
-| [Automation & Operations](docs/guide/automation.md) | JSON output, post-download hooks, notifications, M3U, library rescan, cache maintenance, running the web server |
+| [Automation & Operations](docs/guide/automation.md) | JSON output, post-download hooks, notifications, M3U, existing library folders, library rescan, cache maintenance, running the web server, tracks still missing |
 | [Following Artists](docs/guide/subscriptions.md) | Subscriptions, new-release checks, scheduled playlist monitoring, and the library-upgrade pass |
 | [REST API](docs/guide/rest-api.md) | The versioned `/api/v1` surface, quotas and the admin endpoints |
+| [Subsonic](docs/guide/subsonic.md) | Playing the library from Symfonium, Feishin, DSub and other Subsonic apps |
 | [Docker](docs/guide/docker.md) | Headless and NAS setups |
 | [CLI](docs/guide/cli.md) | The standalone executables |
 

@@ -11,6 +11,8 @@ datas = [
     ("local_metadata/LICENSE", "local_metadata"),
     ("local_metadata/PROVENANCE.md", "local_metadata"),
     ('static', 'static'),
+    ('vendor/mornye-extensions/utilities', 'vendor/mornye-extensions/utilities'),
+    ('vendor/mornye-extensions/tidal-web', 'vendor/mornye-extensions/tidal-web'),
 ]
 binaries = []
 hiddenimports = [
@@ -27,7 +29,7 @@ hiddenimports = [
     'discogs_metadata',
     'backend_torrent',
     'backend_video',
-    'backend_spotiflac', 'backend_mornye', 'mornye_bridge', 'mornye_runtime',
+    'backend_spotiflac', 'backend_mornye', 'mornye_bridge', 'mornye_runtime', 'mornye_verification',
     'local_metadata.artist_profile', 'local_metadata.lyrics', 'local_metadata.apple_ttml',
     'local_metadata.spotify_totp', 'local_metadata.response_cache', 'local_metadata.apple_music_metadata', 'local_metadata.http',
     'backend_tidal_hifi',
@@ -262,8 +264,8 @@ app = BUNDLE(
     icon='build/icons/mindinguflac.icns',
     bundle_identifier='com.mindinguflac.app',
     info_plist={
-        'CFBundleShortVersionString': '1.4.3',
-        'CFBundleVersion': '1.4.3',
+        'CFBundleShortVersionString': '1.4.4',
+        'CFBundleVersion': '1.4.4',
         'NSHumanReadableCopyright': 'Copyright © 2026 Mindingulove. All rights reserved.',
         'NSBluetoothAlwaysUsageDescription': 'Mindinguflac needs Bluetooth access to discover and connect audio devices.',
         'NSBluetoothPeripheralUsageDescription': 'Mindinguflac needs Bluetooth access to discover and connect audio devices.',

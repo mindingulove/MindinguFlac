@@ -265,6 +265,241 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "UPDATE subscriptions SET baselined = 1 WHERE id IN "
         "(SELECT DISTINCT subscription_id FROM subscription_seen)",
     ),
+    # v8 — the playlist a failed track belonged to.
+    #
+    # A retry re-submitted the failures as loose tracks, so one that came
+    # from a playlist downloaded into the bare download folder and was left
+    # out of the playlist's M3U (issue #277). The name lets the retry send it
+    # back to that playlist's folder.
+    ("ALTER TABLE failed_tracks ADD COLUMN playlist_name TEXT NOT NULL DEFAULT ''",),
+    # v9 — one failure per track *per collection*.
+    #
+    # Keyed on (owner, track_key) alone, a song missing from two playlists
+    # was one row: the second failure overwrote the first one's source and
+    # playlist, and the retry put the track back in only one of the two
+    # folders and M3Us (issue #277). SQLite cannot change a primary key in
+    # place, so the table is rebuilt; every existing row keeps its values.
+    (
+        """
+        CREATE TABLE failed_tracks_v9 (
+            owner           TEXT NOT NULL DEFAULT '',
+            track_key       TEXT NOT NULL,
+            track           TEXT NOT NULL,
+            source_url      TEXT NOT NULL DEFAULT '',
+            error           TEXT NOT NULL DEFAULT '',
+            attempts        INTEGER NOT NULL DEFAULT 1,
+            first_failed_at REAL NOT NULL,
+            last_failed_at  REAL NOT NULL,
+            playlist_name   TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (owner, source_url, track_key)
+        )
+        """,
+        """
+        INSERT INTO failed_tracks_v9 (
+            owner, track_key, track, source_url, error, attempts,
+            first_failed_at, last_failed_at, playlist_name
+        )
+        SELECT owner, track_key, track, source_url, error, attempts,
+               first_failed_at, last_failed_at, playlist_name
+        FROM failed_tracks
+        """,
+        "DROP TABLE failed_tracks",
+        "ALTER TABLE failed_tracks_v9 RENAME TO failed_tracks",
+    ),
+    # v10 — what a followed artist or playlist looks like.
+    #
+    # The Following list showed nothing but a link until the first check
+    # had filled in a name. The picture (an artist's photo, a playlist's
+    # cover) and a one-line description are read when it is followed, so the
+    # row is recognisable at once.
+    (
+        "ALTER TABLE subscriptions ADD COLUMN image_url TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE subscriptions ADD COLUMN subtitle TEXT NOT NULL DEFAULT ''",
+    ),
+    # v11 — the Player's library, kept between visits.
+    #
+    # Opening the Player read the tags of every file in every library folder,
+    # every time: minutes for a large library on a NAS share. One row per
+    # file (core/player_library.py): the row the Player shows, and the size
+    # and modification time it was read at, so the next visit shows it at
+    # once and re-reads only what changed on disk.
+    (
+        """
+        CREATE TABLE IF NOT EXISTS player_library (
+            path       TEXT PRIMARY KEY,
+            mtime_ns   INTEGER NOT NULL,
+            size       INTEGER NOT NULL,
+            row        TEXT NOT NULL,
+            scanned_at REAL NOT NULL
+        )
+        """,
+    ),
+    # v12 — what a Subsonic client keeps on the server (core/subsonic.py).
+    #
+    # Apps like Symfonium or Feishin star songs, count plays, build
+    # playlists and save the play queue to carry it to another device; all
+    # of it lives with the library they play from. Items are keyed by the
+    # Subsonic ids, which are derived from the file path (songs) or the
+    # names (albums, artists), so they survive a rescan.
+    (
+        """
+        CREATE TABLE IF NOT EXISTS subsonic_starred (
+            username   TEXT NOT NULL,
+            item_id    TEXT NOT NULL,
+            starred_at REAL NOT NULL,
+            PRIMARY KEY (username, item_id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS subsonic_plays (
+            username    TEXT NOT NULL,
+            song_id     TEXT NOT NULL,
+            plays       INTEGER NOT NULL DEFAULT 0,
+            last_played REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (username, song_id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS subsonic_playlists (
+            id       TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            name     TEXT NOT NULL,
+            comment  TEXT NOT NULL DEFAULT '',
+            public   INTEGER NOT NULL DEFAULT 0,
+            songs    TEXT NOT NULL DEFAULT '[]',
+            created  REAL NOT NULL,
+            changed  REAL NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS subsonic_play_queue (
+            username   TEXT PRIMARY KEY,
+            current    TEXT NOT NULL DEFAULT '',
+            position   INTEGER NOT NULL DEFAULT 0,
+            songs      TEXT NOT NULL DEFAULT '[]',
+            changed    REAL NOT NULL,
+            changed_by TEXT NOT NULL DEFAULT ''
+        )
+        """,
+    ),
+    # v13 — playlists made from the Player's local library.
+    #
+    # Playlist metadata and ordered file references are separate so a
+    # description or cover can change without rewriting every track.
+    (
+        """
+        CREATE TABLE IF NOT EXISTS player_playlists (
+            id          TEXT PRIMARY KEY,
+            owner       TEXT NOT NULL DEFAULT '',
+            name        TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            cover       TEXT NOT NULL DEFAULT '',
+            created_at  REAL NOT NULL,
+            updated_at  REAL NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_player_playlists_owner "
+        "ON player_playlists(owner, updated_at)",
+        """
+        CREATE TABLE IF NOT EXISTS player_playlist_tracks (
+            playlist_id TEXT NOT NULL,
+            position    INTEGER NOT NULL,
+            path        TEXT NOT NULL,
+            title       TEXT NOT NULL DEFAULT '',
+            artist      TEXT NOT NULL DEFAULT '',
+            album       TEXT NOT NULL DEFAULT '',
+            duration_s  REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (playlist_id, position),
+            UNIQUE (playlist_id, path),
+            FOREIGN KEY (playlist_id) REFERENCES player_playlists(id)
+                ON DELETE CASCADE
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_player_playlist_tracks_path "
+        "ON player_playlist_tracks(path)",
+    ),
+    # v14 — playlist tracks that are not in the library yet.
+    #
+    # A playlist imported from a streaming service keeps every song, the
+    # ones never downloaded included. Those have no file: their `path` is a
+    # "remote:" key, and what identifies the song once it is downloaded is
+    # kept beside it, so the entry can be pointed at the file later.
+    (
+        "ALTER TABLE player_playlist_tracks "
+        "ADD COLUMN isrc TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE player_playlist_tracks "
+        "ADD COLUMN source_url TEXT NOT NULL DEFAULT ''",
+    ),
+    # v15 — Fix Local Files results, kept between scans.
+    #
+    # Every scan of a folder read every file again and asked Spotify about
+    # each one: on a NAS share, the same long wait each time. One row per
+    # file (core/local_scan_cache.py): the result the list shows, and the
+    # size and modification time it was worked out for, so the next scan
+    # shows it at once and redoes only what changed (or what is too old).
+    (
+        """
+        CREATE TABLE IF NOT EXISTS local_scan_cache (
+            path       TEXT PRIMARY KEY,
+            mtime_ns   INTEGER NOT NULL,
+            size       INTEGER NOT NULL,
+            entry      TEXT NOT NULL,
+            scanned_at REAL NOT NULL
+        )
+        """,
+    ),
+    # v16 — imported playlists that follow their source.
+    #
+    # A playlist imported from a provider remembers where it came from, so
+    # songs added there later are added here too. `source_keys` is the JSON
+    # list of every song the source has listed so far: a song is new only
+    # when it is not in it, so one the user removed here stays removed.
+    (
+        "ALTER TABLE player_playlists "
+        "ADD COLUMN source_url TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE player_playlists "
+        "ADD COLUMN source_keys TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE player_playlists " "ADD COLUMN synced_at REAL NOT NULL DEFAULT 0",
+    ),
+    # v17 — what the Player has played (core/listening.py).
+    #
+    # One row per song per day, as Mornye mobile keeps its listening record:
+    # the time heard and the plays counted (a play counts once a song has
+    # been heard for 30 seconds). Home's mixes and recommendations and the
+    # listener profile read it. `listening_sessions` keeps the last songs
+    # played through or skipped, with the hour, for the profile's time of
+    # day and play-through rate.
+    (
+        """
+        CREATE TABLE IF NOT EXISTS listening (
+            owner        TEXT NOT NULL DEFAULT '',
+            day          TEXT NOT NULL,
+            track_key    TEXT NOT NULL,
+            path         TEXT NOT NULL DEFAULT '',
+            title        TEXT NOT NULL DEFAULT '',
+            artist       TEXT NOT NULL DEFAULT '',
+            album        TEXT NOT NULL DEFAULT '',
+            genre        TEXT NOT NULL DEFAULT '',
+            year         INTEGER NOT NULL DEFAULT 0,
+            format       TEXT NOT NULL DEFAULT '',
+            bit_depth    INTEGER NOT NULL DEFAULT 0,
+            sample_rate  INTEGER NOT NULL DEFAULT 0,
+            milliseconds INTEGER NOT NULL DEFAULT 0,
+            plays        INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (owner, day, track_key)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_listening_key ON listening(owner, track_key)",
+        """
+        CREATE TABLE IF NOT EXISTS listening_sessions (
+            owner     TEXT NOT NULL DEFAULT '',
+            at        REAL NOT NULL,
+            track_key TEXT NOT NULL,
+            outcome   TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_listening_sessions ON listening_sessions(owner, at)",
+    ),
 )
 
 

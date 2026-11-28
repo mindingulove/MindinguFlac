@@ -1,7 +1,7 @@
 # Embedded Mornye integration
 
-Mindinguflac vendors Mornye-Python 1.0.4 at commit
-`297c780c3e7bcd9dffab65a65f8b1bc686da238b` under `vendor/mornye-python`.
+Mindinguflac vendors Mornye-Python 2.2.5 at commit
+`7ed3657788d9c0c16e9fe2a6b088a414a24adba0` under `vendor/mornye-python`.
 The retired SpotiFLAC repository is not needed for installation, packaging or
 runtime. The upstream source and MIT license are retained together.
 
@@ -46,12 +46,12 @@ opening a second GUI. The old Pydantic stand-in and SpotiFLAC package are remove
 
 ## Providers and verification limits
 
-Mornye ships no default provider extensions or registry. Already installed local
-Mornye/SpotiFLAC extensions are copied once into the app data directory, without
-overwriting newer app copies or contacting an extension registry. Only installed extensions
-are submitted to its API. Android exposes the provider engine only when a Python
-extension, or an extension with a usable runtime, is present. JavaScript
-extensions still require Node.js, which the Android package does not contain.
+Mornye upstream ships no default provider extensions or registry. Mindinguflac
+bundles the utilities extension and Tidal provider on desktop, and additional
+providers and Node.js on Android. Already installed local Mornye/SpotiFLAC
+extensions are copied once into the app data directory. Bundled extensions do
+not overwrite newer installed copies. Only installed providers are submitted
+to the API.
 Monochrome, YouTube and torrent backends remain independent.
 
 Contract tests exercise the actual authenticated REST server, resolution, service

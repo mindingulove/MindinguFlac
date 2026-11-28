@@ -5,6 +5,8 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules, collect_data_files
 
 datas = [
+    ('vendor/mornye-extensions/utilities', 'vendor/mornye-extensions/utilities'),
+    ('vendor/mornye-extensions/tidal-web', 'vendor/mornye-extensions/tidal-web'),
     ("local_metadata/LICENSE", "local_metadata"),
     ("local_metadata/PROVENANCE.md", "local_metadata"),
     ('static', 'static'),
