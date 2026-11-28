@@ -99,6 +99,7 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         }
         registerBackHandler();
         requestNotificationPermission();
+        ReleaseUpdateJob.schedule(getApplicationContext());
         startPythonBackend();
     }
 
@@ -482,6 +483,15 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         }
         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
                 REQUEST_POST_NOTIFICATIONS);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_POST_NOTIFICATIONS && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            ReleaseUpdateJob.schedule(getApplicationContext());
+        }
     }
 
     private void showStartupError(Throwable error) {

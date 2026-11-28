@@ -4,5 +4,6 @@
 - Open provider verification inside Mindinguflac. Android keeps a verification notification and shows a themed confirmation with one Verify button.
 - Fall back directly to YouTube for playback when Mornye fails, without using Monochrome.
 - Update Recently Played immediately when a track is selected.
+- Notify you when a newer Mindinguflac release is available, with a link to its downloads.
 
 Provider verification depends on the verification service accepting the embedded browser.

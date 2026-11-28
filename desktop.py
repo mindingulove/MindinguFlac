@@ -519,7 +519,9 @@ def install_system_notifications(window: webview.Window) -> None:
                         info = response.notification().request().content().userInfo() or {}
                         target = str(info.get("url") or "")
                         if target:
-                            if _app._youtube_login_fn:
+                            if _app.valid_release_url(target):
+                                webbrowser.open(target, new=2)
+                            elif _app._youtube_login_fn:
                                 threading.Thread(target=_app._youtube_login_fn, name="youtube-notification-login", daemon=True).start()
                             else:
                                 webbrowser.open(target, new=2)

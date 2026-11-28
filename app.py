@@ -50,6 +50,7 @@ from playlist_recommender import generate_one_replacement_recommendation, genera
 from native_audio import native_audio
 from service_downloader import ServiceDownloadManager, is_download_audio_candidate, is_valid_audio_file
 from offline_playlist import OFFLINE_PLAYLIST_ID, build_offline_playlist, read_artwork
+from release_updates import APP_VERSION, check_release, valid_release_url
 
 
 def _list_audio_output_devices() -> list[dict]:
@@ -2397,7 +2398,7 @@ def _candidate_is_streamable(path: Path) -> bool:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "SpotiFLACStreamer/1.4.4"
+    server_version = f"SpotiFLACStreamer/{APP_VERSION}"
     protocol_version = "HTTP/1.1"
 
     def handle_one_request(self) -> None:
@@ -2491,6 +2492,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
+            if path == "/api/update/check":
+                try:
+                    self.send_json(check_release())
+                except Exception:
+                    self.send_json({"available": False, "current": APP_VERSION, "check_failed": True})
+                return
             if path == "/api/monochrome/stream":
                 url = _monochrome_stream_url(query.get("url", [""])[0])
                 if not url:
@@ -3100,8 +3107,11 @@ class Handler(BaseHTTPRequestHandler):
                 target = str(body.get("url") or "").strip()
                 parsed_target = urlparse(target)
                 host = (parsed_target.hostname or "").lower()
+                if valid_release_url(target):
+                    self.send_json({"ok": bool(webbrowser.open(target, new=2)), "embedded": False})
+                    return
                 if parsed_target.scheme != "https" or host not in {"youtube.com", "www.youtube.com", "music.youtube.com"}:
-                    self.send_error_json("Only secure YouTube login URLs may be opened", HTTPStatus.BAD_REQUEST)
+                    self.send_error_json("Only supported YouTube or release URLs may be opened", HTTPStatus.BAD_REQUEST)
                     return
                 embedded = _youtube_login_fn is not None
                 opened = bool(_youtube_login_fn() if embedded else webbrowser.open(target, new=2))
@@ -3139,8 +3149,8 @@ class Handler(BaseHTTPRequestHandler):
                 target = str(body.get("url") or "").strip()
                 parsed_target = urlparse(target)
                 host = (parsed_target.hostname or "").lower()
-                if parsed_target.scheme != "https" or host not in {"youtube.com", "www.youtube.com", "music.youtube.com"}:
-                    self.send_error_json("Only secure YouTube notification URLs are allowed", HTTPStatus.BAD_REQUEST)
+                if not valid_release_url(target) and (parsed_target.scheme != "https" or host not in {"youtube.com", "www.youtube.com", "music.youtube.com"}):
+                    self.send_error_json("Only supported YouTube or release notification URLs are allowed", HTTPStatus.BAD_REQUEST)
                     return
                 shown = False
                 if _system_notification_fn:

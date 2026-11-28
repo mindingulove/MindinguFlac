@@ -9,6 +9,7 @@ All notable changes to Mindinguflac are documented here.
 - Use YouTube directly for playback when Mornye fails, without trying Monochrome.
 - Show provider verification in Mindinguflac on macOS and Android, with an Android notification and themed confirmation.
 - Refresh Recently Played immediately when selecting a track.
+- Notify about new GitHub releases on macOS, Windows and Android.
 
 ## [1.4.3] — 2026-11-25
 

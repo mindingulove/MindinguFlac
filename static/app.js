@@ -4413,6 +4413,27 @@ function hideActionToast() {
   el.classList.add("app-toast-hide");
 }
 
+// Desktop checks while the app is running; Android also schedules its own
+// background check so updates can be noticed after the app is closed.
+async function checkForReleaseUpdate() {
+  if (IS_ANDROID) return;
+  try {
+    const update = await api("/api/update/check", { timeout: 12000 });
+    if (!update?.available || !update.version || !update.url) return;
+    const key = "mindinguflac.notifiedRelease";
+    if (localStorage.getItem(key) === update.version) return;
+    const title = `Mindinguflac ${update.version} is available`;
+    showActionToast(title, "View release", () => {
+      api("/api/system/open-url", { method: "POST", body: JSON.stringify({url: update.url}) }).catch(() => {});
+      hideActionToast();
+    });
+    await api("/api/system/notify", {
+      method: "POST", body: JSON.stringify({ title, message: "Open the release page to see what's new.", url: update.url }),
+    }).catch(() => {});
+    localStorage.setItem(key, update.version);
+  } catch (_) {}
+}
+
 function requestYoutubeLoginAndRetry(job, retryDownload) {
   if (youtubeLoginFlow) return;
   const flow = { retrying: false, loginOpened: false, loginPoll: null };
@@ -10799,6 +10820,8 @@ async function boot() {
   await restorePlaybackState(bootRequestId);
   
   replacePage(renderHomePage);
+  setTimeout(checkForReleaseUpdate, 3000);
+  setInterval(checkForReleaseUpdate, 6 * 60 * 60 * 1000);
   await window.MindinguflacRemote?.initialize();
 }
 
