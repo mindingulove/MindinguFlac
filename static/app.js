@@ -11962,7 +11962,7 @@ function refreshQueuePanel() {
     const qLen = state.queue.length;
     const startIdx = state.queueIndex + 1;
     
-    for (let i = 0; i < Math.min(100, qLen - 1); i++) {
+    for (let i = 0; i < Math.min(100, state.queueIndex >= 0 ? qLen - 1 : qLen); i++) {
         const targetIdx = (startIdx + i) % qLen;
         // Don't include the currently playing track in the 'Next' list
         if (targetIdx === state.queueIndex) break; 

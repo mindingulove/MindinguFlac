@@ -93,8 +93,40 @@
     ctx.fillStyle='#d7e9dc';ctx.font='22px sans-serif';ctx.fillText('Scan to connect on Mindinguflac',360,1010);
     return canvas;
   }
-  function closePanels(){ $f('profilePanel').hidden=true; $f('activityPanel').hidden=true; $f('friendsScrim').hidden=true; }
-  function openPanel(id){ closePanels(); $f('friendsScrim').hidden=false; $f(id).hidden=false; refresh(); }
+  const trayAnimations=new WeakMap();
+  function setTrayVisible(element, visible) {
+    const previous=trayAnimations.get(element);
+    if(previous?.visible===visible || (!previous && element.hidden===!visible))return;
+    const scrim=element.id==='friendsScrim';
+    const property=scrim?'opacity':'transform';
+    const outside=scrim?'0':'translateX(100%)';
+    const inside=scrim?'1':'translateX(0)';
+    const from=element.hidden?outside:getComputedStyle(element)[property];
+    previous?.animation.cancel();
+    trayAnimations.delete(element);
+    element.inert=!visible;
+    if(matchMedia('(prefers-reduced-motion: reduce)').matches || !element.animate){
+      element.hidden=!visible;
+      return;
+    }
+    element.hidden=false;
+    const animation=element.animate([{[property]:from},{[property]:visible?inside:outside}],
+      {duration:visible?200:160,easing:visible?'ease-out':'ease-in'});
+    trayAnimations.set(element,{visible,animation});
+    animation.onfinish=()=>{
+      if(trayAnimations.get(element)?.animation!==animation)return;
+      element.hidden=!visible;
+      trayAnimations.delete(element);
+    };
+  }
+  function closePanels(){
+    for(const id of ['profilePanel','activityPanel','friendsScrim'])setTrayVisible($f(id),false);
+  }
+  function openPanel(id){
+    for(const panel of ['profilePanel','activityPanel'])setTrayVisible($f(panel),panel===id);
+    setTrayVisible($f('friendsScrim'),true);
+    refresh();
+  }
   function showDialog(id){ closePanels(); $f(id).showModal(); }
   function enableProfileSwipe(){
     const panel=$f('profilePanel');let startX=0,startY=0,shift=0,dragging=false,tracking=false;
@@ -335,12 +367,12 @@
     if(!snapshot?.jam_host || jamPublishing)return;
     jamPublishing=true;
     try {const audio=$('audioPlayer'), track=state.currentTrack, jam=snapshot.jam_host;
-      for(const entry of (jam.queue || []).filter(item=>item.pending_host)){
-        if(!(state.queue || []).some(item=>item.jam_entry_id===entry.id)){
-          const item={...entry.track,kind:'track',type:'track',jam_entry_id:entry.id,jam_added_by:entry.added_by,jam_added_by_id:entry.added_by_id};
-          state.queue.push(item);if(state.originalQueue!==state.queue)state.originalQueue.push(item);
-        }
-      }
+      const knownIds=new Set(state.queue.map(item=>item.jam_entry_id));
+      const additions=(jam.queue || [])
+        .filter(entry=>entry.pending_host && !knownIds.has(entry.id))
+        .map(entry=>({...entry.track,kind:'track',type:'track',jam_entry_id:entry.id,
+          jam_added_by:entry.added_by,jam_added_by_id:entry.added_by_id}));
+      if(additions.length)enqueueNext(additions);
       if(!state.queue.length && track){state.queue=[track];state.originalQueue=[track];state.queueIndex=0;}
       const queue=(state.queue || []).map(item=>{
         if(!item.jam_entry_id)item.jam_entry_id=globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
@@ -356,7 +388,7 @@
   async function followJam(){
     if(jamBusy || !snapshot?.jam_joined)return;
     const joined=snapshot.jam_joined, host=snapshot.friends?.find(friend=>friend.id===joined.host), jam=host?.jam;
-    if(!jam || jam.id!==joined.id || !jam.track || !jam.at || Date.now()/1000-jam.at>90)return;
+    if(!jam || jam.id!==joined.id)return;
     jamBusy=true;
     try {
       if(Array.isArray(jam.queue) && jam.queue_hash!==appliedQueueHash){
@@ -370,6 +402,7 @@
         const index=state.queue.findIndex(item=>item.jam_entry_id===jam.current_id);
         if(index>=0)state.queueIndex=index;
       }
+      if(!jam.track || !jam.at || Date.now()/1000-jam.at>90)return;
       const target=Math.max(0,Number(jam.position || 0)+(jam.playing ? Math.max(0,Date.now()/1000-Number(jam.at)) : 0));
       if(!state.currentTrack || trackKey(state.currentTrack)!==trackKey(jam.track)){
         state.pendingResumePosition=target;
@@ -528,6 +561,7 @@
   let lastJamUpdate = 0;
   setInterval(async()=>{
     await refresh();renderJam();
-    if(Date.now()-lastJamUpdate>=8000){lastJamUpdate=Date.now();if(snapshot?.jam_host)void publishJam();if(snapshot?.jam_joined)void followJam();}
+    const pendingGuestSongs=snapshot?.jam_host?.queue?.some(entry=>entry.pending_host);
+    if(pendingGuestSongs || Date.now()-lastJamUpdate>=8000){lastJamUpdate=Date.now();if(snapshot?.jam_host)void publishJam();if(snapshot?.jam_joined)void followJam();}
   },3000);
 })();

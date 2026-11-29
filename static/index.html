@@ -40,23 +40,23 @@
     <button class="nav sidebar-settings-btn" data-view-jump="settings"><span>Settings</span></button>
   </aside>
 
-  <main class="shell">
-    <header class="topbar">
-      <div class="history-controls">
-        <button id="backButton" class="history-btn" title="Go back"><i class="bi bi-chevron-left"></i></button>
-        <button id="forwardButton" class="history-btn" title="Go forward"><i class="bi bi-chevron-right"></i></button>
-      </div>
-      <div class="search-box">
-        <i class="bi bi-search"></i>
-        <input id="searchInput" type="search" placeholder="Artist, album, or track">
-        <div id="suggestions" class="suggestions hidden"></div>
-      </div>
-      <div class="topbar-profile-actions">
-        <button id="friendsActivityButton" class="settings-shortcut friends-activity-shortcut" type="button" aria-label="Listening activity" title="Listening activity"><i class="bi bi-people-fill"></i></button>
-        <button id="profileButton" class="profile-shortcut" type="button" aria-label="Profile" title="Profile"><i class="bi bi-person-fill"></i></button>
-      </div>
-    </header>
+  <header class="topbar">
+    <div class="history-controls">
+      <button id="backButton" class="history-btn" title="Go back"><i class="bi bi-chevron-left"></i></button>
+      <button id="forwardButton" class="history-btn" title="Go forward"><i class="bi bi-chevron-right"></i></button>
+    </div>
+    <div class="search-box">
+      <i class="bi bi-search"></i>
+      <input id="searchInput" type="search" placeholder="Artist, album, or track">
+      <div id="suggestions" class="suggestions hidden"></div>
+    </div>
+    <div class="topbar-profile-actions">
+      <button id="friendsActivityButton" class="settings-shortcut friends-activity-shortcut" type="button" aria-label="Listening activity" title="Listening activity"><i class="bi bi-people-fill"></i></button>
+      <button id="profileButton" class="profile-shortcut" type="button" aria-label="Profile" title="Profile"><i class="bi bi-person-fill"></i></button>
+    </div>
+  </header>
 
+  <main class="shell">
     <section id="home" class="view active">
       <div id="pageContent"></div>
     </section>

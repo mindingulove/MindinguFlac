@@ -27,3 +27,5 @@ Android build 49 enables background messaging by default after you open the app.
 Android build 50 uses the Settings switch for background messaging. The desktop listening activity button sits beside the profile avatar, including in narrow windows.
 
 Android resizes the content area when the keyboard opens and accounts for status bar overlap in the search header.
+
+Android build 51 shows guest additions in the host’s Up Next queue as soon as the app receives them, including while the queue is open. Profile and Listening activity trays animate when opening and closing.

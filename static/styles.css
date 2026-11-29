@@ -21,8 +21,9 @@ body {
   color: var(--text);
   font: 15px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr) 330px;
-  grid-template-rows: 1fr 96px;
+  --library-width: 248px;
+  grid-template-columns: var(--library-width) minmax(0, 1fr) 330px;
+  grid-template-rows: var(--toolbar-row,) minmax(0, 1fr) 96px;
   overflow: hidden;
 }
 
@@ -166,6 +167,23 @@ input, textarea, [contenteditable="true"] {
   background: var(--bg);
   z-index: 100;
   min-height: 64px;
+}
+
+@media (min-width: 901px) {
+  body { --toolbar-row: auto; }
+  .sidebar { grid-row: 1 / 3; }
+  .topbar {
+    grid-column: 2 / -1;
+    grid-row: 1;
+    /* Reserve the same distance on each side of search, including the library. */
+    --search-half: min(240px, calc(50vw - var(--library-width) - 120px));
+    grid-template-columns: calc(50vw - var(--library-width) - 28px - var(--search-half))
+      calc(2 * var(--search-half)) minmax(0, 1fr);
+    padding-inline: 12px 16px;
+  }
+  .topbar .search-box { width: 100%; }
+  .shell, body .details-panel { grid-row: 2; }
+  body .player { grid-row: 3; }
 }
 
 .history-controls {
@@ -5573,7 +5591,7 @@ dialog::backdrop { background: rgba(0,0,0,0.74); }
 .remote-playback-banner[hidden] { display:none; }
 .remote-playback-banner button { border:1px solid currentColor; border-radius:16px; background:transparent;
   padding:2px 10px; color:inherit; cursor:pointer; }
-body.has-remote-playback { grid-template-rows:minmax(0,1fr) calc(var(--player-controls-height,96px) + var(--remote-playback-banner-height,30px)); }
+body.has-remote-playback { grid-template-rows:var(--toolbar-row,) minmax(0,1fr) calc(var(--player-controls-height,96px) + var(--remote-playback-banner-height,30px)); }
 body.has-remote-playback .player { align-self:start; }
 /* The expanded now-playing panel is fixed above the 96px transport bar. When
    a remote-control banner is present, reserve its measured height as well so

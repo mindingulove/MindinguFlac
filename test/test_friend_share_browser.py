@@ -180,8 +180,8 @@ class FriendShareBrowserTests(unittest.TestCase):
             Object.defineProperty(e,'touches',{value:type==='touchend'?[]:[{clientX:x,clientY:y}]});panel.dispatchEvent(e);};
           fire('touchstart',100,200);fire('touchmove',280,205);fire('touchend',280,205);
         }""")
-        self.assertFalse(page.locator('#profilePanel').is_visible())
-        self.assertFalse(page.locator('#friendsScrim').is_visible())
+        page.locator('#profilePanel').wait_for(state='hidden')
+        page.locator('#friendsScrim').wait_for(state='hidden')
 
     def test_android_status_inset_keeps_profile_below_system_icons(self):
         page = self.page(390, android=True)
