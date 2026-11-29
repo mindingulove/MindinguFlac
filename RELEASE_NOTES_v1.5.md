@@ -23,3 +23,5 @@ Android checks for newer APK build numbers even when the release version remains
 Android build 48 lets you receive a first DM before adding the sender. Tap **Add friend** under their name to keep them in your friends list. Chat uses the main back arrow, and outgoing messages publish before the app checks for incoming mail.
 
 Android build 49 enables background messaging by default after you open the app. Disable **Keep MindinguNet online** in the profile tray at any time. Listening activity checks up to four friends at once before scanning invitations, and an open friend profile refreshes when a new song arrives.
+
+Android build 50 uses the Settings switch for background messaging. The desktop listening activity button sits beside the profile avatar, including in narrow windows.

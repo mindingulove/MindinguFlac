@@ -16,7 +16,7 @@
         <button id="profileShare"><i class="bi bi-share"></i> Share my profile</button>
         <button id="profileLinkSettings"><i class="bi bi-link-45deg"></i> Set up invitation links</button>
         <button id="profileBackup"><i class="bi bi-key"></i> Back up or restore identity</button>
-        <label id="peerPreference" hidden><input type="checkbox" id="peerEnabled"> Keep MindinguNet online</label>
+        <label id="peerPreference" hidden><span>Keep MindinguNet online</span><span class="settings-toggle"><input type="checkbox" role="switch" id="peerEnabled"><span class="settings-toggle-track" aria-hidden="true"></span></span></label>
         <button id="profileSettings"><i class="bi bi-gear"></i> Settings</button>
       </div>
       <div class="friends-section-title"><span>Friends</span><span id="profileNetwork" class="friends-muted"></span></div><div id="profileFriends"></div>
