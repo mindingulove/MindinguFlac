@@ -5689,3 +5689,13 @@ body.has-remote-playback .details-panel.is-expanded {
 .remote-volume-hud-track > span { display:block; height:100%; width:0; border-radius:3px; background:#1ed760; transition:width 120ms ease; }
 .remote-volume-hud strong { font-size:16px; min-width:3.5ch; text-align:right; }
 @media (prefers-reduced-motion:reduce) { .remote-volume-hud,.remote-volume-hud-track > span { transition:none; } }
+
+
+@media (max-width: 900px) {
+  html.is-android {
+    --phone-header-inset: max(env(safe-area-inset-top), var(--android-status-overlap, 0px));
+    --mobile-topbar-height: calc(64px + var(--phone-header-inset));
+    overflow: clip;
+  }
+  .is-android .topbar { padding-top: calc(8px + var(--phone-header-inset)); }
+}
