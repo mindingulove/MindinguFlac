@@ -117,6 +117,25 @@ class FriendShareBrowserTests(unittest.TestCase):
         self.assertEqual(self.sent[-1]['link'], invitation)
         self.assertFalse(self.errors)
 
+    def test_stale_refresh_does_not_hide_just_added_friend(self):
+        self.snapshot['friends'] = []
+        page = self.page(390)
+        page.evaluate("""() => {
+          window.api = (path, options={}) => {
+            if (path === '/api/friends/add') return Promise.resolve({name:'Alice',id:'alice',friends:[{id:'bob',name:'Bob',status:'pending',messages:[]}]});
+            if (path === '/api/friends') return new Promise(resolve => { window.__finishOldRefresh = resolve; });
+            if (path === '/api/friends/nearby') return Promise.resolve({peers:[],requests:[],outgoing:[]});
+            return Promise.resolve({});
+          };
+        }""")
+        page.locator('#profileButton').click()
+        page.wait_for_function('typeof window.__finishOldRefresh === "function"')
+        page.evaluate("window.handleDevicePairingUrl('https://mindinguflac.example.com/friend#test')")
+        page.locator('#profileFriends [data-friend="bob"]').wait_for()
+        page.evaluate("window.__finishOldRefresh({name:'Alice',id:'alice',friends:[]})")
+        page.wait_for_timeout(100)
+        self.assertEqual(page.locator('#profileFriends [data-friend="bob"]').count(), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

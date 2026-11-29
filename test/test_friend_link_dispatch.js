@@ -1,0 +1,16 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync('static/app.js', 'utf8');
+const start = source.indexOf('window.handleDevicePairingUrl = function');
+const end = source.indexOf('\n};', start) + 3;
+assert.ok(start >= 0 && end > start);
+const calls = [];
+const context = vm.createContext({window: {}, IS_ANDROID: true, presentDevicePairingConfirmation: value => calls.push(value)});
+vm.runInContext(source.slice(start, end), context);
+assert.equal(context.window.handleDevicePairingUrl('https://mindinguflac.example.com/friend#token'), false);
+assert.equal(context.window.handleDevicePairingUrl('mindinguflac://friend/token'), false);
+assert.equal(calls.length, 0);
+assert.equal(context.window.handleDevicePairingUrl('mindinguflac://pair/token'), true);
+assert.deepEqual(calls, ['mindinguflac://pair/token']);
+console.log('Early friend links wait for friends handler; pairing links still work');

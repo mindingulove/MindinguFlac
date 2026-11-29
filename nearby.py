@@ -85,11 +85,14 @@ class NearbyService:
                 return
             if body.get("to") != own["id"] or not (8 <= len(rid) <= 40):
                 return
+            new_request = False
+            accepted_request = False
             with self.lock:
                 if kind == "request":
                     if rid in self.accepted:
                         self.send("accept", sender, rid, address)
                     else:
+                        new_request = rid not in self.requests
                         self.requests[rid] = {**peer, "request_id": rid}
                 elif kind in ("accept", "decline"):
                     outbound = self.outgoing.get(rid)
@@ -98,11 +101,16 @@ class NearbyService:
                     if kind == "accept":
                         friends.add_verified_nearby(peer)
                         self.send("ack", sender, rid, address)
+                        accepted_request = True
                     self.outgoing.pop(rid, None)
                 elif kind == "ack":
                     accepted = self.accepted.get(rid)
                     if accepted and accepted["id"] == sender:
                         self.accepted.pop(rid, None)
+            if new_request:
+                friends.notify_event("request", peer["name"], peer["id"], "Sent you a friend request")
+            if accepted_request:
+                friends.notify_event("friend", peer["name"], peer["id"], "Accepted your friend request")
         except Exception:
             return
 

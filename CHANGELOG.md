@@ -11,6 +11,7 @@ All notable changes to Mindinguflac are documented here.
 - Share any song directly with a friend from its track menu; the song appears as a card in the conversation and waits for delivery when needed.
 - Fix Android profile photo selection.
 - Support placeholder HTTPS profile invitations and Android's manual supported-link setting, without a hosted website.
+- Keep friend invitations pending until their handler is ready, refresh friend lists after changes, and show native alerts for new friends and messages.
 - Keep video caching optional, with offline saves retained separately.
 
 ## [1.4.5] — 2026-11-28

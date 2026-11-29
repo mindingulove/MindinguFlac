@@ -519,7 +519,12 @@ def install_system_notifications(window: webview.Window) -> None:
                         info = response.notification().request().content().userInfo() or {}
                         target = str(info.get("url") or "")
                         if target:
-                            if _app.valid_release_url(target):
+                            if target.startswith("mindinguflac://notification/"):
+                                friend_id = target.rsplit("/", 1)[-1]
+                                window.show()
+                                script = "window.MindinguflacFriends?.openFromNotification(" + json.dumps(friend_id) + ")"
+                                threading.Thread(target=window.evaluate_js, args=(script,), daemon=True).start()
+                            elif _app.valid_release_url(target):
                                 webbrowser.open(target, new=2)
                             elif _app._youtube_login_fn:
                                 threading.Thread(target=_app._youtube_login_fn, name="youtube-notification-login", daemon=True).start()
@@ -568,12 +573,16 @@ def install_system_notifications(window: webview.Window) -> None:
                 return True
 
             _app._system_notification_fn = show_notification
+            import friends
+            friends.set_event_callback(lambda kind, name, friend_id, message: show_notification(
+                name or "MindinguNet", message or "New MindinguNet activity",
+                "mindinguflac://notification/" + friend_id if friend_id else ""))
             return
 
         if sys.platform == "win32":
             def show_notification(title: str, message: str, target: str) -> bool:
                 toast_xml = (
-                    f'<toast launch="{html.escape(target, quote=True)}" activationType="protocol">'
+                    (f'<toast launch="{html.escape(target, quote=True)}" activationType="protocol">' if target else '<toast>') +
                     '<visual><binding template="ToastGeneric">'
                     f'<text>{html.escape(title)}</text><text>{html.escape(message)}</text>'
                     '</binding></visual></toast>'
@@ -593,6 +602,9 @@ def install_system_notifications(window: webview.Window) -> None:
                 return True
 
             _app._system_notification_fn = show_notification
+            import friends
+            friends.set_event_callback(lambda kind, name, friend_id, message: show_notification(
+                name or "MindinguNet", message or "New MindinguNet activity", ""))
     except Exception as exc:
         print(f"Unable to install system notifications: {exc}", file=sys.stderr)
 

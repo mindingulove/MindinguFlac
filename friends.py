@@ -28,6 +28,21 @@ _worker_started = False
 _wake = threading.Event()
 _photo_publications: dict[tuple[str, str], float] = {}
 _queue_publications: dict[tuple[str, str, str], float] = {}
+_event_callback = None
+
+
+def set_event_callback(callback) -> None:
+    global _event_callback
+    _event_callback = callback
+
+
+def notify_event(kind: str, name: str, friend_id: str = "", message: str = "") -> None:
+    callback = _event_callback
+    if callback:
+        try:
+            callback(kind, name, friend_id, message)
+        except Exception:
+            pass
 
 
 def _b(data: bytes) -> str:
@@ -691,6 +706,7 @@ def _packet(data: dict, friend: dict) -> str:
 def _receive(friend_id: str, packet: dict) -> None:
     if packet.get("v") != 1:
         raise ValueError("Unsupported friend packet")
+    notifications = []
     with _lock:
         data = _load()
         friend = next((f for f in data["friends"] if f["id"] == friend_id), None)
@@ -804,9 +820,13 @@ def _receive(friend_id: str, packet: dict) -> None:
                 if jam_id:
                     message["jam_id"] = jam_id
                 friend["messages"].append(message)
+                label = text or ("Shared a song" if track else "Sent a message")
+                notifications.append(("message", friend.get("name") or "Friend", friend_id, label))
                 friend["messages"] = _retain_messages(friend["messages"])
         friend["messages"] = _retain_messages(friend["messages"])
         _save(data)
+    for event in notifications:
+        notify_event(*event)
 
 
 def _cycle() -> None:
@@ -838,12 +858,16 @@ def _cycle() -> None:
             candidate = _read_request(data, value)
             if candidate["id"] == own:
                 continue
+            added = False
             with _lock:
                 current = _load()
                 if not any(f["id"] == candidate["id"] for f in current["friends"]):
                     current["friends"].append(candidate)
+                    added = True
                 current["invites"] = [i for i in current["invites"] if i["token"] != invite["token"]]
                 _save(current)
+            if added:
+                notify_event("friend", candidate.get("name") or "Friend", candidate["id"], "Added you as a friend")
         except Exception:
             continue
     with _lock:

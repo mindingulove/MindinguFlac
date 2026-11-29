@@ -1,6 +1,6 @@
 /* Decentralized profile, invitations and listening activity. */
 (() => {
-  let snapshot = null, nearbySnapshot = {peers:[],requests:[],outgoing:[]}, currentChat = '', pendingJamId = '', pendingFriendLink = '', lastPublished = '', polling = false, jamBusy = false, jamPublishing = false, draftPhoto = '', savedQueue = null, appliedQueueHash = '';
+  let snapshot = null, snapshotRevision = 0, nearbySnapshot = {peers:[],requests:[],outgoing:[]}, currentChat = '', pendingJamId = '', pendingFriendLink = '', lastPublished = '', polling = false, jamBusy = false, jamPublishing = false, draftPhoto = '', savedQueue = null, appliedQueueHash = '';
   const node = document.createElement('div');
   node.innerHTML = `
     <div class="friends-scrim" id="friendsScrim" hidden></div>
@@ -36,7 +36,11 @@
     <dialog class="friends-overlay-dialog" id="friendBackupDialog"><h2>Back up your identity</h2><p>Your device generates and protects a recovery password. Save the encrypted backup too; transfer both to restore on a different platform.</p><form id="friendBackupForm"><input id="friendBackupPassword" type="text" minlength="8" required placeholder="Recovery password" autocomplete="new-password"><div class="friends-dialog-actions"><button type="button" class="secondary" data-close-dialog>Cancel</button><button type="submit">Create backup</button></div></form><p id="friendBackupResult" class="friends-muted"></p><textarea id="friendBackupData" placeholder="Paste an encrypted backup here to restore" aria-label="Encrypted backup"></textarea><div class="friends-dialog-actions"><button type="button" class="secondary" id="friendBackupRestore">Restore backup</button></div></dialog>`;
   document.body.appendChild(node);
   const $f = id => document.getElementById(id);
-  const post = (path, data) => api(`/api/friends/${path}`, {method:'POST', body:JSON.stringify(data)});
+  const post = async (path, data) => {
+    snapshotRevision++;
+    try {return await api(`/api/friends/${path}`, {method:'POST', body:JSON.stringify(data)});}
+    finally {snapshotRevision++;}
+  };
   const ago = timestamp => {
     if (!timestamp) return 'No activity yet';
     const elapsed = Math.max(0, Math.floor(Date.now()/1000 - Number(timestamp)));
@@ -128,8 +132,9 @@
   async function refresh(){
     if (polling) return;
     polling=true;
+    const revision=snapshotRevision;
     try { const [profile,nearby]=await Promise.all([api('/api/friends'),api('/api/friends/nearby').catch(()=>null)]);
-      snapshot=profile;if(nearby)nearbySnapshot=nearby;render();processPendingFriendLink(); }
+      if(revision===snapshotRevision)snapshot=profile;if(nearby)nearbySnapshot=nearby;render();processPendingFriendLink(); }
     catch(error){ console.warn('Friends unavailable:',error); }
     finally { polling=false; }
   }
@@ -225,7 +230,7 @@
     showDialog('profileDialog');
   }
   async function addInvite(link){
-    try { snapshot=await post('add',{link}); render(); showToast('Friend added. Waiting for peer connection.'); }
+    try { snapshot=await post('add',{link}); render(); openPanel('profilePanel'); showToast('Friend added. Waiting for peer connection.'); }
     catch(error){ showToast(error.message || 'Could not add friend.',6000); }
   }
   function processPendingFriendLink(){
@@ -437,7 +442,14 @@
     if(link.startsWith('mindinguflac://friend/') || link.startsWith('https://mindinguflac.example.com/friend#')){pendingFriendLink=link;processPendingFriendLink();if(!snapshot)void refresh();return true;}
     return pairingHandler?.(value) || false;
   };
-  window.MindinguflacFriends={updateBanner:renderJam,shareTrack,enqueueGuestTracks(tracks){
+  window.MindinguflacFriends={updateBanner:renderJam,shareTrack,openFromNotification(friendId){
+    void api('/api/friends').then(profile=>{
+      snapshotRevision++;snapshot=profile;render();
+      if((snapshot.friends || []).some(friend=>friend.id===friendId))openChat(friendId);
+      else openPanel('profilePanel');
+    }).catch(()=>{openPanel('profilePanel');});
+    return true;
+  },enqueueGuestTracks(tracks){
     if(!snapshot?.jam_joined)return false;
     Promise.all(tracks.map(track=>post('jam/add',{track:{title:track.title || track.name,artist:track.artist,album:track.album,spotify_id:track.spotify_id || ''}})))
       .then(()=>showToast('Added to Mindingu Jam queue.')).catch(error=>showToast(error.message || 'Could not add to Jam queue.'));
@@ -448,5 +460,9 @@
     post('activity',{track:{title:track.title || track.name,artist:track.artist,album:track.album,spotify_id:track.spotify_id || ''}}).catch(()=>{lastPublished='';});
   }};
   refresh().then(()=>{if(snapshot && !snapshot.name && !$f('profileDialog').open)editProfile();else maybePromptFriendLinks();renderJam();});
-  setInterval(async()=>{await refresh();renderJam();if(snapshot?.jam_host)void publishJam();if(snapshot?.jam_joined)void followJam();},8000);
+  let lastJamUpdate = 0;
+  setInterval(async()=>{
+    await refresh();renderJam();
+    if(Date.now()-lastJamUpdate>=8000){lastJamUpdate=Date.now();if(snapshot?.jam_host)void publishJam();if(snapshot?.jam_joined)void followJam();}
+  },3000);
 })();

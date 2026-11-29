@@ -68,6 +68,7 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
     };
     private String pendingPairingUrl;
     private String pendingSpotifyLink;
+    private String pendingFriendNotification;
     private ValueCallback<Uri[]> pendingWebFile;
     private WifiManager.MulticastLock pairingMulticastLock;
 
@@ -85,6 +86,7 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         acquirePairingMulticastLock();
         configureWebView();
         if (getIntent() != null && getIntent().getData() != null) pendingPairingUrl = getIntent().getData().toString();
+        if (getIntent() != null) pendingFriendNotification = getIntent().getStringExtra(FriendsNotification.EXTRA_FRIEND);
         acceptSpotifyLink(getIntent());
         LocalModelAdvisor.initialize(getApplicationContext());
         // Auto-download runs on its own over Wi-Fi; on mobile data it waits
@@ -210,6 +212,7 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
                     loadingView.setVisibility(View.GONE);
                 }).start();
                 dispatchPendingPairingUrl();
+                dispatchPendingFriendNotification();
                 dispatchPendingSpotifyLink();
             }
         });
@@ -220,13 +223,26 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         String value = pendingPairingUrl;
         webView.evaluateJavascript(
                 "(function(){if(typeof window.handleDevicePairingUrl!=='function')return false;" +
-                        "window.handleDevicePairingUrl(" + org.json.JSONObject.quote(value) + ");return true;})()",
+                        "return window.handleDevicePairingUrl(" + org.json.JSONObject.quote(value) + ")===true;})()",
                 result -> {
                     if ("true".equals(result) && value.equals(pendingPairingUrl)) {
                         pendingPairingUrl = null;
                     } else if (value.equals(pendingPairingUrl) && webView != null) {
                         new Handler(Looper.getMainLooper()).postDelayed(this::dispatchPendingPairingUrl, 250);
                     }
+                });
+    }
+
+    private void dispatchPendingFriendNotification() {
+        if (pendingFriendNotification == null || webView == null) return;
+        String friendId = pendingFriendNotification;
+        webView.evaluateJavascript("(function(){var f=window.MindinguflacFriends;"
+                + "if(!f||!f.openFromNotification)return false;"
+                + "return f.openFromNotification(" + org.json.JSONObject.quote(friendId) + ")===true;})()",
+                result -> {
+                    if ("true".equals(result) && friendId.equals(pendingFriendNotification)) pendingFriendNotification = null;
+                    else if (friendId.equals(pendingFriendNotification) && webView != null)
+                        new Handler(Looper.getMainLooper()).postDelayed(this::dispatchPendingFriendNotification, 250);
                 });
     }
 
@@ -240,6 +256,10 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         if (intent != null && intent.getData() != null) {
             pendingPairingUrl = intent.getData().toString();
             dispatchPendingPairingUrl();
+        }
+        if (intent != null && intent.hasExtra(FriendsNotification.EXTRA_FRIEND)) {
+            pendingFriendNotification = intent.getStringExtra(FriendsNotification.EXTRA_FRIEND);
+            dispatchPendingFriendNotification();
         }
         acceptSpotifyLink(intent);
     }

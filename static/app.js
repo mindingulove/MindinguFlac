@@ -8127,6 +8127,9 @@ window.handleDevicePairingUrl = function (value) {
   if (!IS_ANDROID) return false;
   const invitation = String(value || "").trim();
   if (!invitation) return false;
+  // Friend links are handled by friends_ui.js after it has loaded. Keep the
+  // native handoff pending instead of presenting them as device-pairing links.
+  if (invitation.startsWith("mindinguflac://friend/") || invitation.startsWith("https://mindinguflac.example.com/friend#")) return false;
   void presentDevicePairingConfirmation(invitation);
   return true;
 };

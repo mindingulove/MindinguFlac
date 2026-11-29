@@ -170,6 +170,13 @@ def start(data_path: str, cache_path: str, music_path: str, token: str) -> int:
 
     import app
 
+    import friends
+    from java import jclass
+    def notify_friend(kind, name, friend_id, message):
+        context = jclass("com.chaquo.python.Python").getPlatform().getApplication()
+        jclass("com.mindinguflac.android.FriendsNotification").show(context, kind, name, friend_id, message)
+    friends.set_event_callback(notify_friend)
+
     # Python modules survive an Activity close/reopen inside the same Android
     # process. Refresh the per-launch token explicitly instead of leaving the
     # cached module bound to a dead session.

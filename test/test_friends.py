@@ -82,6 +82,26 @@ class FriendsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             friends.parse_invite(link.replace('mindinguflac.example.com', 'attacker.example.com'))
 
+    def test_new_friend_and_message_notify_only_once(self):
+        events = []
+        with patch.object(friends, '_event_callback', lambda *event: events.append(event)):
+            self.call('alice', friends.update_profile, 'Alice', True)
+            self.call('bob', friends.update_profile, 'Bob', True)
+            link = self.call('alice', friends.create_invite)
+            bob = self.call('bob', friends.add_friend, link)
+            alice_id = bob['friends'][0]['id']
+            self.call('bob', friends._cycle)
+            self.call('alice', friends._cycle)
+            self.assertEqual([event[0] for event in events], ['friend'])
+            self.call('bob', friends.send_message, alice_id, 'Hello Alice')
+            self.call('bob', friends._cycle)
+            self.call('alice', friends._cycle)
+            self.call('alice', friends._cycle)
+            messages = [event for event in events if event[0] == 'message']
+            self.assertEqual(len(messages), 1)
+            self.assertEqual(messages[0][1], 'Bob')
+            self.assertEqual(messages[0][3], 'Hello Alice')
+
     def test_tampered_friend_request_is_rejected(self):
         self.call('alice', friends.update_profile, 'Alice', True)
         self.call('bob', friends.update_profile, 'Bob', True)
