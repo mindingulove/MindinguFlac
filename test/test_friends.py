@@ -236,6 +236,14 @@ class FriendsTests(unittest.TestCase):
         self.assertEqual(self.call('alice', friends.status)['friends'][0]['joining'], jam_id)
         self.call('bob', friends.leave_jam)
         self.assertIsNone(self.call('bob', friends.status)['jam_joined'])
+        self.assertEqual(self.call('alice', friends.status)['jam_host']['id'], jam_id)
+        self.call('bob', friends.join_jam, alice_id, jam_id)
+        self.call('alice', friends.leave_jam)
+        self.call('alice', friends._cycle)
+        self.call('bob', friends._cycle)
+        self.assertIsNone(self.call('bob', friends.status)['jam_joined'])
+        with self.assertRaisesRegex(ValueError, 'ended'):
+            self.call('bob', friends.join_jam, alice_id, jam_id)
 
     def test_jam_shared_queue_and_guest_attribution(self):
         self.call('alice', friends.update_profile, 'Alice', True)

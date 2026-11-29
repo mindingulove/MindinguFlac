@@ -551,13 +551,23 @@ def update_jam(jam_id: str, track: dict | None, position: float, playing: bool,
     return status()
 
 
+def _end_hosted_jam(data: dict) -> None:
+    host = data.get("jam_host") or {}
+    for peer in data["friends"]:
+        if peer["id"] in host.get("invited", []):
+            peer["last_ended_jam"] = host["id"]
+    data["jam_host"] = None
+
+
 def join_jam(friend_id: str, jam_id: str) -> dict:
     with _lock:
         data = _load()
         friend = next((f for f in data["friends"] if f["id"] == friend_id), None)
         if not friend or not any(m.get("jam_id") == jam_id and not m.get("from_me") for m in friend["messages"]):
             raise ValueError("Jam invitation not found")
-        data["jam_host"] = None
+        _end_hosted_jam(data)
+        if jam_id in friend.get("ended_jams", []):
+            raise ValueError("This Jam has ended")
         data["jam_joined"] = {"host": friend_id, "id": jam_id, "pending": []}
         _save(data)
     _wake.set()
@@ -586,7 +596,7 @@ def add_to_jam(track: dict) -> dict:
 def leave_jam() -> dict:
     with _lock:
         data = _load()
-        data["jam_host"] = None
+        _end_hosted_jam(data)
         data["jam_joined"] = None
         _save(data)
     _wake.set()
@@ -686,6 +696,13 @@ def _packet(data: dict, friend: dict) -> str:
                              accepted=host.get("accepted_actions", [])[-12:])
         packet["jam"]["participants"] = [{"id": peer["id"], "name": peer["name"]} for peer in data.get("friends", [])
                                          if peer.get("joining") == host.get("id")][:4]
+    # An offline guest can still be in an older session when the host starts another.
+    guest_session = friend.get("joining")
+    ended = friend.get("last_ended_jam")
+    if guest_session and guest_session != host.get("id"):
+        ended = guest_session
+    if ended:
+        packet["jam_ended"] = ended
     joined = data.get("jam_joined") or {}
     if joined.get("host") == friend["id"]:
         packet["joining"] = joined.get("id")
@@ -742,6 +759,14 @@ def _receive(friend_id: str, packet: dict) -> None:
         if published <= 0 or published > time.time() + 300 or published < friend.get("last_seen", 0):
             return
         friend["last_seen"] = published
+        ended = packet.get("jam_ended")
+        if isinstance(ended, str) and 0 < len(ended) <= 32:
+            history = friend.setdefault("ended_jams", [])
+            if ended not in history:
+                friend["ended_jams"] = (history + [ended])[-100:]
+            joined = data.get("jam_joined") or {}
+            if joined.get("host") == friend_id and joined.get("id") == ended:
+                data["jam_joined"] = None
         jam = packet.get("jam")
         if isinstance(jam, dict) and isinstance(jam.get("id"), str) and len(jam["id"]) <= 32:
             try:

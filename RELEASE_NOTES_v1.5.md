@@ -29,3 +29,5 @@ Android build 50 uses the Settings switch for background messaging. The desktop 
 Android resizes the content area when the keyboard opens and accounts for status bar overlap in the search header.
 
 Android build 51 shows guest additions in the host’s Up Next queue as soon as the app receives them, including while the queue is open. Profile and Listening activity trays animate when opening and closing.
+
+When the host leaves a Mindingu Jam, each guest automatically exits when their device receives the end of that session. Leaving as a guest only disconnects that guest. Update the host and guest apps for this behavior.

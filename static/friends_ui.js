@@ -206,7 +206,7 @@
     $f('friendChatAdd').hidden=!friend.incoming_only;
     const messages=friend.messages || [];
     const list=$f('friendChatMessages'), nearBottom=list.scrollHeight-list.scrollTop-list.clientHeight<80;
-    list.innerHTML=messages.length ? messages.map((m,i)=>`<div class="friends-bubble${m.from_me?' mine':''}">${m.deleted ? '<em>Message deleted</em>' : esc(m.text || '')}${m.track && !m.deleted ? `<button type="button" class="friends-track shared-song-card" data-message-track="${i}">${m.track.artwork_url ? `<img src="${esc(m.track.artwork_url)}" alt="">` : '<i class="bi bi-music-note-beamed"></i>'}<span><strong>${esc(m.track.title)}</strong><small>${esc(m.track.artist)}</small></span><i class="bi bi-play-fill"></i></button>` : ''}${m.jam_id && !m.from_me && !m.deleted ? `<button type="button" class="friends-track" data-join-jam="${esc(m.jam_id)}">Join Mindingu Jam</button>` : ''}<small>${esc(ago(m.time))}${m.from_me ? (m.deleted ? (m.deletion_delivered?' · Deleted':' · Deletion waiting') : (m.delivered?' · Delivered':' · Waiting')) : ''}${m.from_me && !m.deleted ? ` · <button class="friend-delete-message" type="button" data-delete-message="${esc(m.id)}">Delete</button>` : ''}</small></div>`).join('') : '<p class="friends-muted">No messages yet.</p>';
+    list.innerHTML=messages.length ? messages.map((m,i)=>`<div class="friends-bubble${m.from_me?' mine':''}">${m.deleted ? '<em>Message deleted</em>' : esc(m.text || '')}${m.track && !m.deleted ? `<button type="button" class="friends-track shared-song-card" data-message-track="${i}">${m.track.artwork_url ? `<img src="${esc(m.track.artwork_url)}" alt="">` : '<i class="bi bi-music-note-beamed"></i>'}<span><strong>${esc(m.track.title)}</strong><small>${esc(m.track.artist)}</small></span><i class="bi bi-play-fill"></i></button>` : ''}${m.jam_id && !friend.ended_jams?.includes(m.jam_id) && !m.from_me && !m.deleted ? `<button type="button" class="friends-track" data-join-jam="${esc(m.jam_id)}">Join Mindingu Jam</button>` : ''}<small>${esc(ago(m.time))}${m.from_me ? (m.deleted ? (m.deletion_delivered?' · Deleted':' · Deletion waiting') : (m.delivered?' · Delivered':' · Waiting')) : ''}${m.from_me && !m.deleted ? ` · <button class="friend-delete-message" type="button" data-delete-message="${esc(m.id)}">Delete</button>` : ''}</small></div>`).join('') : '<p class="friends-muted">No messages yet.</p>';
     if(nearBottom)list.scrollTop=list.scrollHeight;
     $f('friendShareTrack').disabled=!state.currentTrack;
   }
@@ -340,6 +340,15 @@
   }catch(error){showToast(error.message || 'Could not join Jam');}};
   function renderJam(){
     const host=snapshot?.jam_host, joined=snapshot?.jam_joined;
+    if(!joined && savedQueue){
+      state.queue=savedQueue.queue;
+      state.originalQueue=savedQueue.original;
+      state.queueIndex=savedQueue.index;
+      savedQueue=null;
+      appliedQueueHash='';
+      if(!$f('queuePanel').hidden)refreshQueuePanel();
+      updateSidebarNextQueue();
+    }
     const active=!!(host || joined), remote=$f('remotePlaybackBanner');
     document.body.classList.toggle('has-jam',active);
     $f('jamBar').hidden=!active || !!(remote && !remote.hidden);
@@ -420,8 +429,7 @@
   }
   $f('jamLeave').onclick=async()=>{try{
     snapshot=await post('jam/leave',{});
-    if(savedQueue){state.queue=savedQueue.queue;state.originalQueue=savedQueue.original;state.queueIndex=savedQueue.index;savedQueue=null;}
-    appliedQueueHash='';renderJam();
+    renderJam();
   }catch(error){showToast(error.message || 'Could not leave Jam');}};
   $f('profileButton').onclick=()=>openPanel('profilePanel');
   $f('friendsActivityButton').onclick=()=>openPanel('activityPanel');
