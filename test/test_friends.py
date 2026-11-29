@@ -46,7 +46,7 @@ class FriendsTests(unittest.TestCase):
         alice = self.call('alice', friends.status)
         bob_id = alice['friends'][0]['id']
         self.assertEqual(alice['friends'][0]['name'], 'Bob')
-        self.call('alice', friends.set_activity, {'title': 'Song', 'artist': 'Artist', 'album': 'Album'})
+        self.call('alice', friends.set_activity, {'title': 'Song', 'artist': 'Artist', 'album': 'Album', 'artwork_url': 'https://example.org/cover.jpg'})
         self.call('alice', friends.send_message, bob_id, 'Hello Bob')
         self.call('alice', friends.send_message, bob_id, '', {'title': 'Song', 'artist': 'Artist', 'spotify_id': 'abc123'})
         self.call('alice', friends._cycle)
@@ -54,6 +54,7 @@ class FriendsTests(unittest.TestCase):
         received = self.call('bob', friends.status)['friends'][0]
         self.assertEqual(received['status'], 'connected')
         self.assertEqual(received['activity']['title'], 'Song')
+        self.assertEqual(received['activity']['artwork_url'], 'https://example.org/cover.jpg')
         self.assertEqual(received['messages'][0]['text'], 'Hello Bob')
         self.assertEqual(received['messages'][1]['track']['spotify_id'], 'abc123')
         self.assertNotIn('Hello Bob', ' '.join(self.records.values()))

@@ -641,8 +641,11 @@ def _packet(data: dict, friend: dict) -> str:
     ack = [message["id"] for message in messages if not message.get("from_me")][-12:]
     activity = data.get("activity") if data.get("share_activity", True) else None
     if activity:
-        activity = {k: (str(activity.get(k) or "")[:45] if k != "time" else activity.get(k))
+        original_activity = activity
+        activity = {k: (str(original_activity.get(k) or "")[:45] if k != "time" else original_activity.get(k))
                     for k in ("title", "artist", "album", "spotify_id", "time")}
+        if original_activity.get("artwork_url"):
+            activity["artwork_url"] = original_activity["artwork_url"]
     packet = {"v": 1, "name": data["name"], "activity": activity, "ack": ack, "at": int(time.time())}
     packet["deletions"] = [m["id"] for m in messages if m.get("from_me") and m.get("deleted") and not m.get("deletion_delivered")][:10]
     packet["deletion_ack"] = [m["id"] for m in messages if not m.get("from_me") and m.get("deleted")][-10:]
@@ -684,6 +687,11 @@ def _packet(data: dict, friend: dict) -> str:
     try:
         return _encrypt(data, friend["exchange_key"], packet)
     except ValueError:
+        if isinstance(packet.get("activity"), dict) and packet["activity"].pop("artwork_url", None):
+            try:
+                return _encrypt(data, friend["exchange_key"], packet)
+            except ValueError:
+                pass
         # Preserve the message when Unicode metadata would exceed a DHT record.
         packet["activity"] = None
         packet["ack"] = ack[-4:]

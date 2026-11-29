@@ -7,6 +7,7 @@
     <div class="mindingu-jam-bar" id="jamBar" hidden><div id="jamSummary" class="jam-summary"></div><button type="button" id="jamLeave" class="jam-leave" aria-label="Leave Mindingu Jam">×</button></div>
     <aside class="friends-panel friends-profile-panel" id="profilePanel" aria-label="Profile" hidden>
       <div class="friends-head"><div class="friends-avatar" id="profileAvatar">?</div><div class="friends-profile-title"><h2 id="profileName">Your profile</h2><span>MindinguNet</span></div><button class="friends-close" data-close-friends aria-label="Close">×</button></div>
+      <div class="friends-profile-content" id="profileContent">
       <div class="friends-nav">
         <button id="profileEdit"><i class="bi bi-person"></i> Edit profile</button>
         <button id="profileActivity"><i class="bi bi-broadcast"></i> <span>Listening activity</span></button>
@@ -21,6 +22,7 @@
       <div class="friends-section-title"><span>Nearby</span></div><div id="nearbyFriends"></div>
       <p class="friends-muted" id="profileSyncWarning" hidden></p>
       <div id="profileMessagesSection" hidden><div class="friends-section-title"><span>Messages</span></div><div id="profileMessages"></div></div>
+      </div>
     </aside>
     <aside class="friends-panel friends-activity-panel" id="activityPanel" aria-label="Listening activity" hidden>
       <div class="friends-head"><h2>Listening activity</h2><button class="friends-close" data-close-friends aria-label="Close">×</button></div><div id="activityFriends"></div>
@@ -93,6 +95,30 @@
   function closePanels(){ $f('profilePanel').hidden=true; $f('activityPanel').hidden=true; $f('friendsScrim').hidden=true; }
   function openPanel(id){ closePanels(); $f('friendsScrim').hidden=false; $f(id).hidden=false; refresh(); }
   function showDialog(id){ closePanels(); $f(id).showModal(); }
+  function enableProfileSwipe(){
+    const panel=$f('profilePanel');let startX=0,startY=0,shift=0,dragging=false,tracking=false;
+    panel.addEventListener('touchstart',event=>{
+      if(event.touches.length!==1)return;
+      startX=event.touches[0].clientX;startY=event.touches[0].clientY;shift=0;dragging=false;tracking=true;
+      panel.style.transition='none';
+    },{passive:true});
+    panel.addEventListener('touchmove',event=>{
+      if(!tracking || event.touches.length!==1)return;
+      const dx=event.touches[0].clientX-startX,dy=event.touches[0].clientY-startY;
+      if(!dragging){
+        if(Math.abs(dy)>12 && Math.abs(dy)>Math.abs(dx)){tracking=false;return;}
+        if(dx>12 && dx>Math.abs(dy)*1.25)dragging=true;
+      }
+      if(dragging){shift=Math.max(0,dx);panel.style.transform=`translateX(${shift}px)`;if(event.cancelable)event.preventDefault();}
+    },{passive:false});
+    function finish(){
+      if(dragging && shift>Math.min(110,panel.offsetWidth*.3))closePanels();
+      panel.style.transition='';panel.style.transform='';tracking=false;dragging=false;shift=0;
+    }
+    panel.addEventListener('touchend',finish,{passive:true});
+    panel.addEventListener('touchcancel',()=>{tracking=false;dragging=false;shift=0;panel.style.transition='';panel.style.transform='';},{passive:true});
+  }
+  enableProfileSwipe();
   function render(){
     if (!snapshot) return;
     $f('profileName').textContent = snapshot.name || 'Your profile';
@@ -183,6 +209,19 @@
       spotify_id:String(trackIdentityValue(track,'spotify_id') || '').split(':').pop(),
       artwork_url:track?.artwork_url || track?.metadata?.artwork_url || ''};
   }
+  function playFriendTrack(track){
+    const item={...track,kind:'track',type:'track'},key=trackKey(item);
+    void selectMusicItem(item,'stream');
+    if(item.artwork_url)return;
+    api('/api/music/enrich',{method:'POST',body:JSON.stringify({tracks:[item]}),timeout:30000})
+      .then(result=>{
+        const artwork=result?.tracks?.[0]?.artwork_url;
+        if(!artwork || !state.currentTrack || trackKey(state.currentTrack)!==key || state.currentTrack.artwork_url)return;
+        state.currentTrack.artwork_url=artwork;renderSideCover(state.currentTrack);updateMediaSession(state.currentTrack);
+        const player=$f('audioPlayer');
+        if(state.nativeAudio?.playing || (player && !player.paused))window.MindinguflacFriends?.recordListening(state.currentTrack);
+      }).catch(()=>{});
+  }
   async function shareTrack(track){
     const song=messageTrack(track);
     if(!song.title || !song.artist){showToast('Song title and artist are needed to share.');return;}
@@ -217,7 +256,7 @@
     $f('friendProfileMessage').hidden=!IS_ANDROID;
     $f('friendProfileMessage').onclick=()=>{$f('friendProfileDialog').close();openChat(friendId);};
     $f('friendProfileJam').onclick=()=>{ $f('friendProfileDialog').close();void startJam(friendId); };
-    $f('friendProfilePlay')?.addEventListener('click',()=>{$f('friendProfileDialog').close();void selectMusicItem({...activity,kind:'track',type:'track'},'stream');});
+    $f('friendProfilePlay')?.addEventListener('click',()=>{$f('friendProfileDialog').close();playFriendTrack(activity);});
     showDialog('friendProfileDialog');
   }
   function editProfile(){
@@ -350,7 +389,15 @@
     const file=event.target.files?.[0];if(!file)return;
     try {
       if(file.size>10_000_000)throw Error('Choose an image under 10 MB.');
-      const image=await createImageBitmap(file),canvas=document.createElement('canvas'),context=canvas.getContext('2d');
+      let image,releaseImage=()=>{};
+      if(typeof createImageBitmap==='function'){
+        try{image=await createImageBitmap(file);releaseImage=()=>image.close?.();}catch(_){/* Use HTML image decoder below. */}
+      }
+      if(!image){
+        const objectUrl=URL.createObjectURL(file);releaseImage=()=>URL.revokeObjectURL(objectUrl);
+        image=await new Promise((resolve,reject)=>{const decoded=new Image();decoded.onload=()=>resolve(decoded);decoded.onerror=()=>reject(Error('Could not read this photo.'));decoded.src=objectUrl;});
+      }
+      const canvas=document.createElement('canvas'),context=canvas.getContext('2d');
       let result='';
       for(const size of [64,48,40,32,24,20,16,12,8]){
         canvas.width=size;canvas.height=size;const crop=Math.min(image.width,image.height);
@@ -361,7 +408,7 @@
         }
         if(result.startsWith('data:image/webp;base64,') && Math.floor((result.length-result.indexOf(',')-1)*3/4)<=420)break;
       }
-      image.close();
+      releaseImage();
       if(!result.startsWith('data:image/webp;base64,') || Math.floor((result.length-result.indexOf(',')-1)*3/4)>420)throw Error('Could not prepare photo for the peer network.');
       draftPhoto=result;setAvatar($f('profilePhotoPreview'),$f('profileNameInput').value,draftPhoto);showToast('Photo ready. Save your profile.');
     }catch(error){showToast(error.message || 'Could not use that image.');event.target.value='';}
@@ -434,7 +481,7 @@
     const id=event.target.closest('[data-friend]')?.dataset.friend;
     const track=snapshot?.friends?.find(friend=>friend.id===id)?.activity;
     if(!track?.title || !track.artist){showToast('No song available to play.');return;}
-    closePanels();void selectMusicItem({...track,kind:'track',type:'track'},'stream');
+    closePanels();playFriendTrack(track);
   });
   const pairingHandler=window.handleDevicePairingUrl;
   window.handleDevicePairingUrl=value=>{
@@ -456,8 +503,8 @@
     return true;
   },recordListening(track){
     if(!track || !snapshot?.name)return;
-    const key=trackKey(track);if(key===lastPublished)return;lastPublished=key;
-    post('activity',{track:{title:track.title || track.name,artist:track.artist,album:track.album,spotify_id:track.spotify_id || ''}}).catch(()=>{lastPublished='';});
+    const item=messageTrack(track),key=`${trackKey(track)}|${item.artwork_url}`;if(key===lastPublished)return;lastPublished=key;
+    post('activity',{track:item}).catch(()=>{lastPublished='';});
   }};
   refresh().then(()=>{if(snapshot && !snapshot.name && !$f('profileDialog').open)editProfile();else maybePromptFriendLinks();renderJam();});
   let lastJamUpdate = 0;

@@ -10,6 +10,12 @@ Videos are cached only when enabled in Cache settings or saved for offline liste
 
 Choose **Share with a friend** from a song's menu to send a song card directly in a MindinguNet conversation. Messages wait for delivery if a friend is offline. Android profile photo selection now opens the system file picker.
 
+Android photo selection now reads system photo-picker URIs, and the profile editor can decode images on WebViews without `createImageBitmap`. Profiles without a photo show the owner's first initial centered in the avatar. Friends' latest listening keeps its artwork, with missing covers filled in after playback starts.
+
 Profile invitations use a placeholder HTTPS address for messaging apps, without hosting a website. On Android, enable `mindinguflac.example.com` under supported links when prompted, or later via **Profile → Set up invitation links**. Each recipient must enable it on their own device. If the link does not open in the app, scan the QR code on the profile card with the QR-focused scanner instead.
 
 Friend invitations now wait for the app's friend handler to load and update the friend list immediately. MindinguNet displays native notifications for incoming messages, new friends and nearby requests while its peer is running.
+
+The profile tray keeps your name and photo fixed below the phone's status bar while the friend list scrolls. Swipe right to close the tray.
+
+Android checks for newer APK build numbers even when the release version remains 1.5. Install this update once manually to enable build-number notifications for future replacements.

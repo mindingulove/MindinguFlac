@@ -167,7 +167,9 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(false);
+        // Android file inputs return content:// URIs from the system photo picker.
+        // WebView must be allowed to read that granted URI to decode profile photos.
+        settings.setAllowContentAccess(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         // Playback starts after the Python download worker has produced enough
         // audio, which can be several seconds after the user's tap.
@@ -211,10 +213,30 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
                 loadingView.animate().alpha(0f).setDuration(180).withEndAction(() -> {
                     loadingView.setVisibility(View.GONE);
                 }).start();
+                syncStatusBarOverlap();
                 dispatchPendingPairingUrl();
                 dispatchPendingFriendNotification();
                 dispatchPendingSpotifyLink();
             }
+        });
+    }
+
+    /** Supply only the system-bar area that actually overlaps the WebView. */
+    private void syncStatusBarOverlap() {
+        if (webView == null) return;
+        webView.post(() -> {
+            if (webView == null) return;
+            android.view.WindowInsets insets = webView.getRootWindowInsets();
+            if (insets == null) return;
+            int inset = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? insets.getInsets(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.displayCutout()).top
+                    : insets.getSystemWindowInsetTop();
+            int[] location = new int[2];
+            webView.getLocationOnScreen(location);
+            float density = getResources().getDisplayMetrics().density;
+            float overlap = Math.max(0, inset - location[1]) / (density > 0 ? density : 1f);
+            webView.evaluateJavascript("document.documentElement.style.setProperty('--android-status-overlap','"
+                    + Float.toString(overlap) + "px')", null);
         });
     }
 
@@ -594,6 +616,13 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
     protected void onResume() {
         super.onResume();
         MornyeVerification.setResumed(this, true);
+        syncStatusBarOverlap();
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        syncStatusBarOverlap();
     }
 
     @Override

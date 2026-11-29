@@ -10,8 +10,13 @@ All notable changes to Mindinguflac are documented here.
 - Add profile cards and Android sharing through messaging and email apps.
 - Share any song directly with a friend from its track menu; the song appears as a card in the conversation and waits for delivery when needed.
 - Fix Android profile photo selection.
+- Allow Android WebView to read photo-picker content URIs and use an image-element decoder when `createImageBitmap` is unavailable.
+- Keep fallback profile initials centered; friend-row subtitle styles no longer leak onto avatars.
+- Preserve friends' shared listening artwork and fill missing covers without delaying playback.
 - Support placeholder HTTPS profile invitations and Android's manual supported-link setting, without a hosted website.
 - Keep friend invitations pending until their handler is ready, refresh friend lists after changes, and show native alerts for new friends and messages.
+- Keep the profile tray header fixed below the status bar while its contents scroll, and dismiss the tray with a rightward swipe.
+- Detect newer Android build numbers within the same release and notify when they are available.
 - Keep video caching optional, with offline saves retained separately.
 
 ## [1.4.5] — 2026-11-28
