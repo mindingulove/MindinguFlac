@@ -16,6 +16,7 @@
         <button id="profileShare"><i class="bi bi-share"></i> Share my profile</button>
         <button id="profileLinkSettings"><i class="bi bi-link-45deg"></i> Set up invitation links</button>
         <button id="profileBackup"><i class="bi bi-key"></i> Back up or restore identity</button>
+        <label id="peerPreference" hidden><input type="checkbox" id="peerEnabled"> Keep MindinguNet online</label>
         <button id="profileSettings"><i class="bi bi-gear"></i> Settings</button>
       </div>
       <div class="friends-section-title"><span>Friends</span><span id="profileNetwork" class="friends-muted"></span></div><div id="profileFriends"></div>
@@ -155,6 +156,8 @@
       }).join('') || '<p class="friends-muted">No messages yet.</p>';
     }
     if ($f('friendChatPage')) renderChat();
+    const profileDialog=$f('friendProfileDialog');
+    if(profileDialog.open)renderFriendProfile(profileDialog.dataset.friendId);
   }
   async function refresh(){
     if (polling) return;
@@ -249,8 +252,12 @@
     }catch(error){list.innerHTML='<p class="friends-muted">Could not load friends. Try again.</p>';showToast(error.message || 'Could not load friends.');}
   }
   function showFriendProfile(friendId){
+    $f('friendProfileDialog').dataset.friendId=friendId;
+    renderFriendProfile(friendId);
+    showDialog('friendProfileDialog');
+  }
+  function renderFriendProfile(friendId){
     const friend=snapshot?.friends?.find(item=>item.id===friendId);if(!friend)return;
-    currentChat=friendId;
     setAvatar($f('friendProfileAvatar'),friend.name,friend.photo);
     $f('friendProfileName').textContent=friend.name;
     $f('friendProfileBio').textContent=friend.bio || '';
@@ -263,7 +270,6 @@
     $f('friendProfileMessage').onclick=()=>{$f('friendProfileDialog').close();openChat(friendId);};
     $f('friendProfileJam').onclick=()=>{ $f('friendProfileDialog').close();void startJam(friendId); };
     $f('friendProfilePlay')?.addEventListener('click',()=>{$f('friendProfileDialog').close();playFriendTrack(activity);});
-    showDialog('friendProfileDialog');
   }
   function editProfile(){
     $f('profileNameInput').value=snapshot?.name || '';
@@ -389,6 +395,12 @@
   $f('friendsScrim').onclick=closePanels;
   node.querySelectorAll('[data-close-friends]').forEach(el=>el.onclick=closePanels);
   node.querySelectorAll('[data-close-dialog]').forEach(el=>el.onclick=()=>el.closest('dialog').close());
+  const androidPeer=window.MindinguflacAndroid;
+  if(androidPeer?.backgroundMessagingEnabled){
+    $f('peerPreference').hidden=false;
+    $f('peerEnabled').checked=androidPeer.backgroundMessagingEnabled();
+    $f('peerEnabled').onchange=event=>androidPeer.setBackgroundMessaging(event.target.checked);
+  }
   $f('profileEdit').onclick=editProfile;
   $f('profilePhotoRemove').onclick=()=>{draftPhoto='';$f('profilePhotoInput').value='';setAvatar($f('profilePhotoPreview'),$f('profileNameInput').value,'');showToast('Photo removed when you save.');};
   $f('profilePhotoInput').onchange=async event=>{

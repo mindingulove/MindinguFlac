@@ -386,9 +386,7 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         apiToken = UUID.randomUUID().toString().replace("-", "");
         startupExecutor.execute(() -> {
             try {
-                if (!Python.isStarted()) {
-                    Python.start(new AndroidPlatform(getApplicationContext()));
-                }
+                FriendsPeerService.runtime(this);
                 File externalRoot = getExternalFilesDir(null);
                 File storageRoot = new File(
                         externalRoot != null ? externalRoot : getFilesDir(),
@@ -613,6 +611,19 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        FriendsPeerService.activityVisible = true;
+        FriendsPeerService.applyPreference(this);
+    }
+
+    @Override
+    protected void onStop() {
+        FriendsPeerService.activityVisible = false;
+        super.onStop();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         MornyeVerification.setResumed(this, true);
@@ -753,6 +764,14 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
     }
 
     public final class AndroidBridge {
+        @JavascriptInterface public boolean backgroundMessagingEnabled() {
+            return FriendsPeerService.enabled(MainActivity.this);
+        }
+
+        @JavascriptInterface public void setBackgroundMessaging(boolean enabled) {
+            runOnUiThread(() -> FriendsPeerService.setEnabled(MainActivity.this, enabled));
+        }
+
         @JavascriptInterface
         public void sharePlaylistLink(String title, String link) {
             Uri uri = Uri.parse(link == null ? "" : link);

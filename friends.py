@@ -12,6 +12,7 @@ import secrets
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -850,6 +851,16 @@ def _receive(friend_id: str, packet: dict) -> None:
         notify_event(*event)
 
 
+def _pull_friend_packet(own: str, data: dict, friend: dict) -> None:
+    try:
+        incoming = _get(friend["id"], _friend_salt(own))
+        if incoming:
+            _receive(friend["id"], _decrypt(data, friend["exchange_key"], incoming))
+    except Exception:
+        # A missing or invalid record from one peer must not stall other inboxes.
+        return
+
+
 def _cycle() -> None:
     global _invite_cursor
     with _lock:
@@ -862,6 +873,10 @@ def _cycle() -> None:
     for friend in friends:
         _put(_unb(data["signing_seed"], 32), _friend_salt(friend["id"]), _packet(data, friend))
         published_ids.add(friend["id"])
+    if friends:
+        with ThreadPoolExecutor(max_workers=min(4, len(friends))) as pool:
+            for friend in friends:
+                pool.submit(_pull_friend_packet, own, data, friend)
     for friend in friends:
         host = data.get("jam_host") or {}
         if friend["id"] in host.get("invited", []):
@@ -921,12 +936,7 @@ def _cycle() -> None:
             _photo_publications[publish_key] = time.time()
         if friend["id"] not in published_ids:
             _put(_unb(data["signing_seed"], 32), _friend_salt(friend["id"]), _packet(data, friend))
-        incoming = _get(friend["id"], _friend_salt(own))
-        if incoming:
-            try:
-                _receive(friend["id"], _decrypt(data, friend["exchange_key"], incoming))
-            except Exception:
-                continue
+            _pull_friend_packet(own, data, friend)
         with _lock:
             current = _load()
             item = next((f for f in current["friends"] if f["id"] == friend["id"]), None)
@@ -985,7 +995,16 @@ def start() -> None:
             return
         _worker_started = True
     def run():
+        if os.environ.get("MINDINGUFLAC_ANDROID") == "1":
+            from java import jclass
+            should_poll = jclass("com.mindinguflac.android.FriendsPeerService").shouldPoll
+        else:
+            should_poll = lambda: True
         while True:
+            if not should_poll():
+                _wake.wait(4)
+                _wake.clear()
+                continue
             try:
                 _cycle()
                 state = "online" if json.loads(str(_engine().runtimeStatus())).get("dht_nodes", 0) else "connecting"

@@ -9,6 +9,7 @@
     <!-- Playback has to survive the app going to the background, which
          means a foreground service; the notification it posts is also
          what gives the lock screen its transport controls. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -163,6 +164,11 @@
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/share_paths" />
         </provider>
+
+        <service android:name=".FriendsPeerService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintain the decentralized friends inbox for messages and listening invitations while the user is away" />
+        </service>
 
         <service
             android:name=".ReleaseUpdateJob"
