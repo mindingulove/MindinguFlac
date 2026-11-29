@@ -25,6 +25,7 @@ from config import app_data_dir
 
 _lock = threading.RLock()
 _worker_started = False
+_invite_cursor = 0
 _wake = threading.Event()
 _photo_publications: dict[tuple[str, str], float] = {}
 _queue_publications: dict[tuple[str, str, str], float] = {}
@@ -404,6 +405,18 @@ def add_friend(link: str) -> dict:
     return status()
 
 
+def accept_sender(friend_id: str) -> dict:
+    with _lock:
+        data = _load()
+        friend = next((item for item in data["friends"] if item["id"] == friend_id), None)
+        if friend is None:
+            raise ValueError("Message sender not found")
+        friend.pop("incoming_only", None)
+        _save(data)
+    _wake.set()
+    return status()
+
+
 def add_verified_nearby(peer: dict) -> None:
     """Add a peer only after the nearby request/accept handshake verifies."""
     key, exchange, name = peer.get("id"), peer.get("exchange"), str(peer.get("name") or "").strip()
@@ -639,7 +652,7 @@ def _packet(data: dict, friend: dict) -> str:
     messages = friend.get("messages", [])
     outgoing = [message for message in messages if message.get("from_me") and not message.get("delivered") and not message.get("deleted")]
     ack = [message["id"] for message in messages if not message.get("from_me")][-12:]
-    activity = data.get("activity") if data.get("share_activity", True) else None
+    activity = data.get("activity") if data.get("share_activity", True) and not friend.get("incoming_only") else None
     if activity:
         original_activity = activity
         activity = {k: (str(original_activity.get(k) or "")[:45] if k != "time" else original_activity.get(k))
@@ -838,11 +851,17 @@ def _receive(friend_id: str, packet: dict) -> None:
 
 
 def _cycle() -> None:
+    global _invite_cursor
     with _lock:
         data = _load()
         own, _ = _identity(data)
         invites = list(data["invites"])
         friends = list(data["friends"])
+    published_ids = set()
+    # Publish mail before waiting on any network reads or optional media.
+    for friend in friends:
+        _put(_unb(data["signing_seed"], 32), _friend_salt(friend["id"]), _packet(data, friend))
+        published_ids.add(friend["id"])
     for friend in friends:
         host = data.get("jam_host") or {}
         if friend["id"] in host.get("invited", []):
@@ -857,7 +876,14 @@ def _cycle() -> None:
         if friend.get("request"):
             seed = hashlib.sha256(b"mindinguflac-invitation-v1:" + _unb(friend["request"], 32)).digest()
             _put(seed, b"request", _request_value(data, friend))
-    for invite in invites:
+    # Rotate outstanding invitations so unused links cannot stall every inbox.
+    if invites:
+        invites.reverse()
+        batch = [invites[(_invite_cursor + i) % len(invites)] for i in range(min(2, len(invites)))]
+        _invite_cursor = (_invite_cursor + len(batch)) % len(invites)
+    else:
+        batch = []
+    for invite in batch:
         seed = hashlib.sha256(b"mindinguflac-invitation-v1:" + _unb(invite["token"], 32)).digest()
         value = _get(_record_keys(seed)[0], b"request")
         if not value:
@@ -869,10 +895,14 @@ def _cycle() -> None:
             added = False
             with _lock:
                 current = _load()
+                slot = next((i for i in current["invites"] if i["token"] == invite["token"]), None)
+                if not slot or candidate["id"] in slot.get("seen", []):
+                    continue
                 if not any(f["id"] == candidate["id"] for f in current["friends"]):
+                    candidate["incoming_only"] = True
                     current["friends"].append(candidate)
                     added = True
-                current["invites"] = [i for i in current["invites"] if i["token"] != invite["token"]]
+                slot.setdefault("seen", []).append(candidate["id"])
                 _save(current)
             if added:
                 notify_event("friend", candidate.get("name") or "Friend", candidate["id"], "Added you as a friend")
@@ -889,7 +919,8 @@ def _cycle() -> None:
         if photo and time.time() - _photo_publications.get(publish_key, 0) > interval:
             _put(_unb(data["signing_seed"], 32), _photo_salt(friend["id"]), _encrypt(data, friend["exchange_key"], {"photo": photo}))
             _photo_publications[publish_key] = time.time()
-        _put(_unb(data["signing_seed"], 32), _friend_salt(friend["id"]), _packet(data, friend))
+        if friend["id"] not in published_ids:
+            _put(_unb(data["signing_seed"], 32), _friend_salt(friend["id"]), _packet(data, friend))
         incoming = _get(friend["id"], _friend_salt(own))
         if incoming:
             try:
@@ -968,6 +999,6 @@ def start() -> None:
                         _save(data)
             except Exception:
                 pass
-            _wake.wait(15)
+            _wake.wait(4)
             _wake.clear()
     threading.Thread(target=run, daemon=True, name="friends-discovery").start()

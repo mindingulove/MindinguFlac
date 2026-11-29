@@ -3185,6 +3185,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = {"link": link, "qr_data": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")}
                 elif path == "/api/friends/add":
                     result = friends.add_friend(body.get("link"))
+                elif path == "/api/friends/accept-sender":
+                    result = friends.accept_sender(body.get("friend_id"))
                 elif path == "/api/friends/message":
                     result = friends.send_message(body.get("friend_id"), body.get("text"), body.get("track"))
                 elif path == "/api/friends/message/delete":

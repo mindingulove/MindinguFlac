@@ -46,6 +46,8 @@ class FriendsTests(unittest.TestCase):
         alice = self.call('alice', friends.status)
         bob_id = alice['friends'][0]['id']
         self.assertEqual(alice['friends'][0]['name'], 'Bob')
+        self.assertTrue(alice['friends'][0]['incoming_only'])
+        self.call('alice', friends.accept_sender, bob_id)
         self.call('alice', friends.set_activity, {'title': 'Song', 'artist': 'Artist', 'album': 'Album', 'artwork_url': 'https://example.org/cover.jpg'})
         self.call('alice', friends.send_message, bob_id, 'Hello Bob')
         self.call('alice', friends.send_message, bob_id, '', {'title': 'Song', 'artist': 'Artist', 'spotify_id': 'abc123'})
@@ -103,13 +105,30 @@ class FriendsTests(unittest.TestCase):
             self.assertEqual(messages[0][1], 'Bob')
             self.assertEqual(messages[0][3], 'Hello Alice')
 
+    def test_reused_invitation_receives_first_dm_before_adding_sender(self):
+        self.call('alice', friends.update_profile, 'Alice', True)
+        link = self.call('alice', friends.create_invite)
+        for sender in ('bob', 'carol'):
+            self.call(sender, friends.update_profile, sender, True)
+            recipient = self.call(sender, friends.add_friend, link)['friends'][0]['id']
+            self.call(sender, friends.send_message, recipient, 'Hello')
+            self.call(sender, friends._cycle)
+            self.call('alice', friends._cycle)
+            thread = self.call('alice', friends.status)['friends'][-1]
+            self.assertEqual(thread['name'], sender)
+            self.assertTrue(thread['incoming_only'])
+            self.assertEqual(thread['messages'][0]['text'], 'Hello')
+            saved = self.call('alice', friends.accept_sender, thread['id'])['friends'][-1]
+            self.assertFalse(saved.get('incoming_only'))
+            self.assertEqual(saved['messages'], thread['messages'])
+
     def test_tampered_friend_request_is_rejected(self):
         self.call('alice', friends.update_profile, 'Alice', True)
         self.call('bob', friends.update_profile, 'Bob', True)
         link = self.call('alice', friends.create_invite)
         self.call('bob', friends.add_friend, link)
         self.call('bob', friends._cycle)
-        key = next(iter(self.records))
+        key = next(key for key in self.records if key[1] == b"request")
         self.records[key] = self.records[key].replace('"signature":"', '"signature":"A')
         self.call('alice', friends._cycle)
         self.assertEqual(self.call('alice', friends.status)['friends'], [])

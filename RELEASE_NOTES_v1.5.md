@@ -19,3 +19,5 @@ Friend invitations now wait for the app's friend handler to load and update the 
 The profile tray keeps your name and photo fixed below the phone's status bar while the friend list scrolls. Swipe right to close the tray.
 
 Android checks for newer APK build numbers even when the release version remains 1.5. Install this update once manually to enable build-number notifications for future replacements.
+
+Android build 48 lets you receive a first DM before adding the sender. Tap **Add friend** under their name to keep them in your friends list. Chat uses the main back arrow, and outgoing messages publish before the app checks for incoming mail.

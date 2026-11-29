@@ -128,7 +128,7 @@
     $f('profileSyncWarning').textContent=snapshot.sync_warning || '';
     $f('profileSyncWarning').hidden=!snapshot.sync_warning;
     const friends = snapshot.friends || [];
-    const items = friends.map(friend => {
+    const items = friends.filter(friend=>!friend.incoming_only).map(friend => {
       const activity=friend.activity, detail=activity?.title ? `${activity.title} · ${activity.artist || ''}` : (friend.status === 'pending' ? 'Waiting for connection' : 'No activity yet');
       return `<button type="button" class="friends-person" data-friend="${esc(friend.id)}">${avatarMarkup(friend.name,friend.photo)}<span class="friends-info"><strong>${esc(friend.name)}</strong><span>${esc(detail)}</span>${activity?.album ? `<span>${esc(activity.album)}</span>` : ''}</span><span class="friends-time">${activity?.time ? esc(ago(activity.time)) : ''}</span></button>`;
     }).join('');
@@ -144,8 +144,9 @@
     if(request && !dialog.open && !document.querySelector('dialog[open]')){
       dialog.dataset.requestId=request.request_id;$f('nearbyRequestText').textContent=`${request.name} wants to add you as a friend.`;dialog.showModal();
     }
-    $f('profileMessagesSection').hidden=!IS_ANDROID;
-    if(IS_ANDROID) {
+    const showMessages=IS_ANDROID || friends.some(friend=>friend.incoming_only && friend.messages?.length);
+    $f('profileMessagesSection').hidden=!showMessages;
+    if(showMessages) {
       const withMessages=friends.filter(f=>f.messages?.length).sort((a,b)=>
         Number(b.messages.at(-1)?.time || 0)-Number(a.messages.at(-1)?.time || 0));
       $f('profileMessages').innerHTML=withMessages.map(friend=>{
@@ -167,6 +168,7 @@
   function renderChat(){
     const friend=snapshot?.friends?.find(f=>f.id===currentChat); if(!friend)return;
     $f('friendChatName').textContent=friend.name;
+    $f('friendChatAdd').hidden=!friend.incoming_only;
     const messages=friend.messages || [];
     const list=$f('friendChatMessages'), nearBottom=list.scrollHeight-list.scrollTop-list.clientHeight<80;
     list.innerHTML=messages.length ? messages.map((m,i)=>`<div class="friends-bubble${m.from_me?' mine':''}">${m.deleted ? '<em>Message deleted</em>' : esc(m.text || '')}${m.track && !m.deleted ? `<button type="button" class="friends-track shared-song-card" data-message-track="${i}">${m.track.artwork_url ? `<img src="${esc(m.track.artwork_url)}" alt="">` : '<i class="bi bi-music-note-beamed"></i>'}<span><strong>${esc(m.track.title)}</strong><small>${esc(m.track.artist)}</small></span><i class="bi bi-play-fill"></i></button>` : ''}${m.jam_id && !m.from_me && !m.deleted ? `<button type="button" class="friends-track" data-join-jam="${esc(m.jam_id)}">Join Mindingu Jam</button>` : ''}<small>${esc(ago(m.time))}${m.from_me ? (m.deleted ? (m.deletion_delivered?' · Deleted':' · Deletion waiting') : (m.delivered?' · Delivered':' · Waiting')) : ''}${m.from_me && !m.deleted ? ` · <button class="friend-delete-message" type="button" data-delete-message="${esc(m.id)}">Delete</button>` : ''}</small></div>`).join('') : '<p class="friends-muted">No messages yet.</p>';
@@ -176,11 +178,15 @@
   function openChat(friendId){
     closePanels();currentChat=friendId;
     pushPage(()=>{
+      currentChat=friendId;
       setActiveView('home');
-      $f('pageContent').innerHTML=`<section class="friend-chat-page" id="friendChatPage"><header class="friend-chat-header"><button type="button" id="friendChatBack" aria-label="Go back"><i class="bi bi-chevron-left"></i></button><div class="friends-avatar" id="friendChatAvatar">?</div><h2 id="friendChatName">Messages</h2></header><div class="friends-conversation" id="friendChatMessages"></div><form id="friendChatForm" class="friend-chat-form"><input id="friendChatInput" maxlength="180" placeholder="Write a message…" required><button type="button" id="friendShareTrack" title="Share current song" aria-label="Share current song"><i class="bi bi-music-note-beamed"></i></button><button type="submit" aria-label="Send message"><i class="bi bi-send-fill"></i></button></form></section>`;
+      $f('pageContent').innerHTML=`<section class="friend-chat-page" id="friendChatPage"><header class="friend-chat-header"><div class="friends-avatar" id="friendChatAvatar">?</div><div><h2 id="friendChatName">Messages</h2><button type="button" id="friendChatAdd" hidden>Add friend</button></div></header><div class="friends-conversation" id="friendChatMessages"></div><form id="friendChatForm" class="friend-chat-form"><input id="friendChatInput" maxlength="180" placeholder="Write a message…" required><button type="button" id="friendShareTrack" title="Share current song" aria-label="Share current song"><i class="bi bi-music-note-beamed"></i></button><button type="submit" aria-label="Send message"><i class="bi bi-send-fill"></i></button></form></section>`;
       const friend=snapshot?.friends?.find(item=>item.id===currentChat);
       if(friend)setAvatar($f('friendChatAvatar'),friend.name,friend.photo);
-      $f('friendChatBack').onclick=popPage;
+      $f('friendChatAdd').onclick=async()=>{
+        try { snapshot=await post('accept-sender',{friend_id:friendId});render(); }
+        catch(error){showToast(error.message || 'Could not add friend');}
+      };
       $f('friendChatMessages').onclick=async event=>{
         const deletion=event.target.closest('[data-delete-message]');
         if(deletion){try{snapshot=await post('message/delete',{friend_id:currentChat,message_id:deletion.dataset.deleteMessage});renderChat();}catch(error){showToast(error.message || 'Could not delete message');}return;}
@@ -232,7 +238,7 @@
     if(!dialog.open)dialog.showModal();
     try {
       snapshot=await api('/api/friends');render();
-      const people=snapshot?.friends || [];
+      const people=(snapshot?.friends || []).filter(friend=>!friend.incoming_only);
       list.innerHTML=people.length ? people.map(friend=>`<button type="button" class="friends-person" data-share-friend="${esc(friend.id)}">${avatarMarkup(friend.name,friend.photo)}<span class="friends-info"><strong>${esc(friend.name)}</strong></span><i class="bi bi-send"></i></button>`).join('') : '<p class="friends-muted">No friends yet. Add a friend to share songs.</p>';
       list.onclick=async event=>{
         const button=event.target.closest('[data-share-friend]');if(!button || button.disabled)return;
@@ -286,7 +292,7 @@
       if(!snapshot?.jam_host){snapshot=await post('jam/start',{});renderJam();await publishJam();}
       closeConnectPanel();
       const list=$f('jamInviteFriends');
-      list.innerHTML=(snapshot?.friends || []).map(friend=>`<button type="button" class="friends-person" data-jam-invite="${esc(friend.id)}">${avatarMarkup(friend.name,friend.photo)}<span class="friends-info"><strong>${esc(friend.name)}</strong></span><span class="friends-time">Invite</span></button>`).join('') || '<p class="friends-muted">Add friends first to invite them.</p>';
+      list.innerHTML=(snapshot?.friends || []).filter(friend=>!friend.incoming_only).map(friend=>`<button type="button" class="friends-person" data-jam-invite="${esc(friend.id)}">${avatarMarkup(friend.name,friend.photo)}<span class="friends-info"><strong>${esc(friend.name)}</strong></span><span class="friends-time">Invite</span></button>`).join('') || '<p class="friends-muted">Add friends first to invite them.</p>';
       $f('jamInviteDialog').showModal();
     }catch(error){showToast(error.message || 'Could not start Mindingu Jam');}
   };
