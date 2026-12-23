@@ -7781,6 +7781,10 @@ async function renderSettings() {
 
   let engine = state.settings.download_engine || "ytp-dl";
   if (IS_ANDROID) {
+    if ($("appUpdates") && window.MindinguflacAndroid?.openAppUpdates) {
+      $("appUpdates").classList.remove("hidden");
+      $("appUpdates").onclick = () => window.MindinguflacAndroid.openAppUpdates();
+    }
     const options = androidEngineOptions();
     if (options.length) {
       $("downloadEngine").innerHTML = options

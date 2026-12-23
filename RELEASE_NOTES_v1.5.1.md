@@ -5,4 +5,12 @@
 - YouTube searches spend less time waiting for optional catalog results and AI ranking.
 - Pending Mornye checks open directly when you return to the app. Complete the provider’s check in the window that appears.
 
-Android ARM64 build 53 includes these changes. Desktop downloads cover Apple silicon, Intel Macs and Windows.
+## Android ARM64 build 54
+
+[Download build 54](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build54.apk) and install it over your existing app. This build uses the same signing certificate as build 52. The .sha256 file is a checksum, not an installer.
+
+- Future updates download automatically on unmetered networks. Open **Settings → App updates → Allow automatic installation** to enable installation. Android may still ask for confirmation.
+- Before installation, the app checks the file size, SHA-256, app ID, version, build number and signing certificate. You can retry an interrupted update from Settings.
+- Tapping an update notification opens the app's update screen. It also offers a link to GitHub.
+- MindinguNet defaults on and resumes after reboot or app update where Android permits. The app respects your existing background messaging setting.
+- The invitation setup prompt checks Android’s supported-link settings before appearing.

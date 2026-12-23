@@ -16,6 +16,16 @@ public final class FriendsPeerService extends Service {
     private static final String CHANNEL = "mindingunet_background";
     static volatile boolean activityVisible;
 
+    public static final class Restart extends android.content.BroadcastReceiver {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) ReleaseUpdateJob.clear(context);
+            else if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
+            if (!enabled(context)) return;
+            try { applyPreference(context); }
+            catch (RuntimeException e) { Log.w("MindinguNet", "Will resume on next app launch", e); }
+        }
+    }
+
     static boolean enabled(Context context) {
         return context.getSharedPreferences(CHANNEL, MODE_PRIVATE).getBoolean("enabled", true);
     }

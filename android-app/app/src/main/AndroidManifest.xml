@@ -5,6 +5,8 @@
          Nothing phones running Android 14+. -->
     <uses-sdk tools:overrideLibrary="com.nothing.thirdparty" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Playback has to survive the app going to the background, which
          means a foreground service; the notification it posts is also
@@ -171,6 +173,14 @@
                 android:value="Maintain the decentralized friends inbox for messages and listening invitations while the user is away" />
         </service>
 
+        <activity android:name=".ReleaseUpdateActivity" android:exported="false" />
+        <receiver android:name=".ReleaseInstaller" android:exported="false" />
+        <receiver android:name=".FriendsPeerService$Restart" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <service
             android:name=".ReleaseUpdateJob"
             android:permission="android.permission.BIND_JOB_SERVICE"

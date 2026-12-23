@@ -1,6 +1,5 @@
 package com.mindinguflac.android;
 
-import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -12,112 +11,216 @@ import android.app.job.JobService;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
-import android.net.Uri;
-import android.os.Build;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.util.Log;
 
-import org.json.JSONObject;
 import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Periodically checks public releases, including when the app is not open. */
+/** Periodic checks plus an unmetered download job when the network changes. */
 public final class ReleaseUpdateJob extends JobService {
-    private static final int JOB_ID = 4418;
-    private static final int NOTIFICATION_ID = 4419;
+    private static final int CHECK = 4418, NOTICE = 4419, DOWNLOAD = 4420;
     private static final String CHANNEL = "release_updates";
     private static final String API = "https://api.github.com/repos/mindingulove/MindinguFlac/releases/latest";
-    private static final String PREFIX = "https://github.com/mindingulove/MindinguFlac/releases/tag/";
-    private static final AtomicBoolean checking = new AtomicBoolean(false);
+    static final String RELEASES = "https://github.com/mindingulove/MindinguFlac/releases/";
+    private static final AtomicBoolean checking = new AtomicBoolean();
+    private volatile Thread worker;
+
+    static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences(CHANNEL, MODE_PRIVATE);
+    }
+
+    static File apk(Context c) { return new File(c.getCacheDir(), "release-update.apk"); }
 
     public static void schedule(Context context) {
         Context app = context.getApplicationContext();
-        JobScheduler scheduler = app.getSystemService(JobScheduler.class);
-        if (scheduler != null) {
-            try {
-                JobInfo job = new JobInfo.Builder(JOB_ID, new ComponentName(app, ReleaseUpdateJob.class))
-                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                        .setPeriodic(12 * 60 * 60 * 1000L)
-                        .setPersisted(true)
-                        .build();
-                scheduler.schedule(job);
-            } catch (RuntimeException ignored) {}
-        }
-        new Thread(() -> check(app), "release-update-check").start();
+        scheduleJob(app, CHECK);
+        checkNow(app, false);
+    }
+
+    private static void scheduleJob(Context c, int id) {
+        JobScheduler scheduler = c.getSystemService(JobScheduler.class);
+        if (scheduler == null || scheduler.getPendingJob(id) != null) return;
+        JobInfo.Builder job = new JobInfo.Builder(id, new ComponentName(c, ReleaseUpdateJob.class))
+                .setRequiredNetworkType(id == CHECK ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_UNMETERED)
+                .setPersisted(true);
+        if (id == CHECK) job.setPeriodic(12 * 60 * 60 * 1000L);
+        try { scheduler.schedule(job.build()); }
+        catch (RuntimeException e) { Log.w("ReleaseUpdate", "Could not schedule check", e); }
+    }
+
+    static void checkNow(Context c, boolean manual) {
+        Context app = c.getApplicationContext();
+        new Thread(() -> check(app, manual), "release-update-check").start();
     }
 
     @Override public boolean onStartJob(JobParameters params) {
-        new Thread(() -> {
-            try { check(getApplicationContext()); }
-            finally { jobFinished(params, false); }
-        }, "release-update-job").start();
+        worker = new Thread(() -> {
+            boolean retry = !check(getApplicationContext(), false);
+            if (!Thread.currentThread().isInterrupted()) jobFinished(params, retry);
+        }, "release-update-job");
+        worker.start();
         return true;
     }
 
-    @Override public boolean onStopJob(JobParameters params) { return false; }
+    @Override public boolean onStopJob(JobParameters params) {
+        if (worker != null) worker.interrupt();
+        return true;
+    }
 
-    private static void check(Context context) {
-        if (!checking.compareAndSet(false, true)) return;
-        HttpURLConnection connection = null;
+    private static HttpURLConnection connect(String url) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(30000);
+        conn.setRequestProperty("User-Agent", "Mindinguflac/" + BuildConfig.VERSION_NAME);
+        conn.setRequestProperty("Accept-Encoding", "identity");
         try {
-            connection = (HttpURLConnection) new URL(API).openConnection();
-            connection.setConnectTimeout(8000);
-            connection.setReadTimeout(8000);
-            connection.setRequestProperty("Accept", "application/vnd.github+json");
-            connection.setRequestProperty("User-Agent", "Mindinguflac/" + BuildConfig.VERSION_NAME);
-            if (connection.getResponseCode() != 200) return;
-            ByteArrayOutputStream data = new ByteArrayOutputStream();
-            try (InputStream input = connection.getInputStream()) {
-                byte[] buffer = new byte[4096];
-                int count;
-                while ((count = input.read(buffer)) != -1 && data.size() < 262144) data.write(buffer, 0, count);
-            }
-            JSONObject release = new JSONObject(data.toString(StandardCharsets.UTF_8.name()));
-            String tag = release.optString("tag_name", ""), url = release.optString("html_url", "");
-            int comparison = ReleaseVersion.compare(tag, BuildConfig.VERSION_NAME);
-            if (release.optBoolean("draft") || release.optBoolean("prerelease") || comparison == Integer.MIN_VALUE
-                    || comparison < 0 || !url.equals(PREFIX + tag)) return;
-            int latestBuild = -1;
-            JSONArray assets = release.optJSONArray("assets");
-            if (assets != null) for (int i = 0; i < Math.min(assets.length(), 500); i++) {
-                JSONObject asset = assets.optJSONObject(i);
-                if (asset != null) latestBuild = Math.max(latestBuild, ReleaseVersion.assetBuild(asset.optString("name", ""), tag));
-            }
-            if (!ReleaseVersion.updateAvailable(tag, BuildConfig.VERSION_NAME, latestBuild, BuildConfig.VERSION_CODE)) return;
-            String notificationKey = tag + ":" + latestBuild;
-            if (context.getSharedPreferences("release_updates", MODE_PRIVATE).getString("notified", "").equals(notificationKey)) return;
-            if (showNotification(context, tag, url, latestBuild))
-                context.getSharedPreferences("release_updates", MODE_PRIVATE).edit().putString("notified", notificationKey).apply();
-        } catch (Exception ignored) {
-            // An offline or rate-limited check is retried at the next scheduled run.
-        } finally {
-            if (connection != null) connection.disconnect();
-            checking.set(false);
-        }
+            if (conn.getResponseCode() != 200 || !"https".equals(conn.getURL().getProtocol()))
+                throw new IOException("Unexpected release response");
+            return conn;
+        } catch (IOException e) { conn.disconnect(); throw e; }
     }
 
-    static boolean showNotification(Context context, String tag, String url, int build) {
-        if (ReleaseVersion.parse(tag) == null || !url.equals(PREFIX + tag)) return false;
-        NotificationManager manager = context.getSystemService(NotificationManager.class);
-        if (manager == null || !manager.areNotificationsEnabled()
-                || (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)) return false;
-        if (manager.getNotificationChannel(CHANNEL) == null) {
-            manager.createNotificationChannel(new NotificationChannel(CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT));
-        }
-        if (manager.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
-        Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE);
-        PendingIntent tap = PendingIntent.getActivity(context, NOTIFICATION_ID, open,
+    private static JSONObject latest() throws Exception {
+        HttpURLConnection conn = connect(API);
+        try (InputStream in = conn.getInputStream()) {
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = in.read(buffer)) != -1) {
+                if (body.size() + count > 262144) throw new IOException("Oversized response");
+                body.write(buffer, 0, count);
+            }
+            return new JSONObject(body.toString(StandardCharsets.UTF_8.name()));
+        } finally { conn.disconnect(); }
+    }
+
+    private static boolean check(Context c, boolean manual) {
+        if (!checking.compareAndSet(false, true)) return false;
+        SharedPreferences p = prefs(c);
+        boolean available = false;
+        try {
+            if (manual) status(c, "Checking for updates…", false);
+            JSONObject release = latest();
+            String tag = release.getString("tag_name");
+            if (release.optBoolean("draft") || release.optBoolean("prerelease")
+                    || ReleaseVersion.parse(tag) == null || !(RELEASES + "tag/" + tag).equals(release.getString("html_url")))
+                throw new IOException("Unexpected release");
+            JSONArray assets = release.getJSONArray("assets");
+            JSONObject asset = null;
+            int build = -1;
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject item = assets.getJSONObject(i);
+                int code = ReleaseVersion.assetBuild(item.optString("name"), tag);
+                if (code > build && "uploaded".equals(item.optString("state"))) {
+                    asset = item;
+                    build = code;
+                }
+            }
+            if (asset == null && ReleaseVersion.compare(tag, BuildConfig.VERSION_NAME) > 0) {
+                status(c, "Waiting for the Android download to be published.", false);
+                return true;
+            }
+            if (asset == null || build <= BuildConfig.VERSION_CODE ||
+                    !ReleaseVersion.updateAvailable(tag, BuildConfig.VERSION_NAME, build, BuildConfig.VERSION_CODE)) {
+                clear(c);
+                return true;
+            }
+            available = true;
+            String url = RELEASES + "download/" + tag + "/" + asset.getString("name");
+            String digest = asset.getString("digest");
+            long size = asset.getLong("size");
+            if (!url.equals(asset.getString("browser_download_url")) || !digest.matches("sha256:[a-f0-9]{64}")
+                    || size <= 0 || size > 512L * 1024 * 1024) throw new IOException("Invalid APK metadata");
+            p.edit().putString("tag", tag).putInt("build", build).apply();
+            File file = apk(c);
+            if (!ReleaseInstaller.matches(file, size, digest)) {
+                if (!manual && c.getSystemService(ConnectivityManager.class).isActiveNetworkMetered()) {
+                    scheduleJob(c, DOWNLOAD);
+                    status(c, "Waiting for unmetered Wi-Fi. Tap to download now.", true);
+                    return true;
+                }
+                download(c, url, size, manual);
+                if (!ReleaseInstaller.matches(file, size, digest)) {
+                    file.delete();
+                    throw new IOException("APK checksum mismatch");
+                }
+            }
+            ReleaseInstaller.verify(c, file, tag, build);
+            if (!c.getPackageManager().canRequestPackageInstalls()) {
+                status(c, "Verified update ready. Tap to allow installation.", true);
+            } else {
+                ReleaseInstaller.install(c, file, build, manual);
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w("ReleaseUpdate", "Update failed", e);
+            String message = e instanceof SecurityException ? "Update identity check failed. Kept your installed app."
+                    : "Update interrupted. Tap to retry.";
+            status(c, message, available || manual);
+            return false;
+        } finally { checking.set(false); }
+    }
+
+    private static void download(Context c, String url, long size, boolean manual) throws Exception {
+        File file = apk(c);
+        long total = 0;
+        int last = -1;
+        HttpURLConnection conn = connect(url);
+        try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(file)) {
+            byte[] buffer = new byte[65536];
+            int count;
+            while ((count = in.read(buffer)) != -1) {
+                total += count;
+                if (Thread.currentThread().isInterrupted() || total > size) throw new IOException("Download stopped");
+                int percent = (int) (total * 100 / size);
+                if (percent / 5 != last) {
+                    if (!manual && c.getSystemService(ConnectivityManager.class).isActiveNetworkMetered()) {
+                        scheduleJob(c, DOWNLOAD);
+                        throw new IOException("Metered connection");
+                    }
+                    status(c, "Downloading update… " + percent + "%", true);
+                    last = percent / 5;
+                }
+                out.write(buffer, 0, count);
+            }
+            if (total != size) throw new IOException("Incomplete APK");
+        } finally { conn.disconnect(); }
+    }
+
+    static void clear(Context c) {
+        apk(c).delete();
+        prefs(c).edit().clear().apply();
+        c.getSystemService(NotificationManager.class).cancel(NOTICE);
+    }
+
+    static void status(Context c, String message, boolean notify) {
+        SharedPreferences p = prefs(c);
+        p.edit().putString("status", message).apply();
+        if (!notify) return;
+        NotificationManager manager = c.getSystemService(NotificationManager.class);
+        if (manager == null || !manager.areNotificationsEnabled()) return;
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT));
+        Intent open = new Intent(c, ReleaseUpdateActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent tap = PendingIntent.getActivity(c, NOTICE, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification notification = new Notification.Builder(context, CHANNEL)
+        String title = "Mindinguflac " + p.getString("tag", "update");
+        Notification notification = new Notification.Builder(c, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle("Mindinguflac " + tag.replaceFirst("^v", "") + (build >= 0 ? " (build " + build + ")" : "") + " is available")
-                .setContentText("Tap to view the release and downloads.")
-                .setContentIntent(tap).setAutoCancel(true).build();
-        manager.notify(NOTIFICATION_ID, notification);
-        return true;
+                .setContentTitle(title).setContentText(message)
+                .setStyle(new Notification.BigTextStyle().bigText(message))
+                .setOnlyAlertOnce(true).setContentIntent(tap).setAutoCancel(false).build();
+        try { manager.notify(NOTICE, notification); } catch (SecurityException ignored) {}
     }
 }

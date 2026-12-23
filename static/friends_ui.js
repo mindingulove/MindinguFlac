@@ -477,10 +477,21 @@
   $f('profileLinkSettings').hidden=!IS_ANDROID;
   $f('profileLinkSettings').onclick=()=>showDialog('friendLinkSettingsDialog');
   $f('friendLinkSettingsOpen').onclick=()=>{ $f('friendLinkSettingsDialog').close();window.MindinguflacAndroid?.openFriendLinkSettings(); };
+  let linkPromptShown = false;
   function maybePromptFriendLinks(){
-    if(!IS_ANDROID || !window.MindinguflacAndroid?.openFriendLinkSettings || !snapshot?.name || localStorage.getItem('friend-link-setup-prompted') || document.querySelector('dialog[open]'))return;
-    localStorage.setItem('friend-link-setup-prompted','1');showDialog('friendLinkSettingsDialog');
+    if(!IS_ANDROID || !androidPeer?.friendLinksEnabled || !snapshot?.name) return;
+    const dialog=$f('friendLinkSettingsDialog');
+    if(androidPeer.friendLinksEnabled()){
+      if(dialog.open) dialog.close();
+      return;
+    }
+    if(linkPromptShown || document.querySelector('dialog[open]')) return;
+    linkPromptShown=true;
+    showDialog('friendLinkSettingsDialog');
   }
+  if(IS_ANDROID) document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden) maybePromptFriendLinks();
+  });
   $f('profileAdd').onclick=()=>{ $f('friendInviteInput').value='';showDialog('friendInviteDialog'); };
   $f('profileNearby').onclick=()=>{ $f('nearbyFriends').scrollIntoView({behavior:'smooth',block:'center'}); };
   $f('nearbyFriends').onclick=async event=>{

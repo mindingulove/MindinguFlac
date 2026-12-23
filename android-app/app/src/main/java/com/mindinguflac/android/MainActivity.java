@@ -1037,6 +1037,34 @@ public final class MainActivity extends Activity implements MediaCommandRelay.Li
         }
 
         @JavascriptInterface
+        public boolean friendLinksEnabled() {
+            String host = "mindinguflac.example.com";
+            try {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    android.content.pm.verify.domain.DomainVerificationUserState state =
+                            getSystemService(android.content.pm.verify.domain.DomainVerificationManager.class)
+                                    .getDomainVerificationUserState(getPackageName());
+                    if (state == null || !state.isLinkHandlingAllowed()) return false;
+                    Integer selection = state.getHostToStateMap().get(host);
+                    return selection != null && (selection == android.content.pm.verify.domain.DomainVerificationUserState.DOMAIN_STATE_SELECTED
+                            || selection == android.content.pm.verify.domain.DomainVerificationUserState.DOMAIN_STATE_VERIFIED);
+                }
+                Intent link = new Intent(Intent.ACTION_VIEW, Uri.parse("https://" + host + "/friend"))
+                        .addCategory(Intent.CATEGORY_BROWSABLE);
+                android.content.ComponentName target = link.resolveActivity(getPackageManager());
+                return target != null && getPackageName().equals(target.getPackageName());
+            } catch (Exception unavailable) {
+                // Unknown status should not nag users who already configured links.
+                return true;
+            }
+        }
+
+        @JavascriptInterface
+        public void openAppUpdates() {
+            runOnUiThread(() -> startActivity(new Intent(MainActivity.this, ReleaseUpdateActivity.class)));
+        }
+
+        @JavascriptInterface
         public void openFriendLinkSettings() {
             runOnUiThread(() -> {
                 try {
