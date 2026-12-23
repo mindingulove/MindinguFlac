@@ -22,7 +22,6 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.view.Gravity;
-import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -49,13 +48,10 @@ public final class MornyeVerification {
     private static final AtomicReference<String> expectedState = new AtomicReference<>();
     private static final LinkedBlockingQueue<String> grants = new LinkedBlockingQueue<>();
     // These fields are used only on the UI thread.
-    private static AlertDialog confirmation;
     private static AlertDialog challengeDialog;
     private static WebView challengeView;
     private static final int SURFACE = Color.rgb(23, 26, 33);
     private static final int TEXT = Color.rgb(246, 247, 251);
-    private static final int MUTED = Color.rgb(164, 171, 183);
-    private static final int ACCENT = Color.rgb(32, 212, 102);
 
     // Observe only same-origin responses the challenge page already receives.
     // The grant is passed to the Java bridge, never to the player or a log.
@@ -87,10 +83,12 @@ public final class MornyeVerification {
     }
 
     public static void setResumed(Activity current, boolean value) {
-        if (activity.get() == current) resumed = value;
+        if (activity.get() != current) return;
+        resumed = value;
+        if (value && pendingUrl.get() != null) showPending(current);
     }
 
-    /** Keep a notification in the tray and ask before opening the challenge. */
+    /** Keep the notification available while the app is in the background. */
     public static boolean request(String challengeUrl, String state) {
         Context context = appContext;
         if (context == null || challengeUrl == null) return false;
@@ -124,33 +122,11 @@ public final class MornyeVerification {
         return grant == null ? "" : grant;
     }
 
-    /** A notification tap (or foreground request) asks before opening WebView. */
     public static void showPending(Activity current) {
         MAIN.post(() -> {
-            if (pendingUrl.get() == null || current.isFinishing() || current.isDestroyed()) return;
+            if (!resumed || activity.get() != current || pendingUrl.get() == null) return;
             if (challengeDialog != null && challengeDialog.isShowing()) return;
-            if (confirmation != null && confirmation.isShowing()) return;
-            LinearLayout content = dialogContent(current);
-            TextView title = text(current, "Mornye verification", 20, TEXT, true);
-            content.addView(title);
-            TextView message = text(current, "Complete the provider verification to continue.", 14, MUTED, false);
-            LinearLayout.LayoutParams messageLayout = new LinearLayout.LayoutParams(-1, -2);
-            messageLayout.setMargins(0, dp(current, 10), 0, dp(current, 24));
-            content.addView(message, messageLayout);
-            TextView verify = text(current, "Verify", 15, Color.BLACK, true);
-            verify.setGravity(Gravity.CENTER);
-            verify.setBackground(rounded(ACCENT, dp(current, 24), 0));
-            verify.setContentDescription("Verify");
-            content.addView(verify, new LinearLayout.LayoutParams(-1, dp(current, 48)));
-            AlertDialog dialog = new AlertDialog.Builder(current).setView(content).create();
-            verify.setOnClickListener(v -> {
-                dialog.dismiss();
-                showChallenge(current);
-            });
-            confirmation = dialog;
-            dialog.setOnDismissListener(d -> { if (confirmation == dialog) confirmation = null; });
-            dialog.show();
-            styleWindow(current, dialog, false);
+            showChallenge(current);
         });
     }
 
@@ -218,7 +194,7 @@ public final class MornyeVerification {
             web.destroy();
         });
         dialog.show();
-        styleWindow(current, dialog, true);
+        styleWindow(current, dialog);
         web.loadUrl(url);
     }
 
@@ -252,14 +228,13 @@ public final class MornyeVerification {
         return view;
     }
 
-    private static void styleWindow(Activity current, AlertDialog dialog, boolean tall) {
+    private static void styleWindow(Activity current, AlertDialog dialog) {
         Window window = dialog.getWindow();
         if (window == null) return;
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         int screenWidth = current.getResources().getDisplayMetrics().widthPixels;
         int width = Math.min((int) (screenWidth * 0.90f), dp(current, 520));
-        int height = tall ? (int) (current.getResources().getDisplayMetrics().heightPixels * 0.8f)
-                : ViewGroup.LayoutParams.WRAP_CONTENT;
+        int height = (int) (current.getResources().getDisplayMetrics().heightPixels * 0.8f);
         window.setLayout(width, height);
         window.setDimAmount(0.74f);
     }
@@ -275,7 +250,6 @@ public final class MornyeVerification {
     }
 
     private static void closeDialogs() {
-        if (confirmation != null) confirmation.dismiss();
         if (challengeDialog != null) challengeDialog.dismiss();
     }
 

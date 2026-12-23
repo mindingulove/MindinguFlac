@@ -176,7 +176,7 @@ def start():
         if _thread is not None and _thread.is_alive() and _server.started:
             return _base_url
         configure()
-        if _verification_window is not None and sys.platform == "darwin":
+        if _verification_window is not None and sys.platform in ("darwin", "win32"):
             import mornye_verification
             mornye_verification.install(_verification_window)
         import uvicorn

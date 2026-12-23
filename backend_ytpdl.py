@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import os
 import re
@@ -129,6 +130,20 @@ def _add_youtube_cookie_file(opts: dict) -> bool:
     return True
 
 
+@contextmanager
+def isolated_youtube_options(opts: dict):
+    """yt-dlp writes cookies on exit, even for preview-only requests."""
+    source = opts.get("cookiefile")
+    if not source:
+        yield opts
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="youtube-preview-") as directory:
+        copy = Path(directory) / "cookies.txt"
+        shutil.copyfile(source, copy)
+        yield {**opts, "cookiefile": str(copy)}
+
+
 def _has_youtube_auth_opts(opts: dict) -> bool:
     return bool(opts.get("cookiefile") or opts.get("cookiesfrombrowser"))
 
@@ -146,7 +161,8 @@ def _has_youtube_auth_cookie(cookiejar) -> bool:
         return any(
             str(getattr(cookie, "name", "")) in _YOUTUBE_AUTH_COOKIE_NAMES
             and str(getattr(cookie, "domain", "")).lstrip(".").endswith(("youtube.com", "google.com"))
-            and not bool(getattr(cookie, "is_expired", lambda: False)())
+            # yt-dlp serializes session cookies with a zero expiry.
+            and (getattr(cookie, "expires", None) == 0 or not cookie.is_expired())
             for cookie in cookiejar
         )
     except Exception:
@@ -1673,9 +1689,9 @@ def _extract_youtube_search_info(yt_dlp, target_url: str, ydl_opts: dict) -> dic
 
 def _youtube_ai_race_timeout() -> float:
     try:
-        return max(0.0, min(30.0, float(os.environ.get("MINDINGUFLAC_YOUTUBE_AI_RACE_TIMEOUT", "15"))))
+        return max(0.0, min(30.0, float(os.environ.get("MINDINGUFLAC_YOUTUBE_AI_RACE_TIMEOUT", "2"))))
     except Exception:
-        return 15.0
+        return 2.0
 
 
 def _ranked_youtube_matches_with_ai(
@@ -1848,11 +1864,14 @@ class _YoutubeMusicSearch:
         finally:
             self._done.set()
 
-    def take(self) -> list[dict]:
+    def take(self, *, have_results=False) -> list[dict]:
         if self._taken:
             return []
+        # If regular search has candidates, let a slow catalog lookup join
+        # the next fallback search instead of holding up this download.
+        if not self._done.wait(0.5 if have_results else _YTMUSIC_WAIT_SECONDS):
+            return []
         self._taken = True
-        self._done.wait(_YTMUSIC_WAIT_SECONDS)
         return list(self._entries)
 
 
@@ -2053,7 +2072,7 @@ def run(output_dir: Path, job: dict, manager) -> None:
                             search_error, search_info = exc, None
                         if channel_id and isinstance(search_info, dict):
                             search_info = _filter_youtube_entries_by_channel(search_info, channel_id)
-                        music_entries = ytmusic_search.take()
+                        music_entries = ytmusic_search.take(have_results=bool((search_info or {}).get("entries")))
                         if music_entries:
                             manager._append_cache_event(
                                 job, "trying", f"YouTube Music found {len(music_entries)} catalog song(s) for this track"
@@ -2191,7 +2210,7 @@ def run(output_dir: Path, job: dict, manager) -> None:
                                 if result_code == 0 or has_file:
                                     return download_url
                             except Exception as retry_exc:
-                                _remember_auth_failure(retry_exc)
+                                # Anonymous retries cannot tell us whether the saved login expired.
                                 exc_str = f"{exc_str}; no-cookie retry: {retry_exc}"
                         # A throttled session gets "Video unavailable. This content isn't
                         # available, try again later" for *every* video, so cycling through

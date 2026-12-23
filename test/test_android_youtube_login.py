@@ -30,6 +30,24 @@ class SaveTests(unittest.TestCase):
             self.assertTrue((Path(tmp) / "youtube-webview-session.json").is_file())
             self.assertEqual(backend_ytpdl._youtube_cookie_file(), str(Path(tmp) / "youtube-webview-cookies.txt"))
 
+    def test_session_survives_preview_writes_and_explicit_logout_wins(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("config.app_data_dir", return_value=Path(tmp)), \
+                patch.dict(os.environ, {"MINDINGUFLAC_YOUTUBE_COOKIES": "", "YTDLP_COOKIES": ""}):
+            self.assertTrue(youtube_login.save("SAPISID=example", ""))
+            opts = {}
+            self.assertTrue(backend_ytpdl._add_youtube_cookie_file(opts))
+            with backend_ytpdl.isolated_youtube_options(opts) as isolated:
+                copy = Path(isolated["cookiefile"])
+                copy.write_text("# Netscape HTTP Cookie File\n")
+            self.assertFalse(copy.exists())
+            self.assertTrue(backend_ytpdl.youtube_login_available(browser_discovery=False))
+            # Older yt-dlp previews saved session cookies with expiry 0.
+            original = Path(opts["cookiefile"])
+            original.write_text(original.read_text().replace("\t\tSAPISID", "\t0\tSAPISID"))
+            self.assertTrue(backend_ytpdl.youtube_login_available(browser_discovery=False))
+            backend_ytpdl.clear_saved_youtube_session()
+            self.assertFalse(backend_ytpdl.youtube_login_available(browser_discovery=False))
+
     def test_signed_out_cookies_are_not_saved(self):
         with tempfile.TemporaryDirectory() as tmp, patch("config.app_data_dir", return_value=Path(tmp)):
             self.assertFalse(youtube_login.save("PREF=f6=40; VISITOR_INFO1_LIVE=v", ""))

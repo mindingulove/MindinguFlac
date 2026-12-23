@@ -205,11 +205,10 @@ window.MindinguflacRemote = (() => {
   }
   const remoteVideoReady=()=>!!remoteVideoId && state.videoFetch.status==='ready' && !!state.videoFetch.path &&
     state.videoFetch.youtube_id===remoteVideoId;
-  // Download in the background the clip the receiver matched, as soon as it
-  // has one, so switching to video is instant and the receiver offset applies.
+  // Only download the matched clip while the controller wants video.
   function ensureRemoteVideo(track) {
     const video=route?.snapshot?.video;
-    if (!track || !video?.youtube_id || video.status!=='ready' || remoteVideoId===video.youtube_id) return;
+    if (!state.videoMode || !track || !video?.youtube_id || video.status!=='ready' || remoteVideoId===video.youtube_id) return;
     remoteVideoId=video.youtube_id;state.sideVideoTrackKey=trackKey(track);
     fetchRemoteClip(track,video.youtube_id).catch(() => {});
   }
@@ -264,7 +263,8 @@ window.MindinguflacRemote = (() => {
     const button=$('sideVideoSwitch'), refresh=$('sideVideoRefresh');
     if (!button) return;
     const ready=remoteVideoReady();
-    button.hidden=!(route?.snapshot?.video?.youtube_id || state.videoMode);
+    button.hidden=!state.currentTrack;
+    button.disabled=false;
     button.classList.toggle('active',!!state.videoMode && ready);
     const failed=state.videoFetch.status==='error' && state.videoFetch.youtube_id===remoteVideoId;
     const html=!state.videoMode ? '<i class="bi bi-play-btn"></i><span>Switch to video</span>'

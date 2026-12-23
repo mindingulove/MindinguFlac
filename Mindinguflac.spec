@@ -265,8 +265,8 @@ app = BUNDLE(
     bundle_identifier='com.mindinguflac.app',
     info_plist={
         'CFBundleURLTypes': [{'CFBundleURLName': 'Mindinguflac friend invitation', 'CFBundleURLSchemes': ['mindinguflac']}],
-        'CFBundleShortVersionString': '1.5',
-        'CFBundleVersion': '1.5',
+        'CFBundleShortVersionString': '1.5.1',
+        'CFBundleVersion': '1.5.1',
         'NSHumanReadableCopyright': 'Copyright © 2026 Mindingulove. All rights reserved.',
         'NSBluetoothAlwaysUsageDescription': 'Mindinguflac needs Bluetooth access to discover and connect audio devices.',
         'NSBluetoothPeripheralUsageDescription': 'Mindinguflac needs Bluetooth access to discover and connect audio devices.',

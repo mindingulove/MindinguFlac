@@ -1,4 +1,4 @@
-"""Manual Mornye verification in a macOS app-owned WebKit window."""
+"""Manual Mornye verification in an app-owned desktop window."""
 from __future__ import annotations
 
 import sys
@@ -33,9 +33,6 @@ def make_solver(main_window):
         if parsed.scheme != 'https' or not parsed.hostname:
             raise ValueError('Invalid Mornye verification URL')
         import webview
-        from PyObjCTools import AppHelper
-        from webview.platforms import cocoa
-
         closed, ready = threading.Event(), threading.Event()
         result = {'error': None}
         window = webview.create_window('Mornye verification — Mindinguflac',
@@ -46,28 +43,61 @@ def make_solver(main_window):
             raise RuntimeError('Could not open the Mornye verification window')
 
         window.events.closed += closed.set
-        def install():
+
+        def install_capture():
             try:
-                instance = cocoa.BrowserView.instances[window.uid]
-                script = cocoa.WebKit.WKUserScript.alloc().initWithSource_injectionTime_forMainFrameOnly_(
-                    _CAPTURE, cocoa.WebKit.WKUserScriptInjectionTimeAtDocumentStart, True)
-                instance.webview.configuration().userContentController().addUserScript_(script)
-                window.load_url(siteurl)
+                if sys.platform == 'darwin':
+                    from webview.platforms import cocoa
+                    instance = cocoa.BrowserView.instances[window.uid]
+                    script = cocoa.WebKit.WKUserScript.alloc().initWithSource_injectionTime_forMainFrameOnly_(
+                        _CAPTURE, cocoa.WebKit.WKUserScriptInjectionTimeAtDocumentStart, True)
+                    instance.webview.configuration().userContentController().addUserScript_(script)
+                else:
+                    from webview.platforms.winforms import BrowserView
+                    core = BrowserView.instances[window.uid].browser.webview.CoreWebView2
+                    result['script'] = core.AddScriptToExecuteOnDocumentCreatedAsync(
+                        'if (window === window.top) {' + _CAPTURE + '}')
             except Exception as exc:
                 result['error'] = exc
             finally:
                 ready.set()
-        AppHelper.callAfter(install)
+
+        def raise_if_player_active():
+            if not closed.is_set() and webview.active_window() is main_window:
+                window.restore()
+                window.show()
+
         deadline = time.monotonic() + max(1, int(timeout))
         try:
-            if not ready.wait(min(15, max(1, int(timeout)))):
+            # Wait for the placeholder so the native browser exists before
+            # registering the document-start script, including on WebView2.
+            if not window.events.loaded.wait(min(15, max(1, int(timeout)))):
+                raise TimeoutError('Verification browser did not initialize')
+            if sys.platform == 'darwin':
+                from PyObjCTools import AppHelper
+                dispatch = AppHelper.callAfter
+            else:
+                from System import Action
+                from webview.platforms.winforms import BrowserView
+                form = BrowserView.instances[window.uid]
+                def dispatch(callback):
+                    form.BeginInvoke(Action(callback))
+
+            dispatch(install_capture)
+            if not ready.wait(max(0, deadline - time.monotonic())):
                 raise TimeoutError('Verification window did not open')
             if result['error']:
                 raise RuntimeError('Could not initialize the verification window') from result['error']
+            if 'script' in result and not result['script'].Wait(max(0, int((deadline - time.monotonic()) * 1000))):
+                raise TimeoutError('Verification script did not initialize')
+            window.load_url(siteurl)
             while time.monotonic() < deadline and not closed.is_set():
                 if cancel_event and cancel_event.is_set():
                     raise RuntimeError('Verification cancelled')
                 try:
+                    # Bring back a pending challenge when the player regains
+                    # focus. Leave other foreground applications alone.
+                    dispatch(raise_if_player_active)
                     current = urlparse(window.get_current_url() or '')
                     if current.scheme == 'https' and current.hostname == parsed.hostname:
                         grant = window.evaluate_js("window.__mindinguVerificationGrant || ''")
@@ -91,8 +121,8 @@ def make_solver(main_window):
 
 
 def install(main_window):
-    """Install only on macOS after Mornye's utilities extension is configured."""
-    if sys.platform != 'darwin':
+    """Install on macOS and Windows after Mornye's utilities extension is configured."""
+    if sys.platform not in ('darwin', 'win32'):
         return False
     from mornye.extensions.utilities import load_module
     solver = load_module('solver')

@@ -22,6 +22,17 @@ def tearDownModule():
 
 
 class TestBackendYtpDl(unittest.TestCase):
+    def test_slow_catalog_can_join_a_later_search(self):
+        search = backend_ytpdl._YoutubeMusicSearch({}, enabled=True)
+        search._done.wait(1)
+        search._done = MagicMock()
+        search._done.wait.side_effect = [False, True]
+        self.assertEqual(search.take(have_results=True), [])
+        search._done.wait.assert_called_once_with(0.5)
+        search._entries = [{"id": "song"}]
+        self.assertEqual(search.take(), [{"id": "song"}])
+        self.assertEqual(search.take(), [])
+
     def test_missing_youtube_cookies_marks_job_for_login_notification(self):
         job = {"id": "job-id"}
         manager = MagicMock()

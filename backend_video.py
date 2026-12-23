@@ -136,7 +136,7 @@ def _download_youtube_clip(url: str, start_offset: int, output_path: Path, log_c
         log_cb(f"{preview.get('reason') or 'Video preview unclear'} — checking the downloaded video instead")
     try:
         import yt_dlp
-        from backend_ytpdl import _ffmpeg_location, _youtube_metadata_opts, _add_youtube_cookie_file, _youtube_session_signed_out, _youtube_js_runtime_opts
+        from backend_ytpdl import _ffmpeg_location, _youtube_metadata_opts, _add_youtube_cookie_file, isolated_youtube_options, _youtube_session_signed_out, _youtube_js_runtime_opts
     except Exception:
         return False
 
@@ -193,7 +193,7 @@ def _download_youtube_clip(url: str, start_offset: int, output_path: Path, log_c
     for attempt in attempts:
         try:
             tmp.unlink(missing_ok=True)
-            with yt_dlp.YoutubeDL(attempt) as ydl:
+            with isolated_youtube_options(attempt) as isolated, yt_dlp.YoutubeDL(isolated) as ydl:
                 ydl.download([url])
             if tmp.exists() and tmp.stat().st_size > 65536:
                 tmp.replace(output_path)

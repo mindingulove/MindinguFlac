@@ -3819,7 +3819,6 @@ async function playFromLibraryPath(filePath, track, requestId, jobId, statusText
   seekAfterMetadata(audio, startAt);
   syncPlayPauseButton();
   tryStartAudio(audio, track, requestId, jobId);
-  if (track && !canSwitchToLocalVideo(track)) fetchVideoForTrack(track).catch(() => {});
   // Restart side-video from the beginning so it stays in sync with the audio.
   const _sv = $("sideVideoPlayer");
   if (_sv && _sv.tagName === "VIDEO" && state.videoMode) { _sv.currentTime = 0; _sv.play().catch(() => {}); }
@@ -4246,7 +4245,6 @@ function setPlayerStatus(msg, track, job = null) {
     $("playerArtist").innerHTML = artistLinkHtml(track);
     updateDetailsPanel(track, job);
     updateMediaSession(track);
-    if (!canSwitchToLocalVideo(track)) fetchVideoForTrack(track).catch(() => {});
     prefetchLyricsForTrack(track);
     if (state.lyrics.open && state.lyrics.trackKey !== trackKey(track)) {
       loadLyricsForTrack(track, { force: true }).catch(() => {});
@@ -4305,12 +4303,7 @@ function canSwitchToLocalVideo(track = state.currentTrack) {
 }
 
 function canSwitchToVideo(track = state.currentTrack) {
-  if (!track || (!track.title && !track.artist)) return false;
-  return canSwitchToLocalVideo(track) ||
-    state.videoFetch.status === "ready" ||
-    state.videoFetch.status === "downloading" ||
-    state.videoFetch.status === "error" ||
-    state.videoFetch.status === "not_found";
+  return !!(track?.title || track?.artist);
 }
 
 function localMediaStreamUrl(filePath) {
@@ -4623,7 +4616,6 @@ function switchSideVideoMode(enabled) {
 function updateDetailsPanel(track, job = null) {
   if (state.videoMode) state.sideVideoTrackKey = trackKey(track);
   renderSideCover(track);
-  if (!canSwitchToLocalVideo(track)) fetchVideoForTrack(track).catch(() => {});
   $("sideTitle").innerHTML = albumLinkHtml(track, track.title || "No track selected");
   const qualityLabel = qualityLabelForTrack(track, job);
   const qualityHtml = qualityLabel ? `<span class="quality-pill">${qualityLabel}</span>` : "";
@@ -6898,6 +6890,12 @@ async function prefetchOneTrack(next, orderKey) {
 }
 
 function maybePrefetchUpcomingTracks(position) {
+  // Carry video mode across tracks only once audio has started. Explicit
+  // video requests still run immediately through switchSideVideoMode.
+  if (position >= 1 && !state.manualPauseRequested && state.videoMode && state.currentTrack &&
+      !state.videoFetch.status && state.videoFetch.trackKey === trackKey(state.currentTrack)) {
+    fetchVideoForTrack(state.currentTrack).catch(() => {});
+  }
   if (isMonochromeDirectStreamUrl(state.currentStreamUrl) ||
       (state.nativeAudio.active && isMonochromeDirectStreamUrl(state.nativeAudio.stream_url))) return;
   if (position < 2 || state.manualPauseRequested || state.prefetchedForRequestId === state.playbackRequestId) return;
@@ -6961,32 +6959,10 @@ function _triggerVideoFetchForTrack(track) {
 }
 
 function prefetchNextVideos() {
-  if (!state.settings?.cache_videos) return;
-  // Walk the entire queue in batches of 2 staggered by 500 ms so we don't
-  // slam the backend with dozens of simultaneous torrent/YouTube searches.
-  if (!state.queue.length) return;
-  const idx = getQueueIndex();
-  const start = idx >= 0 ? idx + 1 : 0;
-  const remaining = [];
-  const seen = new Set([state.currentTrack ? trackKey(state.currentTrack) : ""]);
-  for (let i = 0; i < state.queue.length; i++) {
-    const track = state.queue[(start + i) % state.queue.length];
-    const key = trackKey(track);
-    if (!playableQueueItem(track) || seen.has(key)) continue;
-    seen.add(key);
-    remaining.push(track);
-  }
-  if (!remaining.length) return;
-  // Fire first batch immediately, then stagger subsequent batches 10 s apart
-  const BATCH = 2;
-  remaining.forEach((track, i) => {
-    const delay = Math.floor(i / BATCH) * 10000;
-    if (delay === 0) {
-      _triggerVideoFetchForTrack(track);
-    } else {
-      setTimeout(() => _triggerVideoFetchForTrack(track), delay);
-    }
-  });
+  if (!state.videoMode || !state.settings?.cache_videos || state.isRepeat ||
+      state.videoFetch.status !== "ready") return;
+  const next = upcomingPrefetchTracks(1)[0];
+  if (next) _triggerVideoFetchForTrack(next);
 }
 
 async function recoverLibraryDownload(payload, requestId, options = {}) {

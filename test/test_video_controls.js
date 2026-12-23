@@ -36,3 +36,32 @@ assert.match(button.innerHTML,/No video available/);assert.ok(button.disabled);a
 context.state.videoFetch.status='error'; context.renderSideVideoButton();
 assert.match(button.innerHTML,/Retry video/);assert.ok(!button.disabled,'a failed preview can be retried');
 console.log('Video controls hide after inactivity; static artwork shows No video available; preview errors stay retryable');
+
+const requested = [];
+Object.assign(context, {
+  trackKey: track => track.title, isMonochromeDirectStreamUrl: () => false,
+  fetchVideoForTrack: async track => requested.push(track.title),
+  prefetchNextTracks: async () => {}, renderSideCover: () => {},
+  upcomingPrefetchTracks: () => [{title:'Next'}, {title:'Later'}],
+  _triggerVideoFetchForTrack: track => requested.push(track.title),
+});
+Object.assign(context.state, {
+  nativeAudio:{active:false}, settings:{cache_videos:true},
+  videoFetch:{trackKey:'Song',status:''}, playbackRequestId:1
+});
+for (const name of ['canSwitchToVideo','switchSideVideoMode','maybePrefetchUpcomingTracks','prefetchNextVideos'])
+  vm.runInContext(grab(name),context);
+assert.ok(context.canSwitchToVideo(), 'video button available before any fetch');
+context.maybePrefetchUpcomingTracks(3);
+assert.deepEqual(requested, [], 'audio playback never queues clips, even with cache enabled');
+context.state.videoMode=true;
+context.maybePrefetchUpcomingTracks(0);
+assert.deepEqual(requested, [], 'carry-over video waits for audio');
+context.maybePrefetchUpcomingTracks(1);
+assert.deepEqual(requested, ['Song']);
+context.state.videoFetch.status='ready';
+context.prefetchNextVideos();
+assert.deepEqual(requested, ['Song','Next']);
+context.state.videoFetch.status='';
+context.switchSideVideoMode(true);
+assert.deepEqual(requested, ['Song','Next','Song'], 'explicit video request starts immediately');

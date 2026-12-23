@@ -162,13 +162,13 @@ def preview_youtube(url: str, start_offset: float = 0, log=None) -> dict:
         log("Checking video motion from preview images…")
     try:
         import yt_dlp
-        from backend_ytpdl import _youtube_metadata_opts, _youtube_js_runtime_opts, _add_youtube_cookie_file
+        from backend_ytpdl import _youtube_metadata_opts, _youtube_js_runtime_opts, _add_youtube_cookie_file, isolated_youtube_options
         opts = _youtube_metadata_opts(skip_download=True)
         opts.update(_youtube_js_runtime_opts())
         opts.update(quiet=True, no_warnings=True, noplaylist=True, socket_timeout=10,
                     retries=1, ignore_no_formats_error=True)
         _add_youtube_cookie_file(opts)
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with isolated_youtube_options(opts) as isolated, yt_dlp.YoutubeDL(isolated) as ydl:
             info = ydl.extract_info(url, download=False) or {}
         result = storyboard_preview(info, start_offset)
     except Exception as exc:
