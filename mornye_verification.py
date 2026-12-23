@@ -67,6 +67,8 @@ def make_solver(main_window):
                 window.restore()
                 window.show()
 
+        from mornye_runtime import verification_pending
+        verification_pending.set()
         deadline = time.monotonic() + max(1, int(timeout))
         try:
             # Wait for the placeholder so the native browser exists before
@@ -108,6 +110,7 @@ def make_solver(main_window):
                 closed.wait(0.5)
             raise TimeoutError('Verification window closed or timed out')
         finally:
+            verification_pending.clear()
             if not closed.is_set():
                 try:
                     window.destroy()

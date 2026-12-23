@@ -106,7 +106,7 @@ android {
         applicationId = "com.mindinguflac.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 54
+        versionCode = 55
         versionName = "1.5.1"
 
         externalNativeBuild {

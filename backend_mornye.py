@@ -5,7 +5,9 @@ import os
 import time
 from pathlib import Path
 
-from mornye_runtime import request
+from requests.exceptions import Timeout
+
+from mornye_runtime import request, verification_pending
 
 
 class MornyeRateLimited(RuntimeError):
@@ -64,19 +66,42 @@ def run(url: str, output_dir: Path, job: dict, manager):
     remote_id = str(result["id"])
     with manager._lock:
         job["mornye_job_id"] = remote_id
-    manager._append_cache_event(job, "provider", "Mornye provider job queued")
+    _watch_download(remote_id, job, manager)
+
+
+def _watch_download(remote_id: str, job: dict, manager) -> None:
+    path = f"/downloads/{remote_id}"
+    last_progress = time.monotonic()
+    last_report = last_progress
+    last_phase = ""
+    last_bytes = completed = 0
+    streaming = job.get("mode", "stream") == "stream"
+    verification_start = None
+
+    def cancel():
+        # A stalled loopback API must not hold up the playback fallback.
+        try:
+            request("POST", path + "/cancel", payload={}, timeout=5)
+        except Exception:
+            manager._append_cache_event(job, "provider", "Mornye did not confirm cancellation")
+
     while True:
         if job["id"] in manager._cancel_flags:
-            request("POST", f"/downloads/{remote_id}/cancel", payload={})
+            cancel()
             return
         try:
             _raise_if_rate_limited()
         except MornyeRateLimited:
-            request("POST", f"/downloads/{remote_id}/cancel", payload={})
+            cancel()
             raise
-        result = request("GET", f"/downloads/{remote_id}")
-        status = result.get("status")
+        try:
+            result = request("GET", path, timeout=5)
+        except Timeout:
+            # The embedded server can be busy while a provider opens a check.
+            result = {"status": "unresponsive"}
+        status = str(result.get("status") or "running").lower()
         if status == "done":
+            manager._append_cache_event(job, "provider", "Mornye completed the download")
             return
         if status in {"failed", "cancelled"}:
             error = result.get("error") or f"Mornye download {status}"
@@ -84,13 +109,53 @@ def run(url: str, output_dir: Path, job: dict, manager):
                 error = ("Provider verification did not complete, so the download was refused. "
                          "Play the song again to retry the check.")
             raise RuntimeError(error)
+
         payload = result.get("payload") or {}
         total = int(payload.get("items") or 0)
-        completed = int(payload.get("completed_items") or 0)
+        count = int(payload.get("completed_items") or 0)
+        now = time.monotonic()
+        size = int(job.get("_last_active_bytes") or job.get("downloaded_bytes") or 0)
+        if size > last_bytes or count > completed:
+            last_bytes, completed = max(size, last_bytes), max(count, completed)
+            last_progress = now
+
+        if verification_pending.is_set():
+            if verification_start is None:
+                verification_start = now
+            phase = "Waiting for provider verification"
+            limit = 180
+            idle = now - verification_start
+        else:
+            if verification_start is not None:
+                last_progress, verification_start = now, None
+            idle = now - last_progress
+            limit = 300 if last_bytes or not streaming else 45
+            if status == "queued":
+                phase = "Waiting in provider queue"
+                if streaming and not last_bytes:
+                    limit = 15
+            elif status == "unresponsive":
+                phase = "Waiting for local service"
+            elif status == "paused":
+                phase = "Provider paused"
+            elif last_bytes:
+                phase = "Downloading audio"
+            else:
+                phase = "Waiting for provider audio"
+
+        if idle >= limit:
+            cancel()
+            raise RuntimeError(f"Mornye stalled for {int(idle)}s: {phase.lower()}")
+        message = f"Mornye: {phase}"
+        if idle >= 5:
+            message += f" ({int(idle)}s without progress)"
         with manager._lock:
-            job["last_status"] = f"Mornye: {status or 'running'}"
+            job["last_status"] = message
             if total:
-                job["progress"] = max(float(job.get("progress") or 0), min(95, completed / total * 100))
+                job["progress"] = max(float(job.get("progress") or 0), min(95, count / total * 100))
+        if phase != last_phase or now - last_report >= 10:
+            manager._append_cache_event(job, "provider", message)
+            last_phase, last_report = phase, now
         time.sleep(0.5)
 
 

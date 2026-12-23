@@ -49,16 +49,18 @@ Object.assign(context.state, {
   nativeAudio:{active:false}, settings:{cache_videos:true},
   videoFetch:{trackKey:'Song',status:''}, playbackRequestId:1
 });
-for (const name of ['canSwitchToVideo','switchSideVideoMode','maybePrefetchUpcomingTracks','prefetchNextVideos'])
+for (const name of ['canSwitchToVideo','switchSideVideoMode','maybePrefetchUpcomingTracks','prefetchNextVideos','preloadCurrentVideo'])
   vm.runInContext(grab(name),context);
 assert.ok(context.canSwitchToVideo(), 'video button available before any fetch');
+context.preloadCurrentVideo(context.state.currentTrack,0);
+assert.deepEqual(requested, [], 'stale selection cannot preload');
+context.preloadCurrentVideo(context.state.currentTrack,1);
+assert.deepEqual(requested, ['Song'], 'current clip starts alongside audio, even in audio mode');
+context.state.videoFetch.status='downloading';
+context.preloadCurrentVideo(context.state.currentTrack,1);
 context.maybePrefetchUpcomingTracks(3);
-assert.deepEqual(requested, [], 'audio playback never queues clips, even with cache enabled');
+assert.deepEqual(requested, ['Song'], 'no duplicate clip or queue-wide download');
 context.state.videoMode=true;
-context.maybePrefetchUpcomingTracks(0);
-assert.deepEqual(requested, [], 'carry-over video waits for audio');
-context.maybePrefetchUpcomingTracks(1);
-assert.deepEqual(requested, ['Song']);
 context.state.videoFetch.status='ready';
 context.prefetchNextVideos();
 assert.deepEqual(requested, ['Song','Next']);

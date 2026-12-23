@@ -26,6 +26,8 @@ _token = ""
 _session = requests.Session()
 _session.trust_env = False  # Loopback must not use a user's external proxy.
 _verification_window = None
+# The signed-session gateway serializes manual verification across providers.
+verification_pending = threading.Event()
 
 
 def set_verification_window(window):

@@ -3779,8 +3779,9 @@ async function playFromLibraryPath(filePath, track, requestId, jobId, statusText
   if (state.videoMode && isVideoLibraryPath(filePath)) {
     renderSideCover(track || state.currentTrack);
   }
-  // The audio file is known now; match the side video against it.
-  if (state.videoMode) refreshVideoSync().catch(() => {});
+  // Defer media work until the player has dispatched the local audio.
+  queueMicrotask(() => preloadCurrentVideo(track || state.currentTrack, requestId));
+  if (state.videoMode || state.videoFetch.status === "ready") refreshVideoSync().catch(() => {});
   state.pendingNativeStartAt = 0;
   const streamUrl = `${API_BASE}/api/library/stream?path=${encodeURIComponent(filePath)}&t=${Date.now()}&audio=1`;
   state.currentStreamUrl = streamUrl;
@@ -4262,6 +4263,7 @@ function playerStatusForJob(job, fallback = "Loading...") {
     last === "Starting..." ||
     /searching|probing|top candidates|no matching torrents|first pass|artist inventory|clicked album|track fallback|musicbrainz/i.test(last)
   );
+  if (/^Mornye: /.test(last) && !hasActiveAudio) return last;
   if (isTorrentSearch) return "Searching...";
   if (/^Streaming:/i.test(last)) return "Buffering...";
   return fallback;
@@ -4311,14 +4313,23 @@ function localMediaStreamUrl(filePath) {
 }
 
 
-async function fetchVideoForTrack(track, { force = false } = {}) {
+// Start only after dispatching audio. A slow preview or a missing video
+// must never delay playback, reset the cover or interrupt listening.
+function preloadCurrentVideo(track, requestId) {
+  if (!track || requestId !== state.playbackRequestId || !state.currentTrack ||
+      trackKey(track) !== trackKey(state.currentTrack)) return;
+  if (state.videoFetch.trackKey === trackKey(track) && state.videoFetch.status) return;
+  fetchVideoForTrack(track, {background: true}).catch(() => {});
+}
+
+async function fetchVideoForTrack(track, { force = false, background = false } = {}) {
   const localVideo = track && state.currentTrack && trackKey(track) === trackKey(state.currentTrack)
     && isVideoLibraryPath(state.currentLibraryPath || "") ? state.currentLibraryPath : "";
   const key = trackKey(track || {});
   if (!track) return state.videoFetch;
   if (!force && state.videoFetch.trackKey === key) {
     const s = state.videoFetch.status;
-      if (s === "ready" || s === "not_found" || s === "downloading") return state.videoFetch;
+    if (s === "ready" || s === "not_found" || s === "downloading") return state.videoFetch;
   }
   state.videoFetch = { trackKey: key, status: "downloading", path: "" };
   renderSideVideoButton();
@@ -4343,6 +4354,7 @@ async function fetchVideoForTrack(track, { force = false } = {}) {
       state.videoFetch = { trackKey: key, status: data.status || "not_found", path: data.path || "",
         youtube_id: data.youtube_id || track.youtube_id || "", clip_duration: Number(data.clip_duration || 0),
         motion_verified: data.motion_verified === true, stage: data.stage || "" };
+      const requested = !background || (state.videoMode && state.sideVideoTrackKey === key);
       if (state.videoFetch.status === "not_found" && state.videoMode && state.sideVideoTrackKey === key) {
         state.videoMode = false;
         state.sideVideoTrackKey = "";
@@ -4350,15 +4362,17 @@ async function fetchVideoForTrack(track, { force = false } = {}) {
       }
       renderSideVideoButton();
       if (data.status === "ready" || data.status === "not_found" || data.status === "error") {
-        if (data.status === "error") {
+        if (requested && data.status === "error") {
           state.videoMode = false;
           state.sideVideoTrackKey = "";
           renderSideCover(track);
           showToast(data.error || "Video download failed. Try again.", 6000);
         }
-        if (data.status === "not_found") showToast("No video available for this track");
+        if (requested && data.status === "not_found") showToast("No video available for this track");
         if (state.videoMode && state.sideVideoTrackKey === key && data.status === "ready") {
           renderSideCover(track);
+        } else if (data.status === "ready" && (state.currentLibraryPath || state.currentStreamUrl)) {
+          refreshVideoSync().catch(() => {});
         }
         return state.videoFetch;
       }
@@ -4374,7 +4388,7 @@ async function fetchVideoForTrack(track, { force = false } = {}) {
       renderSideCover(track);
     }
     renderSideVideoButton();
-    showToast("Video preview timed out. Try again.");
+    if (!background) showToast("Video preview timed out. Try again.");
   }
   return state.videoFetch;
 }
@@ -6182,7 +6196,7 @@ function videoSyncKey(track, videoPath) {
 async function refreshVideoSync() {
   const track = state.currentTrack;
   const videoPath = currentSideVideoPath();
-  if (!(state.videoMode || remoteReceiverWants("video")) || !track || !videoPath) {
+  if (!track || !videoPath || state.videoFetch.trackKey !== trackKey(track)) {
     renderVideoSyncControls();
     return;
   }
@@ -6890,12 +6904,6 @@ async function prefetchOneTrack(next, orderKey) {
 }
 
 function maybePrefetchUpcomingTracks(position) {
-  // Carry video mode across tracks only once audio has started. Explicit
-  // video requests still run immediately through switchSideVideoMode.
-  if (position >= 1 && !state.manualPauseRequested && state.videoMode && state.currentTrack &&
-      !state.videoFetch.status && state.videoFetch.trackKey === trackKey(state.currentTrack)) {
-    fetchVideoForTrack(state.currentTrack).catch(() => {});
-  }
   if (isMonochromeDirectStreamUrl(state.currentStreamUrl) ||
       (state.nativeAudio.active && isMonochromeDirectStreamUrl(state.nativeAudio.stream_url))) return;
   if (position < 2 || state.manualPauseRequested || state.prefetchedForRequestId === state.playbackRequestId) return;
@@ -7244,6 +7252,9 @@ async function startServiceDownload(track, mode = "stream", requestId = state.pl
       }
     }
     watchServiceDownload(job.id, track, mode, requestId);
+    if (mode === "stream" && job.quality !== "video" && job.status !== "error") {
+      preloadCurrentVideo(state.currentTrack, requestId);
+    }
   } catch (error) {
     if (requestId !== state.playbackRequestId) return;
     state.audioBuffering = false;
@@ -7287,6 +7298,7 @@ function startMonochromeDirectPlayback(job, track, requestId) {
   state.directStreamNativeFallbackAttempted = false;
   state.currentLibraryPath = "";
   state.currentStreamUrl = job.resolved_url;
+  queueMicrotask(() => preloadCurrentVideo(track, requestId));
   state.currentPlayableReady = true;
   state.activeJobPhase = "";
   state.autoplayWanted = !state.manualPauseRequested;
@@ -7782,7 +7794,7 @@ async function renderSettings() {
   let engine = state.settings.download_engine || "ytp-dl";
   if (IS_ANDROID) {
     if ($("appUpdates") && window.MindinguflacAndroid?.openAppUpdates) {
-      $("appUpdates").classList.remove("hidden");
+      $("appUpdatesSection").classList.remove("hidden");
       $("appUpdates").onclick = () => window.MindinguflacAndroid.openAppUpdates();
     }
     const options = androidEngineOptions();

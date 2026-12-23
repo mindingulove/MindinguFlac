@@ -102,7 +102,9 @@ def solve_with_callback(sitekey: str, siteurl: str, timeout: int = 45, hold_open
     from java import jclass  # type: ignore
 
     verification = jclass("com.mindinguflac.android.MornyeVerification")
+    from mornye_runtime import verification_pending
     grant = ""
+    verification_pending.set()
     try:
         print("[Mornye] verification opened")
         if verification.request(_with_callback(siteurl), _callback_state(siteurl)):
@@ -113,6 +115,7 @@ def solve_with_callback(sitekey: str, siteurl: str, timeout: int = 45, hold_open
                 if grant:
                     break
     finally:
+        verification_pending.clear()
         verification.finish(bool(grant))
         print("[Mornye] verification grant received" if grant else "[Mornye] verification ended without a grant")
     return "", grant or None

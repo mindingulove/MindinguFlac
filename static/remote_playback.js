@@ -205,10 +205,10 @@ window.MindinguflacRemote = (() => {
   }
   const remoteVideoReady=()=>!!remoteVideoId && state.videoFetch.status==='ready' && !!state.videoFetch.path &&
     state.videoFetch.youtube_id===remoteVideoId;
-  // Only download the matched clip while the controller wants video.
+  // Preload the receiver’s matched clip without delaying remote playback.
   function ensureRemoteVideo(track) {
     const video=route?.snapshot?.video;
-    if (!state.videoMode || !track || !video?.youtube_id || video.status!=='ready' || remoteVideoId===video.youtube_id) return;
+    if (!track || !video?.youtube_id || video.status!=='ready' || remoteVideoId===video.youtube_id) return;
     remoteVideoId=video.youtube_id;state.sideVideoTrackKey=trackKey(track);
     fetchRemoteClip(track,video.youtube_id).catch(() => {});
   }

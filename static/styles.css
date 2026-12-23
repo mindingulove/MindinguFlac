@@ -2273,6 +2273,25 @@ dialog.pairing-dialog {
   width: 100%;
 }
 
+.update-settings-link {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  text-align: left;
+  line-height: 1.4;
+  color: var(--muted);
+  cursor: pointer;
+}
+.update-settings-link .bi-arrow-down-circle { font-size: 22px; color: var(--accent); }
+.update-settings-link:active { background: var(--surface-3); }
+.update-settings-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
 .settings-footer {
   margin-top: 24px;
   display: flex;
@@ -5477,6 +5496,8 @@ dialog::backdrop { background: rgba(0,0,0,0.74); }
   }
 
   .settings-panel { padding: 0; }
+  .is-android .settings-footer { flex-direction: column-reverse; gap: 16px; }
+  .is-android .settings-footer button.primary { width: 100%; }
   /* .settings-row is display:flex, so `grid-template-columns` alone did
      nothing and every settings row stayed side-by-side on a phone. The
      on-device ranking row has wide nowrap status pills, which then spilled

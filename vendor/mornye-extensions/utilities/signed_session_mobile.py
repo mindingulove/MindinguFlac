@@ -35,6 +35,15 @@ from .signed_session_errors import (
 # unlike the implementation module's filesystem location.
 logger = logging.getLogger("mornye.core.signed_session_mobile")
 
+# Expose the shared gateway cooldown to the playback host. Provider retries
+# otherwise hide a 429 from the REST job until every attempt has finished.
+_RATE_LIMITED_UNTIL: dict[str, float] = {}
+
+
+def rate_limited_seconds() -> float:
+    return max(0.0, max(_RATE_LIMITED_UNTIL.copy().values(), default=0.0) - time.time())
+
+
 #: After a refresh the gateway refused (or never answered), how long before
 #: the next request tries again. Without it, every signed request made after
 #: `refresh_after` repeats the same refused refresh — one extra round trip per
@@ -1482,7 +1491,10 @@ async def perform_signed_fetch(
                 elapsed,
             )
 
+        if ok:
+            _RATE_LIMITED_UNTIL.pop(client.namespace, None)
         if resp.status_code == 429:
+            _RATE_LIMITED_UNTIL[client.namespace] = time.time() + (wait or 300)
             logger.warning(
                 "[signed_session:%s] HTTP 429 for %s %s — %s",
                 client.namespace,

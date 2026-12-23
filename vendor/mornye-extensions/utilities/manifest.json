@@ -1,7 +1,7 @@
 {
   "name": "utilities",
   "displayName": "Mornye Utilities",
-  "version": "1.1.8",
+  "version": "1.1.8.post1",
   "description": "Built-in Spotify/Tidal metadata, browser solver and signed-session utilities.",
   "runtime": "python",
   "entryPoint": "utilities.py",

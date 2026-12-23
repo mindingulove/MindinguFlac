@@ -319,6 +319,18 @@
             <div id="pairedDeviceList" class="paired-device-list"></div>
           </div>
 
+          <section class="settings-section hidden" id="appUpdatesSection" aria-labelledby="appUpdatesTitle">
+            <h2 class="settings-section-title" id="appUpdatesTitle">App updates</h2>
+            <button type="button" id="appUpdates" class="update-settings-link">
+              <i class="bi bi-arrow-down-circle" aria-hidden="true"></i>
+              <span class="settings-info">
+                <strong>Automatic updates</strong>
+                <span>Check for updates and manage installation permissions.</span>
+              </span>
+              <i class="bi bi-chevron-right" aria-hidden="true"></i>
+            </button>
+          </section>
+
           <div class="settings-section">
             <h2 class="settings-section-title">Maintenance</h2>
             <div class="settings-row">
@@ -382,7 +394,6 @@
             <div style="font-size: 12px; color: var(--muted);">
               Mindingulove © 2026 | Version 1.5.1
             </div>
-            <button class="secondary hidden" type="button" id="appUpdates">App updates</button>
             <button class="primary" type="submit">Save settings</button>
           </div>
         </form>
