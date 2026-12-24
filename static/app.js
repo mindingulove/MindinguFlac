@@ -3534,7 +3534,7 @@ async function selectMusicItem(item, mode = "stream", contextList = null, playba
 
   // Cancel the active stream job immediately.
   if (state.activeJobId) {
-    api("/api/service/cancel", { method: "DELETE", body: JSON.stringify({ job_id: state.activeJobId }) }).catch(() => {});
+    api("/api/service/cancel", { method: "DELETE", body: JSON.stringify({ job_id: state.activeJobId, playback_only: true }) }).catch(() => {});
     state.activeJobId = null;
   }
   adoptPrefetchJobForTrack(item);
@@ -3622,31 +3622,6 @@ async function selectMusicItem(item, mode = "stream", contextList = null, playba
       state.currentSourceJobId = source.source_job_id || source.active_job_id || null;
       await playFromLibraryPath(source.path, item, requestId, source.active_job_id || null, source.source === "cache" ? "Playing from cache" : "Playing from library");
       return;
-    }
-  } catch (e) {}
-
-  try {
-    const { jobs } = await api("/api/service/downloads");
-    if (requestId !== state.playbackRequestId) return;
-    
-    const existing = jobs.find(j =>
-        j.mode === "stream" && (
-          (item.spotify_id && j.spotify_id === item.spotify_id) ||
-          (item.musicbrainz_recording_id && j.musicbrainz_recording_id === item.musicbrainz_recording_id) ||
-          (j.title === item.title && j.artist === item.artist)
-        )
-    );
-    
-    if (existing) {
-      if (existing.status === "running" || existing.status === "starting") {
-        state.activeJobId = existing.id;
-        // This may be a prefetch job we're now adopting as the active track.
-        // Promote it so the backend torrent prefetch gate stops throttling it;
-        // otherwise it could sit queued behind the prefetch limit and never play.
-        api("/api/service/promote", { method: "POST", body: JSON.stringify({ job_id: existing.id }) }).catch(() => {});
-        await startServiceDownload(item, mode, requestId, existing.id);
-        return;
-      }
     }
   } catch (e) {}
 
@@ -6841,7 +6816,7 @@ function cancelPrefetchJob(key, entry, reason = "stale") {
   console.log("[Prefetch] Cancelling", entry.jobId, reason);
   api("/api/service/cancel", {
     method: "DELETE",
-    body: JSON.stringify({ job_id: entry.jobId }),
+    body: JSON.stringify({ job_id: entry.jobId, playback_only: true }),
   }).catch(() => {});
   state.prefetchJobs.delete(key);
 }
@@ -6906,7 +6881,7 @@ async function prefetchOneTrack(next, orderKey) {
     }
     if (job && job.id) {
       if (currentQueueOrderKey() !== orderKey || !currentPrefetchWindowKeys().has(key)) {
-        api("/api/service/cancel", { method: "DELETE", body: JSON.stringify({ job_id: job.id }) }).catch(() => {});
+        api("/api/service/cancel", { method: "DELETE", body: JSON.stringify({ job_id: job.id, playback_only: true }) }).catch(() => {});
         return;
       }
       console.log("[Prefetch] Job started:", job.id, "for", next.title);
@@ -7198,6 +7173,7 @@ async function waitForLibraryToggle(track, jobId = "", button = null, options = 
       }
       if (job && job.status === "error") throw new Error(job.error || "Download failed");
       if (job && job.status === "finished") {
+        if (job.library_promote_error) throw new Error(job.library_promote_error);
         if (options.downloadOnly && status?.in_library && status.download_satisfied === false) {
           throw new Error("Saved audio does not meet the requested quality. Choose an available quality and retry.");
         }
@@ -7229,7 +7205,15 @@ async function startServiceDownload(track, mode = "stream", requestId = state.pl
       }
     }
     
-    if (requestId !== state.playbackRequestId) return;
+    if (requestId !== state.playbackRequestId) {
+      if (job?.id && mode === "stream" && (!state.currentTrack || trackKey(track) !== trackKey(state.currentTrack))) {
+        await api("/api/service/cancel", {method:"DELETE", body:JSON.stringify({job_id:job.id, playback_only:true})});
+      }
+      return;
+    }
+    if (job?.prefetch && !payload.prefetch) {
+      api("/api/service/promote", {method:"POST", body:JSON.stringify({job_id:job.id})}).catch(() => {});
+    }
     state.activeJobId = job.id;
     state.currentSourceJobId = job.id;
     
@@ -7362,7 +7346,8 @@ async function watchServiceDownload(jobId, track, mode = "stream", requestId = s
     await new Promise((resolve) => setTimeout(resolve, 1000));
     try {
       if (requestId !== state.playbackRequestId || state.activeJobId !== jobId) return;
-      const data = await api("/api/service/downloads");
+      const data = await api(`/api/service/downloads?job_id=${encodeURIComponent(jobId)}`);
+      if (requestId !== state.playbackRequestId || state.activeJobId !== jobId) return;
       const job = (data.jobs || []).find((item) => item.id === jobId);
       if (!job) return;
       state.lastActiveReadyBytes = Number(job.active_audio_ready_bytes || 0);
@@ -7381,6 +7366,7 @@ async function watchServiceDownload(jobId, track, mode = "stream", requestId = s
             method: "POST",
             body: JSON.stringify(serviceDownloadPayload(track, "stream")),
           }).catch(() => null);
+          if (requestId !== state.playbackRequestId) return;
           if (source && source.path) {
             await playFromLibraryPath(source.path, track, requestId, source.active_job_id || null, "Playing from cache");
             return;
@@ -7423,6 +7409,7 @@ async function watchServiceDownload(jobId, track, mode = "stream", requestId = s
                 : (audio && Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
               await playFromLibraryPath(job.library_path, track, requestId, jobId, "Playing from cache", resumeAt);
             } catch (error) {
+              if (requestId !== state.playbackRequestId) return;
               state.audioBuffering = false;
               setPlayerStatusIcon("error");
               setPlayerStatus(error.message || "Native audio failed", track);
@@ -7430,7 +7417,7 @@ async function watchServiceDownload(jobId, track, mode = "stream", requestId = s
             }
           }
         }
-        state.activeJobId = null;
+        if (requestId === state.playbackRequestId) state.activeJobId = null;
         return;
       }
       if (mode === "stream" && !state.currentPlayableReady && activeJobHasPlayableAudio(job) && canStreamActiveJobInBrowser(job)) {

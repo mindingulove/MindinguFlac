@@ -7,6 +7,7 @@ download worker waits for the network and runs it again.
 """
 from __future__ import annotations
 
+import os
 import socket
 import time
 
@@ -50,6 +51,19 @@ def is_network_error(message: object) -> bool:
 
 
 def online(timeout: float = 3.0) -> bool:
+    if os.environ.get("MINDINGUFLAC_ANDROID") == "1":
+        try:
+            from java import jclass
+            app = jclass("com.chaquo.python.Python").getPlatform().getApplication()
+            manager = app.getSystemService("connectivity")
+            network = manager.getActiveNetwork()
+            if network is None:
+                return False
+            caps = manager.getNetworkCapabilities(network)
+            if caps and caps.hasCapability(jclass("android.net.NetworkCapabilities").NET_CAPABILITY_VALIDATED):
+                return True
+        except Exception:
+            pass
     for host, port in _PROBE_HOSTS:
         try:
             with socket.create_connection((host, port), timeout=timeout):

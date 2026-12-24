@@ -1964,6 +1964,8 @@ def run(output_dir: Path, job: dict, manager) -> None:
         manager._append_cache_event(job, "trying", "Using DB video override")
 
     def progress_cb(payload: dict) -> None:
+        if job["id"] in manager._cancel_flags:
+            raise RuntimeError("Download cancelled")
         status = str(payload.get("status") or "")
         if status == "downloading":
             downloaded = int(payload.get("downloaded_bytes") or 0)

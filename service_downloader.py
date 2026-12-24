@@ -908,10 +908,12 @@ class ServiceDownloadManager:
             job["prefetch"] = False
             return True
 
-    def cancel_job(self, job_id: str) -> bool:
+    def cancel_job(self, job_id: str, *, playback_only: bool = False) -> bool:
         with self._lock:
             job = self.jobs.get(job_id)
             if not job or job.get("status") not in ("starting", "running"):
+                return False
+            if playback_only and (job.get("mode") == "download" or job.get("library_requested")):
                 return False
             self._cancel_flags.add(job_id)
             job["status"] = "error"
@@ -922,10 +924,10 @@ class ServiceDownloadManager:
         # Unregister all active torrents for this cancelled job to release files
         try:
             import backend_torrent
-            backend_torrent._unregister_all_for_job(job_id, delete_files=True)
+            backend_torrent._unregister_all_for_job(job_id, delete_files=job.get("mode") != "download")
         except Exception:
             pass
-        if output_dir:
+        if output_dir and job.get("mode") != "download":
             import time
             p = Path(output_dir)
             for _ in range(10):
@@ -2045,7 +2047,6 @@ class ServiceDownloadManager:
 
             with self._lock:
                 already_finished = job.get("status") == "finished" and bool(job.get("library_path"))
-                library_requested = bool(job.get("library_requested"))
 
             if already_finished:
                 audio_path = Path(job["library_path"])
@@ -2087,7 +2088,7 @@ class ServiceDownloadManager:
 
             self._save_jobs()
             self._sync_existing_library_sidecar(job)
-            if library_requested and job.get("mode", "stream") == "stream":
+            if job.get("library_requested") and job.get("mode", "stream") == "stream":
                 try:
                     self._copy_job_audio_to_library(job, audio_path)
                 except Exception as exc:

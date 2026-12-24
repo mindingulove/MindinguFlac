@@ -1,13 +1,14 @@
 # Mindinguflac 1.5.1
 
+- Switching tracks cancels superseded playback downloads and preserves requested offline saves. Playback polls only the selected job. Android recognizes validated Wi-Fi when checking connectivity.
 - Audio playback gets priority across all engines.
 - YouTube video previews and downloads now use separate copies of your saved session. The app also recognizes session cookies saved with zero expiry.
 - YouTube searches spend less time waiting for optional catalog results and AI ranking.
 - Pending Mornye checks open directly when you return to the app. Complete the provider’s check in the window that appears.
 
-## Android ARM64 build 58
+## Android ARM64 build 59
 
-[Download build 58](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build58.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–57. The .sha256 file is a checksum, not an installer.
+[Download build 59](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build59.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–58. The .sha256 file is a checksum, not an installer.
 
 - Tap an Android update notification to download and install the verified APK. The app opens Android permission or confirmation screens when required.
 - Playback and queue prefetch reuse downloaded songs across engines, even when the selected engine requests higher quality.

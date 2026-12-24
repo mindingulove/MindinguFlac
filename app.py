@@ -2980,7 +2980,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(service_downloader.cache_log_snapshot())
                 return
             if path == "/api/service/downloads":
-                self.send_json({"jobs": service_downloader.list_jobs()})
+                job_id = query.get("job_id", [""])[0]
+                if job_id:
+                    job = service_downloader.get_job(job_id)
+                    self.send_json({"jobs": [job] if job else []})
+                else:
+                    self.send_json({"jobs": service_downloader.list_jobs()})
                 return
             if path == "/api/audio/devices":
                 self.send_json({"devices": _list_audio_output_devices(), "native_available": native_audio.available()})
@@ -3775,7 +3780,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "in_playlist": in_playlist})
                 return
             if path == "/api/service/download":
-                job = service_downloader.start_job(enrich_download_payload(body))
+                job = service_downloader.start_job({**body, "_defer_metadata": True})
                 self.send_json(job, 201)
                 return
             if path == "/api/service/promote":
@@ -3913,7 +3918,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/service/cancel":
                 body = read_body(self)
-                service_downloader.cancel_job(body.get("job_id"))
+                service_downloader.cancel_job(body.get("job_id"), playback_only=body.get("playback_only") is True)
                 self.send_json({"ok": True})
                 return
             if path == "/api/stats/remove":
