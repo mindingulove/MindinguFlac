@@ -5738,3 +5738,6 @@ body.has-remote-playback .details-panel.is-expanded {
   }
   .is-android .topbar { padding-top: calc(8px + var(--phone-header-inset)); }
 }
+
+/* Android manages these directories even before Settings has loaded. */
+.is-android #storageSection { display: none; }

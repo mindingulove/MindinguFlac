@@ -1434,6 +1434,7 @@ function applyCatalog(catalog) {
 }
 
 async function refreshCatalog() {
+  if (navigator.onLine === false) return;
   try {
     applyCatalog(await api("/api/discover?refresh=1", { timeout: 60000 }));
   } catch (e) {
@@ -3595,7 +3596,19 @@ async function selectMusicItem(item, mode = "stream", contextList = null, playba
 
   // Offline playback must use the saved file even if the selected provider's
   // preferred quality is higher than this download's quality.
-  if (item.offline && item.library_path) {
+  if (!item.library_path && !item.remote_device_id && navigator.onLine === false) {
+    const tracks = state.playlists.find(p => p.id === "__offline__")?.tracks || [];
+    const normalize = value => String(value || "").trim().toLowerCase();
+    const saved = tracks.find(t => (item.spotify_id && item.spotify_id === t.spotify_id)
+      || (item.isrc && normalize(item.isrc) === normalize(t.isrc)))
+      || tracks.find(t => item.artist && item.title && normalize(t.artist) === normalize(item.artist)
+        && normalize(t.title) === normalize(item.title) && (!item.album || normalize(t.album) === normalize(item.album)));
+    if (saved?.library_path) {
+      item = {...item, library_path:saved.library_path, offline:true};
+      state.currentTrack = item;
+    }
+  }
+  if ((item.offline || navigator.onLine === false) && item.library_path) {
     await playFromLibraryPath(item.library_path, item, requestId, null, "Playing offline");
     return;
   }
@@ -10769,25 +10782,9 @@ async function boot() {
     const health = await api("/api/health");
     if (!health.ok || !health.android) throw new Error("The embedded Android backend did not pass its health check");
     state.settings = await api("/api/settings");
-    await loadRuntimeCapabilities();
-    if (state.settings.ai_provider !== "android") {
-      throw new Error("Android backend setting ai_provider is not wired correctly");
-    }
-    // The engine is the user's choice and persists across launches, so check
-    // that the saved engine is one the backend can run rather than pinning it
-    // to YouTube/M4A — that check used to make a saved torrent engine fail boot.
-    const saved = runtimeEngine(state.settings.download_engine);
-    if (!saved || !saved.available) {
-      throw new Error(
-        `Android backend engine ${state.settings.download_engine || "(unset)"} is not available: `
-        + ((saved && saved.reason) || "not reported by the runtime capability probe"));
-    }
-    if (!(saved.services || []).includes(state.settings.download_service)
-        || !(saved.qualities || []).includes(state.settings.default_quality)) {
-      throw new Error(
-        `Android backend setting mismatch: ${state.settings.download_engine}`
-        + `/${state.settings.download_service}/${state.settings.default_quality}`);
-    }
+    // Local playback needs only the authenticated loopback service. Probe
+    // download engines independently so an unavailable provider cannot block it.
+    loadRuntimeCapabilities().catch(() => {});
   } else {
     state.settings = await api("/api/settings").catch(() => ({}));
   }

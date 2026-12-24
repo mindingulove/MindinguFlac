@@ -48,22 +48,6 @@ def _preflight(port: int, token: str, cache_dir: Path, music_dir: Path) -> None:
             }
             if mismatch:
                 raise RuntimeError(f"Backend phone settings mismatch: {mismatch}")
-            engine = str(settings.get("download_engine") or "")
-            provider = str(settings.get("download_service") or "")
-            quality = str(settings.get("default_quality") or "")
-            # The engine must be one the capability probe proved usable, and
-            # its service/quality must be one that engine actually supports.
-            # Anything else means the UI could offer a download that cannot run.
-            entry = (capabilities.runtime_report()["engines"].get(engine) or {})
-            if not entry.get("available"):
-                raise RuntimeError(
-                    f"Backend selected unavailable engine {engine!r}: "
-                    f"{entry.get('reason') or 'engine not reported by the runtime probe'}"
-                )
-            if provider not in entry.get("services", []) or quality not in entry.get("qualities", []):
-                raise RuntimeError(
-                    f"Backend phone download settings mismatch: {engine}/{provider}/{quality}"
-                )
             return
         except Exception as exc:
             last_error = exc

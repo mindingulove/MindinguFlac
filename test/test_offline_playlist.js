@@ -16,7 +16,7 @@ const context = vm.createContext({
   state: { playlists: [], mobileLibraryFilter: 'playlists', viewStack: [], settings: { default_quality: 'LOSSLESS' }, playbackRequestId: 0 },
   $: element, document: { querySelectorAll: () => [] },
   refreshMobileLibraryList: () => {}, renderTrackList: () => {}, setActiveView: () => {},
-  syncActiveTrackRows: () => {}, prepareSelectedTrackUi: () => {}, startListeningSession: () => {},
+  releaseTrackVideo: () => {}, syncActiveTrackRows: () => {}, prepareSelectedTrackUi: () => {}, startListeningSession: () => {},
   recordDockRecentSelection: () => {}, adoptPrefetchJobForTrack: () => {},
   cancelPrefetchJobs: () => {}, currentPrefetchWindowKeys: () => new Set(), currentQueueOrderKey: () => '',
   trackKey: track => track.title, openContextMenu: () => {}, playlistShareUrl: () => '',
@@ -61,6 +61,12 @@ vm.runInContext(section('async function loadPlaylists()', 'function trackInPlayl
   context.api = async () => { throw new Error('Offline selection must not resolve or download from a provider'); };
   element('queuePanel').hidden = true;
   await vm.runInContext('selectMusicItem(offline.tracks[0])', context);
+  assert.equal(played[0], '/Music/saved.m4a');
+  assert.equal(played[4], 'Playing offline');
+  context.navigator = { onLine: false };
+  offline.tracks[0].spotify_id = 'saved-id';
+  played = null;
+  await vm.runInContext('selectMusicItem({title:"Catalog entry", spotify_id:"saved-id"})', context);
   assert.equal(played[0], '/Music/saved.m4a');
   assert.equal(played[4], 'Playing offline');
   await vm.runInContext('prefetchOneTrack(offline.tracks[0], "order")', context);

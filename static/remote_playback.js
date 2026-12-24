@@ -731,6 +731,9 @@ window.MindinguflacRemote = (() => {
     const localSelect=selectMusicItem;
     selectMusicItem=function(item,mode='stream',tracks=null,context=null) {
       if(item?.remote_device_id && (!offlineConnected() || route.device_id!==item.remote_device_id)){report(new Error('Reconnect the device that downloaded this song'));return Promise.resolve();}
+      if (route && route.status !== 'active' && item?.offline && item.library_path && !item.remote_device_id) {
+        return disconnect().then(() => localSelect(item,mode,tracks,context));
+      }
       if (!route || mode !== 'stream' || !playableQueueItem(item)) return localSelect(item,mode,tracks,context);
       return send('select',{track:portable(item),queue:publicTracks(tracks || state.queue.length && state.queue || [item])});
     };
