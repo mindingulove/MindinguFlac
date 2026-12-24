@@ -101,7 +101,9 @@ jobs:
 
       - name: Build app
         run: |
-          brew install ffmpeg
+          if ! (ffmpeg -version && ffprobe -version) >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg || (ffmpeg -version && ffprobe -version)
+          fi
           pyinstaller --noconfirm Mindinguflac.spec
           ditto -c -k --sequesterRsrc --keepParent dist/Mindinguflac.app Mindinguflac-macos-arm64.zip
 
@@ -151,7 +153,9 @@ jobs:
 
       - name: Build app
         run: |
-          brew install ffmpeg
+          if ! (ffmpeg -version && ffprobe -version) >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg || (ffmpeg -version && ffprobe -version)
+          fi
           pyinstaller --noconfirm Mindinguflac.spec
           ditto -c -k --sequesterRsrc --keepParent dist/Mindinguflac.app Mindinguflac-macos-x86_64.zip
 
