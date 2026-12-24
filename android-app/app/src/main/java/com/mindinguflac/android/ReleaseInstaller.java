@@ -55,7 +55,8 @@ public final class ReleaseInstaller extends BroadcastReceiver {
         android.content.SharedPreferences prefs = ReleaseUpdateJob.prefs(c);
         int previous = prefs.getInt("session", -1);
         if (previous >= 0 && installer.getSessionInfo(previous) != null) {
-            if (!manual && prefs.getInt("installBuild", -1) == build &&
+            boolean installing = "Installing verified update…".equals(prefs.getString("status", ""));
+            if ((!manual || confirmation != null || installing) && prefs.getInt("installBuild", -1) == build &&
                     System.currentTimeMillis() - prefs.getLong("started", 0) < 86400000L) {
                 ReleaseUpdateJob.status(c, "Update waiting for Android. Tap to continue.", true);
                 return;

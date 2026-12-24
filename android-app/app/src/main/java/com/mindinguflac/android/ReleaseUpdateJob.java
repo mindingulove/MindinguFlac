@@ -34,6 +34,9 @@ public final class ReleaseUpdateJob extends JobService {
     private static final String CHANNEL = "release_updates";
     private static final String API = "https://api.github.com/repos/mindingulove/MindinguFlac/releases/latest";
     static final String RELEASES = "https://github.com/mindingulove/MindinguFlac/releases/";
+    static final String APPLY_UPDATE = "com.mindinguflac.android.APPLY_UPDATE";
+    static final String NEEDS_PERMISSION = "Verified update ready. Tap to allow installation.";
+    private static final AtomicBoolean manualPending = new AtomicBoolean();
     private static final AtomicBoolean checking = new AtomicBoolean();
     private volatile Thread worker;
 
@@ -107,11 +110,13 @@ public final class ReleaseUpdateJob extends JobService {
     }
 
     private static boolean check(Context c, boolean manual) {
+        if (manual) manualPending.set(true);
         if (!checking.compareAndSet(false, true)) return false;
+        manual = manualPending.getAndSet(false);
         SharedPreferences p = prefs(c);
         boolean available = false;
         try {
-            if (manual) status(c, "Checking for updates…", false);
+            if (manual && !p.contains("session")) status(c, "Checking for updates…", false);
             JSONObject release = latest();
             String tag = release.getString("tag_name");
             if (release.optBoolean("draft") || release.optBoolean("prerelease")
@@ -148,7 +153,7 @@ public final class ReleaseUpdateJob extends JobService {
             if (!ReleaseInstaller.matches(file, size, digest)) {
                 if (!manual && c.getSystemService(ConnectivityManager.class).isActiveNetworkMetered()) {
                     scheduleJob(c, DOWNLOAD);
-                    status(c, "Waiting for unmetered Wi-Fi. Tap to download now.", true);
+                    status(c, "Waiting for Wi-Fi. Tap to update using mobile data.", true);
                     return true;
                 }
                 download(c, url, size, manual);
@@ -159,7 +164,7 @@ public final class ReleaseUpdateJob extends JobService {
             }
             ReleaseInstaller.verify(c, file, tag, build);
             if (!c.getPackageManager().canRequestPackageInstalls()) {
-                status(c, "Verified update ready. Tap to allow installation.", true);
+                status(c, NEEDS_PERMISSION, true);
             } else {
                 ReleaseInstaller.install(c, file, build, manual);
             }
@@ -170,7 +175,10 @@ public final class ReleaseUpdateJob extends JobService {
                     : "Update interrupted. Tap to retry.";
             status(c, message, available || manual);
             return false;
-        } finally { checking.set(false); }
+        } finally {
+            checking.set(false);
+            if (manualPending.get()) checkNow(c, false);
+        }
     }
 
     private static void download(Context c, String url, long size, boolean manual) throws Exception {
@@ -212,7 +220,7 @@ public final class ReleaseUpdateJob extends JobService {
         NotificationManager manager = c.getSystemService(NotificationManager.class);
         if (manager == null || !manager.areNotificationsEnabled()) return;
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT));
-        Intent open = new Intent(c, ReleaseUpdateActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        Intent open = new Intent(c, ReleaseUpdateActivity.class).setAction(APPLY_UPDATE).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent tap = PendingIntent.getActivity(c, NOTICE, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         String title = "Mindinguflac " + p.getString("tag", "update");

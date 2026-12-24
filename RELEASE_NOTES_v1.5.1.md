@@ -5,10 +5,11 @@
 - YouTube searches spend less time waiting for optional catalog results and AI ranking.
 - Pending Mornye checks open directly when you return to the app. Complete the provider’s check in the window that appears.
 
-## Android ARM64 build 57
+## Android ARM64 build 58
 
-[Download build 57](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build57.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–56. The .sha256 file is a checksum, not an installer.
+[Download build 58](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build58.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–57. The .sha256 file is a checksum, not an installer.
 
+- Tap an Android update notification to download and install the verified APK. The app opens Android permission or confirmation screens when required.
 - Playback and queue prefetch reuse downloaded songs across engines, even when the selected engine requests higher quality.
 - Android can start offline even when its download engine is unavailable. Downloaded tracks play from local storage, and the desktop cache field stays hidden on Android.
 - The current music video loads in parallel after the audio request starts. Switch to video as soon as the clip is ready. Background video downloads use extra data.
@@ -16,6 +17,5 @@
 - **App updates** has its own section above Maintenance. **Save settings** has its own row.
 - Future updates download automatically on unmetered networks. Open **Settings → App updates → Automatic updates → Allow automatic installation** to enable installation. Android may still ask for confirmation.
 - Before installation, the app checks the file size, SHA-256, app ID, version, build number and signing certificate. You can retry an interrupted update from Settings.
-- Tapping an update notification opens the app's update screen. It also offers a link to GitHub.
 - MindinguNet defaults on and resumes after reboot or app update where Android permits. The app respects your existing background messaging setting.
 - The invitation setup prompt checks Android’s supported-link settings before appearing.
