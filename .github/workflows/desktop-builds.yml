@@ -151,11 +151,21 @@ jobs:
       - name: Build macOS Now Playing helper
         run: bash scripts/build_macos_now_playing_helper.sh
 
+      - name: Install prebuilt Intel media tools
+        id: media-tools
+        uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462 # v2
+        with:
+          environment-name: media-tools
+          create-args: -c conda-forge ffmpeg
+          init-shell: none
+
       - name: Build app
+        env:
+          MEDIA_PREFIX: ${{ steps.media-tools.outputs.environment-path }}
         run: |
-          if ! (ffmpeg -version && ffprobe -version) >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg || (ffmpeg -version && ffprobe -version)
-          fi
+          export PATH="$PATH:$MEDIA_PREFIX/bin"
+          ffmpeg -version
+          ffprobe -version
           pyinstaller --noconfirm Mindinguflac.spec
           ditto -c -k --sequesterRsrc --keepParent dist/Mindinguflac.app Mindinguflac-macos-x86_64.zip
 
