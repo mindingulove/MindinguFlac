@@ -5,10 +5,11 @@
 - YouTube searches spend less time waiting for optional catalog results and AI ranking.
 - Pending Mornye checks open directly when you return to the app. Complete the provider’s check in the window that appears.
 
-## Android ARM64 build 56
+## Android ARM64 build 57
 
-[Download build 56](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build56.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–55. The .sha256 file is a checksum, not an installer.
+[Download build 57](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build57.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–56. The .sha256 file is a checksum, not an installer.
 
+- Playback and queue prefetch reuse downloaded songs across engines, even when the selected engine requests higher quality.
 - Android can start offline even when its download engine is unavailable. Downloaded tracks play from local storage, and the desktop cache field stays hidden on Android.
 - The current music video loads in parallel after the audio request starts. Switch to video as soon as the clip is ready. Background video downloads use extra data.
 - Mornye shows whether playback is queued, waiting for verification or waiting for audio. Stalled streams can fall back to YouTube. Provider rate limits are detected again.

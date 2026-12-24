@@ -3806,7 +3806,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True})
                 return
             if path == "/api/playback/source":
-                self.send_json(service_downloader.playback_source(enrich_download_payload(body)))
+                self.send_json(service_downloader.playback_source(body))
                 return
             if path == "/api/native_audio/play":
                 native_audio.set_normalization(app_config.normalize_volume)

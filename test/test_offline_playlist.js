@@ -28,7 +28,7 @@ vm.runInContext(section('function renderSidebarPlaylists()', 'async function del
 vm.runInContext(section('function mobileLibraryItemsHtml(', 'function bindLibraryHold('), context);
 vm.runInContext(section('function _renderPlaylistContent(', 'function playlistTrackKeys('), context);
 vm.runInContext(section('function showPlaylistContextMenu(', 'function bindMobileLibraryItems('), context);
-vm.runInContext(section('async function selectMusicItem(', 'function isActiveJobStreamUrl('), context);
+vm.runInContext(section('function downloadedPlaybackPath(', 'function isActiveJobStreamUrl('), context);
 vm.runInContext(section('async function prefetchOneTrack(', 'function maybePrefetchUpcomingTracks('), context);
 vm.runInContext(section('async function loadPlaylists()', 'function trackInPlaylist('), context);
 
@@ -70,6 +70,12 @@ vm.runInContext(section('async function loadPlaylists()', 'function trackInPlayl
   assert.equal(played[0], '/Music/saved.m4a');
   assert.equal(played[4], 'Playing offline');
   await vm.runInContext('prefetchOneTrack(offline.tracks[0], "order")', context);
+  context.navigator.onLine = true;
+  context.state.settings.download_engine = 'ytp-dl';
+  played = null;
+  await vm.runInContext('selectMusicItem({spotify_id:"saved-id"})', context);
+  assert.equal(played[0], '/Music/saved.m4a');
+  await vm.runInContext('prefetchOneTrack({spotify_id:"saved-id"}, "order")', context);
   let refreshed = null;
   let destination = null;
   context._renderPlaylistContent = playlist => { refreshed = playlist; };

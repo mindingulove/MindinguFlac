@@ -3504,6 +3504,18 @@ async function renderAlbumPage(album) {
 // ---------------------------------------------------------------------------
 // Selection & Playback (SpotiFLAC Only)
 // ---------------------------------------------------------------------------
+function downloadedPlaybackPath(item) {
+  if (!item || item.remote_device_id) return "";
+  if (item.library_path && (item.offline || navigator.onLine === false)) return item.library_path;
+  const tracks = state.playlists.find(p => p.id === OFFLINE_PLAYLIST_ID)?.tracks || [];
+  const normalize = value => String(value || "").trim().toLowerCase();
+  const saved = tracks.find(t => (item.spotify_id && item.spotify_id === t.spotify_id)
+    || (item.isrc && normalize(item.isrc) === normalize(t.isrc)))
+    || tracks.find(t => item.artist && item.title && normalize(t.artist) === normalize(item.artist)
+      && normalize(t.title) === normalize(item.title) && (!item.album || normalize(t.album) === normalize(item.album)));
+  return saved?.library_path || "";
+}
+
 async function selectMusicItem(item, mode = "stream", contextList = null, playbackContext = null) {
   if (!item) return;
   const incomingKey = trackKey(item);
@@ -3594,22 +3606,11 @@ async function selectMusicItem(item, mode = "stream", contextList = null, playba
     refreshQueuePanel();
   }
 
-  // Offline playback must use the saved file even if the selected provider's
-  // preferred quality is higher than this download's quality.
-  if (!item.library_path && !item.remote_device_id && navigator.onLine === false) {
-    const tracks = state.playlists.find(p => p.id === "__offline__")?.tracks || [];
-    const normalize = value => String(value || "").trim().toLowerCase();
-    const saved = tracks.find(t => (item.spotify_id && item.spotify_id === t.spotify_id)
-      || (item.isrc && normalize(item.isrc) === normalize(t.isrc)))
-      || tracks.find(t => item.artist && item.title && normalize(t.artist) === normalize(item.artist)
-        && normalize(t.title) === normalize(item.title) && (!item.album || normalize(t.album) === normalize(item.album)));
-    if (saved?.library_path) {
-      item = {...item, library_path:saved.library_path, offline:true};
-      state.currentTrack = item;
-    }
-  }
-  if ((item.offline || navigator.onLine === false) && item.library_path) {
-    await playFromLibraryPath(item.library_path, item, requestId, null, "Playing offline");
+  const savedPath = downloadedPlaybackPath(item);
+  if (savedPath) {
+    item = {...item, library_path: savedPath, offline: true};
+    state.currentTrack = item;
+    await playFromLibraryPath(savedPath, item, requestId, null, "Playing offline");
     return;
   }
 
@@ -6886,7 +6887,7 @@ function playQueueOffset(delta) {
 }
 
 async function prefetchOneTrack(next, orderKey) {
-  if (next.offline && next.library_path) return;
+  if (downloadedPlaybackPath(next)) return;
   const key = trackKey(next);
   if (state.prefetchJobs.has(key)) return;
   try {

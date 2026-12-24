@@ -97,14 +97,14 @@ class PlaybackSourceTests(unittest.TestCase):
                 with self.subTest(codec=codec), patch("mutagen.mp4.MP4", return_value=SimpleNamespace(info=SimpleNamespace(codec=codec))):
                     self.assertEqual(service_downloader._quality_rank(path, "LOSSLESS"), expected)
 
-    def test_reuses_equal_or_better_file_across_engines_and_only_fetches_for_upgrade(self):
+    def test_playback_reuses_saved_library_file_across_engines_at_any_quality(self):
         manager = object.__new__(service_downloader.ServiceDownloadManager)
         manager.config = SimpleNamespace(default_quality='LOSSLESS')
         for quality in (700, 800, 380):
             status = {'library_path': '/Music/Song.flac', 'cache_path': '', 'library_quality': quality, 'cache_quality': 0}
             with self.subTest(saved_rank=quality), patch.object(manager, 'library_status', return_value=status):
                 source = manager.playback_source({'engine': 'monochrome', 'quality': 'LOSSLESS'})
-            self.assertEqual(bool(source['path']), quality >= 700)
+            self.assertEqual(source['path'], status['library_path'])
         self.assertEqual(service_downloader._quality_rank(Path('Song.wav')), service_downloader._quality_rank(Path('Song.flac')))
 
     def test_builds_spotify_track_url_from_existing_spotify_id(self):
