@@ -1596,6 +1596,10 @@ def _best_youtube_search_match(search_info: dict, job: dict) -> tuple[str, dict]
     return best_url, best_details
 
 
+class NoMatchingRecording(RuntimeError):
+    pass
+
+
 def _ranked_youtube_matches(search_info: dict, job: dict) -> list[tuple[str, dict]]:
     """Return candidates sorted by score so the caller can fall back to the
     next match if a chosen video turns out to be unavailable. If no highly
@@ -1616,7 +1620,7 @@ def _ranked_youtube_matches(search_info: dict, job: dict) -> list[tuple[str, dic
     # If everything is <40%, it's likely total junk/unrelated.
     best_score, best_details, _ = scored[0]
     title = best_details.get("title") or "unknown result"
-    raise RuntimeError(f"ytp-dl could not find any plausible YouTube match; best was {best_score}%: {title}")
+    raise NoMatchingRecording(f"ytp-dl could not find any plausible YouTube match; best was {best_score}%: {title}")
 
 
 def _extract_youtube_search_info(yt_dlp, target_url: str, ydl_opts: dict) -> dict | None:
@@ -2062,7 +2066,11 @@ def run(output_dir: Path, job: dict, manager) -> None:
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            rejected_recording = False
+            tried_download = False
+
             def _try_download(target_url: str) -> str | None:
+                nonlocal rejected_recording, tried_download
                 if _is_youtube_search_target(target_url):
                     try:
                         channel_id = _youtube_search_channel_id(target_url)
@@ -2090,6 +2098,8 @@ def run(output_dir: Path, job: dict, manager) -> None:
                         candidates = _ranked_youtube_matches_with_ai(candidates, job, manager)
                     except Exception as exc:
                         _remember_auth_failure(exc)
+                        if isinstance(exc, NoMatchingRecording):
+                            rejected_recording = True
                         manager._append_cache_event(job, "trying", f"YouTube search failed: {exc}")
                         return None
                 else:
@@ -2121,6 +2131,7 @@ def run(output_dir: Path, job: dict, manager) -> None:
                 attempts = [(u, s) for u, s in candidates if not db.is_blacklisted(u)][:8]
                 if not attempts:
                     return None
+                tried_download = True
 
                 for index, (download_url, selected) in enumerate(attempts):
                     if job["id"] in manager._cancel_flags:
@@ -2279,6 +2290,10 @@ def run(output_dir: Path, job: dict, manager) -> None:
                 if auth_failures and not is_android:
                     _mark_youtube_login_required(job, manager)
                     raise RuntimeError("YouTube requires sign-in. Use Mindinguflac's Log in button or Settings → YouTube account to save an app-owned session.")
+                if rejected_recording and not tried_download:
+                    artist = job.get("artist") or "the selected artist"
+                    title = job.get("title") or "this track"
+                    raise NoMatchingRecording(f'No matching YouTube recording found for “{title}” by {artist}.')
                 raise RuntimeError("All YouTube download attempts failed")
 
     except Exception as exc:

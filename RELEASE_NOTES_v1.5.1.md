@@ -10,6 +10,7 @@
 
 [Download build 60](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build60.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–59. The .sha256 file is a checksum, not an installer.
 
+- Playback reports when YouTube search finds no matching recording for the selected artist and title.
 - Saved WebM audio opens in the Android native player. A completed cache job no longer restarts the same file after playback begins.
 - Tap an Android update notification to download and install the verified APK. The app opens Android permission or confirmation screens when required.
 - Playback and queue prefetch reuse downloaded songs across engines, even when the selected engine requests higher quality.
