@@ -3989,8 +3989,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 mime = mimetypes.guess_type(path.name)[0] or "audio/mpeg"
             # <audio> element can't play video/mp4 reliably; use audio/mp4 for audio requests
-            if audio_hint and mime == "video/mp4":
-                mime = "audio/mp4"
+            if audio_hint and mime in {"video/mp4", "video/webm"}:
+                mime = mime.replace("video/", "audio/", 1)
 
             if is_active_job and not active_job_id and stream_fetch is None and _candidate_is_streamable(path):
                 self.send_response(200)

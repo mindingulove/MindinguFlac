@@ -3775,7 +3775,8 @@ async function playFromLibraryPath(filePath, track, requestId, jobId, statusText
   const streamUrl = `${API_BASE}/api/library/stream?path=${encodeURIComponent(filePath)}&t=${Date.now()}&audio=1`;
   state.currentStreamUrl = streamUrl;
   const audio = $("audioPlayer");
-  if (isNativeAudioSelected()) {
+  const androidWebm = IS_ANDROID && /\.web[ma]$/i.test(filePath);
+  if (isNativeAudioSelected() || androidWebm) {
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
@@ -3784,21 +3785,24 @@ async function playFromLibraryPath(filePath, track, requestId, jobId, statusText
     setPlayerStatusIcon("ready");
     setPlayerStatus(statusText, track);
     try {
-      await startNativeAudio(filePath, track, requestId, startAt);
+      await startNativeAudio(filePath, track, requestId, startAt, "", androidWebm);
       return;
     } catch (error) {
       // The native path (NSSound/CoreAudio on macOS) can't decode some formats,
       // notably the webm/opus that YouTube downloads produce. Rather than hang
       // at 0:00, fall back to browser playback (which handles webm) on the
       // default output and tell the user app-only routing isn't available here.
+      if (requestId !== state.playbackRequestId) return;
       console.warn("[NativeAudio] playback failed, falling back to browser:", error);
       await stopNativeAudio();
+      if (requestId !== state.playbackRequestId) return;
       setPlayerStatus("App-only output unavailable for this file — playing on default", track);
       // fall through to the browser playback path below
     }
   } else {
     await stopNativeAudio();
   }
+  if (requestId !== state.playbackRequestId) return;
   audio.src = browserAudioStreamUrl(streamUrl);
   state.currentPlayableReady = true;
   state.autoplayWanted = true;
@@ -4196,7 +4200,6 @@ function prepareSelectedTrackUi(track, status = "Opening stream...") {
   const audio = $("audioPlayer");
   audio.pause();
   audio.removeAttribute("src");
-  audio.src = "";
   state.currentStreamUrl = "";
   try {
     audio.load();
@@ -7222,6 +7225,8 @@ async function startServiceDownload(track, mode = "stream", requestId = state.pl
         startMonochromeDirectPlayback(job, track, requestId);
       } else if (job.status === "finished" && job.library_path) {
         await playFromLibraryPath(job.library_path, track, requestId, job.id, "Playing from cache");
+        if (requestId === state.playbackRequestId) state.activeJobId = null;
+        return;
       } else if (!canStreamActiveJobInBrowser(job) || state.pendingResumePosition > 0) {
         // Skip browser playback for live jobs if native is selected.
         // NSSound doesn't support streaming URLs, so we wait for the file to finish.
@@ -7447,8 +7452,11 @@ async function watchServiceDownload(jobId, track, mode = "stream", requestId = s
 }
 
 function tryStartAudio(audio, track, requestId, jobId) {
-  prepareBrowserAudioClock(audio).then(() => audio.play()).catch((error) => {
-    if (requestId !== state.playbackRequestId) return;
+  const source = audio.src;
+  prepareBrowserAudioClock(audio).then(() => {
+    if (requestId === state.playbackRequestId && source === audio.src && !state.manualPauseRequested) return audio.play();
+  }).catch((error) => {
+    if (requestId !== state.playbackRequestId || source !== audio.src) return;
     if (error && error.name === "NotAllowedError") {
       // The Monochrome lookup finishes after WebKit's short-lived click
       // activation expires. Do not leave the first selected track paused and
@@ -8376,6 +8384,7 @@ async function startNativeAudio(filePath, track, requestId, position = 0, stream
       syncPlayPauseButton();
     }
   }
+  if (requestId !== state.playbackRequestId) return false;
   if (!result.ok) {
     if (requestId === state.playbackRequestId && directStreamUrl) {
       state.nativeAudioStarting = false;
