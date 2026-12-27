@@ -6,11 +6,13 @@
 - YouTube searches spend less time waiting for optional catalog results and AI ranking.
 - Pending Mornye checks open directly when you return to the app. Complete the provider’s check in the window that appears.
 
-## Android ARM64 build 60
+## Android ARM64 build 61
 
-[Download build 60](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build60.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–59. The .sha256 file is a checksum, not an installer.
+[Download build 61](https://github.com/mindingulove/MindinguFlac/releases/download/v1.5.1/Mindinguflac-android-arm64-v1.5.1-build61.apk) and install it over your existing app. This build uses the same signing certificate as builds 52–60. The .sha256 file is a checksum, not an installer.
 
 - Playback reports when YouTube search finds no matching recording for the selected artist and title.
+- Replaying a completed audio stream reuses its cached file across engine quality settings.
+- Identified tracks can start provider playback without an extra metadata lookup. Progress logs follow the current selection, and local playback shows when the player is opening the saved file.
 - Saved WebM audio opens in the Android native player. A completed cache job no longer restarts the same file after playback begins.
 - Tap an Android update notification to download and install the verified APK. The app opens Android permission or confirmation screens when required.
 - Playback and queue prefetch reuse downloaded songs across engines, even when the selected engine requests higher quality.

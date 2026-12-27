@@ -107,6 +107,15 @@ class PlaybackSourceTests(unittest.TestCase):
             self.assertEqual(source['path'], status['library_path'])
         self.assertEqual(service_downloader._quality_rank(Path('Song.wav')), service_downloader._quality_rank(Path('Song.flac')))
 
+    def test_cached_webm_still_plays_after_lossless_engine_fallback(self):
+        manager = object.__new__(service_downloader.ServiceDownloadManager)
+        manager.config = SimpleNamespace(default_quality="LOSSLESS")
+        status = {"library_path": "", "cache_path": "/cache/Song.webm", "cache_quality": 380}
+        with patch.object(manager, "library_status", return_value=status):
+            source = manager.playback_source({"mode": "stream", "quality": "LOSSLESS"})
+            self.assertEqual(source["path"], status["cache_path"])
+            self.assertFalse(manager.playback_source({"quality": "video"})["path"])
+
     def test_builds_spotify_track_url_from_existing_spotify_id(self):
         url = service_downloader.resolve_download_url(
             {"spotify_id": "7J1uxwnxfQLu4APicE5Rnj", "title": "Billie Jean"},

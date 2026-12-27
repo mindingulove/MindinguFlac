@@ -1097,7 +1097,7 @@ class ServiceDownloadManager:
 
         if library_path:
             return {"source": "library", "path": str(library_path), **status}
-        if cache_path and status["cache_quality"] >= requested_rank:
+        if cache_path and (str(requested_quality).lower() != "video" or status["cache_quality"] >= requested_rank):
             return {"source": "cache", "path": str(cache_path), **status}
         return {"source": "", "path": "", **status}
 
@@ -1713,7 +1713,7 @@ class ServiceDownloadManager:
 
                 if cache:
                     found_rank = cache.get("quality") or 0
-                    if found_rank >= requested_rank and cache.get("job"):
+                    if cache.get("job") and (str(requested_quality).lower() != "video" or found_rank >= requested_rank):
                         return self._public_job(cache["job"])
 
                 active = self._find_active_cache_job(identity)
@@ -1865,6 +1865,12 @@ class ServiceDownloadManager:
 
     def _resolve_job_metadata(self, job: dict, payload: dict) -> dict:
         if not payload.get("_defer_metadata"):
+            return payload
+        # Catalog selections already identify the recording. Optional metadata
+        # lookups should not delay handing a playback request to its provider.
+        track = payload.get("track") or {}
+        if (job.get("mode") == "stream" and job.get("engine") in {"spotiflac", "ytp-dl"}
+                and track.get("artist") and track.get("title") and track.get("spotify_id")):
             return payload
         with self._lock:
             job["last_status"] = "Resolving track metadata"

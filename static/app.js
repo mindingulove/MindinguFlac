@@ -3519,6 +3519,7 @@ function downloadedPlaybackPath(item) {
 async function selectMusicItem(item, mode = "stream", contextList = null, playbackContext = null) {
   if (!item) return;
   const incomingKey = trackKey(item);
+  state.playbackSelectionTime = Date.now() / 1000;
   if (state.listeningSession && state.listeningSession.track_key && state.listeningSession.track_key !== incomingKey) {
     finalizeListeningSession("skip", "track_replaced").catch(() => {});
   }
@@ -3775,6 +3776,7 @@ async function playFromLibraryPath(filePath, track, requestId, jobId, statusText
   const streamUrl = `${API_BASE}/api/library/stream?path=${encodeURIComponent(filePath)}&t=${Date.now()}&audio=1`;
   state.currentStreamUrl = streamUrl;
   const audio = $("audioPlayer");
+  state.audioBuffering = true;
   const androidWebm = IS_ANDROID && /\.web[ma]$/i.test(filePath);
   if (isNativeAudioSelected() || androidWebm) {
     audio.pause();
@@ -3783,7 +3785,7 @@ async function playFromLibraryPath(filePath, track, requestId, jobId, statusText
     state.currentPlayableReady = true;
     state.autoplayWanted = false;
     setPlayerStatusIcon("ready");
-    setPlayerStatus(statusText, track);
+    setPlayerStatus("Opening saved audio…", track);
     try {
       await startNativeAudio(filePath, track, requestId, startAt, "", androidWebm);
       return;
@@ -3808,7 +3810,7 @@ async function playFromLibraryPath(filePath, track, requestId, jobId, statusText
   state.autoplayWanted = true;
   
   setPlayerStatusIcon("ready");
-  setPlayerStatus(statusText, track);
+  setPlayerStatus("Opening saved audio…", track);
   audio.load();
   seekAfterMetadata(audio, startAt);
   syncPlayPauseButton();
@@ -4123,8 +4125,9 @@ function progressLogText(events) {
   const currentTitle = (state.currentTrack?.title || "").toLowerCase();
   let rows = Array.isArray(events) ? events : [];
   if (currentTitle) {
-    const matching = rows.filter(event => String(event.title || "").toLowerCase() === currentTitle);
-    if (matching.length) rows = matching;
+    const jobId = state.activeJobId || state.currentSourceJobId;
+    rows = rows.filter(event => String(event.title || "").toLowerCase() === currentTitle
+      && (event.job_id && jobId ? event.job_id === jobId : event.timestamp >= (state.playbackSelectionTime || 0)));
   }
   // Keep up to 50 lines so scrolling is actually useful
   rows = rows.slice(-50);
@@ -8425,8 +8428,9 @@ async function startNativeAudio(filePath, track, requestId, position = 0, stream
     if (Number.isFinite(Number(paused.position))) state.nativeAudio.position = Number(paused.position);
     state.audioBuffering = false;
   }
-  state.audioBuffering = !!directStreamUrl && !state.nativeAudio.playing && !state.manualPauseRequested;
-  if (state.audioBuffering) setPlayerStatus("Buffering Monochrome stream", track);
+  state.audioBuffering = !state.nativeAudio.playing && !state.manualPauseRequested;
+  if (state.audioBuffering) setPlayerStatus(directStreamUrl ? "Buffering Monochrome stream" : "Opening saved audio…", track);
+  else if (filePath && state.nativeAudio.playing) setPlayerStatus("Playing saved audio", track);
   updateListeningSessionPosition(state.nativeAudio.position, state.nativeAudio.duration);
   syncPlayPauseButton();
   updateMediaSession(track);
@@ -8515,19 +8519,19 @@ function ensureOutputDisconnectListener() {
 function startNativeAudioPolling(requestId) {
   if (state.nativeAudioPollTimer) clearInterval(state.nativeAudioPollTimer);
   ensureOutputDisconnectListener();
-  state.nativeAudioPollTimer = setInterval(async () => {
+  const timer = setInterval(async () => {
     if (requestId !== state.playbackRequestId || !state.nativeAudio.active) {
-      clearInterval(state.nativeAudioPollTimer);
-      state.nativeAudioPollTimer = null;
+      clearInterval(timer);
+      if (state.nativeAudioPollTimer === timer) state.nativeAudioPollTimer = null;
       return;
     }
     const status = await api("/api/native_audio/status").catch(() => null);
-    if (!status) return;
+    if (!status || state.nativeAudioPollTimer !== timer || requestId !== state.playbackRequestId) return;
     if (status.error) {
       const failedStreamUrl = state.nativeAudio.stream_url;
       state.nativeAudio = { ...state.nativeAudio, active: false, playing: false };
-      clearInterval(state.nativeAudioPollTimer);
-      state.nativeAudioPollTimer = null;
+      clearInterval(timer);
+      if (state.nativeAudioPollTimer === timer) state.nativeAudioPollTimer = null;
       if ([403, 429].includes(Number(status.stream_http_status)) && isMonochromeDirectStreamUrl(failedStreamUrl) &&
           fallbackFromBlockedMonochrome(state.currentTrack, requestId, status.error)) {
         publishNowPlayingState(2);
@@ -8593,6 +8597,7 @@ function startNativeAudioPolling(requestId) {
       playQueueOffset(1);
     }
   }, 500);
+  state.nativeAudioPollTimer = timer;
 }
 
 function syncNativeAudioUi() {
