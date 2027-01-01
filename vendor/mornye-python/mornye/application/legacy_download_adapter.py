@@ -33,11 +33,19 @@ class LegacyDownloadAdapter(ProviderExecutor):
         self._prefetched = prefetched or {}
         self._options = options
         self._last_result: DownloadResult | None = None
+        #: Tracks of the last collection run that were neither downloaded
+        #: nor already on disk (see incomplete_tracks).
+        self._incomplete_tracks = 0
+        #: Whether the last run had nothing to do: its tracks were dropped.
+        self._all_dropped = False
         self._forward_metadata = forward_metadata
         #: (tier, allow_fallback) for the next provider runs, set by
         #: DownloadService while it walks the quality tiers; None keeps the
         #: options' own quality.
         self._quality: tuple[str, bool] | None = None
+        #: The services DownloadService asks after the next provider run
+        #: (DownloadOptions.next_services).
+        self._next_services: list[str] = []
 
     @property
     def can_scope_quality(self) -> bool:
@@ -50,6 +58,11 @@ class LegacyDownloadAdapter(ProviderExecutor):
         or with the options' own quality again when `tier` is None."""
         self._quality = (tier, allow_fallback) if tier else None
 
+    def use_next_services(self, names: list[str]) -> None:
+        """Tell the next provider run which services come after it, so a
+        track whose service is failing is left to them instead of waiting."""
+        self._next_services = list(names)
+
     @property
     def downloader(self) -> Any:
         """Return the wrapped engine for compatibility lifecycle wiring."""
@@ -59,6 +72,25 @@ class LegacyDownloadAdapter(ProviderExecutor):
     def last_result(self) -> DownloadResult | None:
         """Return the latest structured result exposed by the legacy engine."""
         return self._last_result
+
+    @property
+    def incomplete_tracks(self) -> int:
+        """How many tracks the last album/playlist run did not get.
+
+        A collection link runs as one source, and its result is the first
+        track's: an album where the first service lacked five songs at the
+        requested tier came back as a success, and DownloadService never
+        asked the next service (or the next tier) for those five. This count
+        is what lets it go on. Always 0 after a single-track run, whose own
+        result already says whether it failed.
+        """
+        return self._incomplete_tracks
+
+    @property
+    def all_dropped(self) -> bool:
+        """True when the last run left out every track as dropped by the user:
+        it has no result, and the source neither failed nor succeeded."""
+        return self._all_dropped
 
     @property
     def forwards_metadata(self) -> bool:
@@ -179,13 +211,29 @@ class LegacyDownloadAdapter(ProviderExecutor):
 
         scoped_options = cast("DownloadOptions", copy.copy(self._options))
         scoped_options.services = [self._service_name(provider)]
+        scoped_options.next_services = list(self._next_services)
         if self._quality is not None:
             scoped_options.quality, scoped_options.allow_fallback = self._quality
+            # Strict only because fallback walks the tiers (issue #300).
+            scoped_options.quality_tier_pass = bool(
+                getattr(self._options, "allow_fallback", True)
+                and not scoped_options.allow_fallback
+            )
         return MornyeDownloader(scoped_options)
 
     async def execute(self, provider: str, source: str) -> None:
         self._last_result = None
+        self._incomplete_tracks = 0
+        self._all_dropped = False
         downloader = self._provider_downloader(provider)
+        before = getattr(downloader, "_dropped", 0)
+
+        def nothing_left() -> bool:
+            self._all_dropped = getattr(
+                downloader, "_dropped", 0
+            ) > before and not getattr(downloader, "_last_results", None)
+            return self._all_dropped
+
         batch_runner = getattr(downloader, "run_tracks_async", None)
         # Only a source that *is* one of the prefetched tracks goes through the
         # track runner. A whole album/playlist link arrives here alongside the
@@ -198,7 +246,7 @@ class LegacyDownloadAdapter(ProviderExecutor):
             result = await batch_runner([source], prefetched=self._prefetched)
             if isinstance(result, DownloadResult):
                 self._last_result = result
-            else:
+            elif not nothing_left():
                 self._last_result = self._result_from_engine(
                     downloader, provider, source
                 )
@@ -212,10 +260,24 @@ class LegacyDownloadAdapter(ProviderExecutor):
                 result = await result
             if isinstance(result, DownloadResult):
                 self._last_result = result
-            else:
+            elif not nothing_left():
                 self._last_result = self._result_from_engine(
                     downloader, provider, source
                 )
+            self._incomplete_tracks = self._count_incomplete(downloader)
+
+    @staticmethod
+    def _count_incomplete(downloader: object) -> int:
+        results = getattr(downloader, "_last_results", {})
+        if not isinstance(results, dict):
+            return 0
+        return sum(
+            1
+            for result in results.values()
+            if isinstance(result, DownloadResult)
+            and not result.success
+            and not result.skipped
+        )
 
     def _result_from_engine(
         self, downloader: object, provider: str, source: str

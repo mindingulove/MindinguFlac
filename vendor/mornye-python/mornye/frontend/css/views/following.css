@@ -1,9 +1,9 @@
-/* frontend/css/views/following.css — Following in the console look
-   (redesign voce 16). Sections, rows, buttons and the empty state come from
+/* frontend/css/views/following.css — Following, the base the
+   look builds on (redesign voce 16). Sections, rows, buttons and the empty state come from
    the shared sheets; this adds the view's fields and the bulk-follow block.
 
    The view's structure (grids, positions, the phone layout) comes first,
-   moved out of styles.css in voce 22; the console look follows it.
+   moved out of styles.css in voce 22; the base styling follows it.
    Semantic tokens only; ids and handlers untouched. */
 
 /* ── Form field: label, hint, textarea ── */
@@ -44,23 +44,8 @@
   border-radius: var(--radius-1);
 }
 
-#view-following input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])),
-#view-following select,
-#view-following textarea {
-  border: 1px solid var(--control-border);
-  border-radius: var(--radius-1);
-  background-color: var(--raised);
-  color: var(--text);
-  font-family: var(--font);
-  font-size: var(--text-sm);
-  box-shadow: none;
-}
-#view-following input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])),
-#view-following select { height: var(--row); }
-#view-following input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])):focus,
-#view-following select:focus,
-#view-following textarea:focus { border-color: var(--signal-strong); box-shadow: none; outline: none; }
 #view-following input[type="checkbox"] { accent-color: var(--signal-strong); }
+#subscription-url-input { flex: 1; min-width: 220px; }
 
 /* "Follow several artists at once": a sub-heading on the type scale. */
 .field-label {
@@ -72,6 +57,13 @@
 .field-hint { color: var(--text-muted); font-size: var(--text-sm); }
 .bulk-follow { border-top: 1px solid var(--rule); }
 
+/* Live count under the bulk box; turns to the error colour on a bad link. */
+.bulk-follow-count { min-height: 1.4em; margin-top: var(--space-1); color: var(--text-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.bulk-follow-count.has-error { color: var(--error); }
+.bulk-follow-backfill { display: flex; align-items: flex-start; gap: var(--space-2); color: var(--text-2); font-size: var(--text-sm); cursor: pointer; }
+.bulk-follow-backfill input { margin-top: 3px; flex: none; }
+.bulk-follow-backfill small { display: block; margin-top: 1px; color: var(--text-muted); font-size: var(--text-xs); }
+
 /* The bulk textarea wraps its links instead of growing a horizontal bar. */
 #subscription-bulk-input { white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
 
@@ -80,7 +72,7 @@
    apps; without a picture yet the row shows the kind's icon in its place. */
 #subscription-list.sort-list { display: flex; flex-direction: column; gap: 0; }
 .sub-row {
-  display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center;
+  display: grid; grid-template-columns: auto 64px minmax(0, 1fr) auto; align-items: center;
   gap: var(--space-4); padding: var(--space-3) var(--space-2);
   border-bottom: 1px solid var(--rule);
 }
@@ -120,15 +112,33 @@
   color: var(--error); font-size: var(--text-xs);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.sub-actions { display: flex; align-items: center; gap: var(--space-2); }
+.sub-actions { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; justify-content: flex-end; }
+.sub-select { display: flex; align-items: center; padding: var(--space-1); cursor: pointer; }
+.sub-select input { width: 16px; height: 16px; margin: 0; cursor: pointer; }
+/* Title row of the list, with Select all and Download all (issue #303). */
+.sub-list-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: var(--space-3); flex-wrap: wrap; margin-bottom: var(--space-2);
+}
+.sub-bulk-actions { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+.sub-select-all {
+  display: flex; align-items: center; gap: var(--space-2);
+  font-size: var(--text-sm); color: var(--text-2); cursor: pointer;
+}
 #view-following .sub-actions select { width: 140px; height: 30px; padding: 0 8px; font-size: var(--text-sm); }
 .sub-btn { height: 30px; padding: 0 12px; font-size: var(--text-sm); white-space: nowrap; }
 .sub-unfollow:hover { color: var(--error); border-color: var(--error); }
 
+/* Mid widths: the four controls drop under the name before they squeeze it. */
+@media (max-width: 1100px) {
+  .sub-row { grid-template-columns: auto 64px minmax(0, 1fr); }
+  .sub-actions { grid-column: 2 / -1; justify-content: flex-start; }
+}
 @media (max-width: 860px) {
-  .sub-row { grid-template-columns: 56px minmax(0, 1fr); }
+  .sub-row { grid-template-columns: auto 56px minmax(0, 1fr); }
   .sub-art { width: 56px; height: 56px; }
   .sub-actions { grid-column: 1 / -1; flex-wrap: wrap; }
+  #view-following .sub-actions select { flex: 1 1 140px; }
 }
 
 /* New this week: one release per row, on rules like every other list. */

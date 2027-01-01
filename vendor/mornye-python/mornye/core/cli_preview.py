@@ -164,6 +164,8 @@ def build_command_parts(cfg: dict) -> list[str]:
         parts.append("--include-featuring")
     if cfg.get("m3u_format", "m3u8") != "m3u8":
         parts.extend(["--m3u", cfg["m3u_format"]])
+    if cfg.get("check_clean_edits"):
+        parts.append("--check-clean-edits")
     if cfg.get("redownload_fake_hires"):
         # Implies --verify-hires (see DownloadOptions.__post_init__), so
         # printing both would just be noise on the command line.
@@ -208,7 +210,7 @@ def format_command(cfg: dict) -> str:
     return " \\\n    ".join(lines)
 
 
-#: GUI setting (buildConfig() in frontend/app.js) → launcher `cfg` key, where
+#: GUI setting (buildConfig() in frontend/js/config.js) → launcher `cfg` key, where
 #: the two names differ. A GUI key with no launcher counterpart (extension
 #: quality, network destination, sound…) is GUI-only and stays out.
 _GUI_RENAMES = {"lyrics": "embed_lyrics"}

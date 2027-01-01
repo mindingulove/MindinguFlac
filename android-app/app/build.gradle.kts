@@ -106,8 +106,8 @@ android {
         applicationId = "com.mindinguflac.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 61
-        versionName = "1.5.1"
+        versionCode = 62
+        versionName = "1.5.2"
 
         externalNativeBuild {
             cmake { arguments += listOf("-DANDROID_STL=c++_static") }

@@ -16,8 +16,8 @@
 (function () {
   'use strict';
 
-  var OVERLAYS = '.modal:not(.hidden), .api-modal:not(.hidden), #np-view:not(.hidden),'
-    + ' #folder-browser-modal:not(.hidden), .palette:not(.hidden)';
+  var OVERLAYS = '#setup:not(.hidden), .modal:not(.hidden), .api-modal:not(.hidden), #np-view:not(.hidden),'
+    + ' #folder-browser-modal:not(.hidden), .palette:not(.hidden), .folder-picker';
   var FIELDS = 'input, textarea, select, [contenteditable=""], [contenteditable="true"],'
     + ' [role="slider"], [role="listbox"], [role="menu"], [role="combobox"]';
 
@@ -118,6 +118,24 @@
     var i = list.indexOf(card);
     if (i < 0) return false;
     var cols = columns(list), n = list.length;
+    // Grouped grids (Recently Added by month) have short rows: up and down go
+    // to the cover nearest above or below instead of counting columns.
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && card.parentNode.querySelector('.pl-grid-head')) {
+      var down = e.key === 'ArrowDown', top = card.offsetTop, left = card.offsetLeft;
+      var pick = function (all) {
+        var rowTop = null, best = null;
+        all.forEach(function (c) {
+          if (down ? c.offsetTop <= top : c.offsetTop >= top) return;
+          if (rowTop === null || (down ? c.offsetTop < rowTop : c.offsetTop > rowTop)) { rowTop = c.offsetTop; best = null; }
+          if (c.offsetTop === rowTop && (!best || Math.abs(c.offsetLeft - left) < Math.abs(best.offsetLeft - left))) best = c;
+        });
+        return best;
+      };
+      var to = pick(list);
+      if (!to && down && loadMore('card')) to = pick(Array.prototype.slice.call(cards()));
+      if (to) show(to);
+      return true;
+    }
     switch (e.key) {
       case 'ArrowLeft':
         if (i % cols) return show(list[i - 1]);
@@ -224,4 +242,90 @@
       e.stopPropagation();
     }
   }, true);
+})();
+
+// ── Dialogs (design-system plan, voce 17) ──────────────────────────────────
+// Every .api-modal behaves the same from the keyboard: opening one moves
+// the focus into it, Tab and Shift+Tab stay inside it, Escape closes it the
+// way a click outside does (its backdrop's own handler, so whatever that
+// closing has to do still happens), and closing it gives the focus back to
+// what had it before. A dialog with no backdrop action (sign-in) stays open
+// on Escape. The confirm dialog keeps its own handling in app.js.
+(function () {
+  'use strict';
+
+  var FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]),'
+    + ' select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  var openers = new WeakMap();
+
+  function visible(el) { return el.getClientRects().length > 0; }
+  function topDialog() {
+    var open = Array.prototype.filter.call(
+      document.querySelectorAll('.api-modal:not(.hidden):not(#confirm-modal)'), visible);
+    return open.length ? open[open.length - 1] : null;
+  }
+  function focusables(dialog) {
+    var card = dialog.querySelector('.api-modal-card') || dialog;
+    return Array.prototype.filter.call(card.querySelectorAll(FOCUSABLE), visible);
+  }
+
+  function opened(dialog) {
+    if (dialog.id === 'confirm-modal') return;
+    openers.set(dialog, document.activeElement);
+    if (dialog.contains(document.activeElement)) return;
+    // After the opener's own code has filled the dialog in.
+    requestAnimationFrame(function () {
+      if (dialog.classList.contains('hidden') || dialog.contains(document.activeElement)) return;
+      var first = focusables(dialog)[0];
+      if (first) first.focus({ preventScroll: true });
+    });
+  }
+  function closed(dialog) {
+    var back = openers.get(dialog);
+    openers.delete(dialog);
+    if (back && back.isConnected && typeof back.focus === 'function'
+        && (!document.activeElement || document.activeElement === document.body || dialog.contains(document.activeElement))) {
+      back.focus({ preventScroll: true });
+    }
+  }
+
+  function watch() {
+    var seen = new WeakMap();
+    document.querySelectorAll('.api-modal').forEach(function (d) { seen.set(d, d.classList.contains('hidden')); });
+    new MutationObserver(function (records) {
+      records.forEach(function (r) {
+        var d = r.target;
+        if (!d.classList || !d.classList.contains('api-modal')) return;
+        var hidden = d.classList.contains('hidden');
+        if (seen.get(d) === hidden) return;
+        seen.set(d, hidden);
+        if (hidden) closed(d); else opened(d);
+      });
+    }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', watch);
+  else watch();
+
+  document.addEventListener('keydown', function (e) {
+    if (e.defaultPrevented) return;
+    var dialog = topDialog();
+    if (!dialog) return;
+    if (e.key === 'Escape') {
+      var backdrop = dialog.querySelector('.api-modal-backdrop');
+      if (backdrop && backdrop.hasAttribute('data-onclick')) {
+        e.preventDefault();
+        backdrop.click();
+      }
+    } else if (e.key === 'Tab') {
+      var items = focusables(dialog);
+      if (!items.length) return;
+      var first = items[0], last = items[items.length - 1];
+      var inside = dialog.contains(document.activeElement);
+      if (!inside || (e.shiftKey && document.activeElement === first)) {
+        e.preventDefault(); (e.shiftKey ? last : first).focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault(); first.focus();
+      }
+    }
+  });
 })();

@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .tagger import SUPPORTED_SUFFIXES, EmbeddedTags, read_embedded_tags
@@ -92,6 +92,9 @@ class LocalFileInfo:
     guessed_artist: str = ""
     has_tags: bool = False
     error: str = ""
+    #: What needs fixing in the file as it is (core/library_health.py):
+    #: missing tags or cover, missing or badly synced lyrics.
+    issues: list[str] = field(default_factory=list)
 
     @property
     def search_title(self) -> str:
@@ -200,6 +203,22 @@ def _apply_embedded_tags(embedded: EmbeddedTags, info: LocalFileInfo) -> None:
         info.old_cover_base64 = f"data:{mime};base64,{b64}"
 
 
+def is_clean_advisory(path: Path, tags: dict) -> bool:
+    """A file tagged as the clean version: iTunes advisory 2, in the
+    ITUNESADVISORY tag or in an MP4's own ``rtng`` atom."""
+    if str(tags.get("ITUNESADVISORY", "")).strip() == "2":
+        return True
+    if path.suffix.lower() not in (".m4a", ".mp4", ".m4b", ".m4r", ".aac"):
+        return False
+    try:
+        from mutagen.mp4 import MP4
+
+        atoms = MP4(path).tags
+        return atoms is not None and "rtng" in atoms and atoms["rtng"] == [2]
+    except Exception:
+        return False
+
+
 def scan_file(path: str | Path) -> LocalFileInfo:
     """Reads one audio file. Never raises — a file that can't be read comes
     back with `.error` set and everything else empty, so a batch scan can't
@@ -217,6 +236,7 @@ def scan_file(path: str | Path) -> LocalFileInfo:
         info.error = f"Unsupported format: {suffix}"
         return info
 
+    embedded = None
     try:
         embedded = read_embedded_tags(p)
         _apply_embedded_tags(embedded, info)
@@ -225,6 +245,26 @@ def scan_file(path: str | Path) -> LocalFileInfo:
         info.error = f"Could not read tags: {exc}"
 
     info.old_duration_ms = _read_duration_ms(p)
+    if not info.error:
+        from .library_health import file_issues
+        from .lyric_tags import sidecar_files
+
+        sidecars = []
+        for sidecar in sidecar_files(p):
+            try:
+                sidecars.append(sidecar.read_text("utf-8-sig", errors="replace"))
+            except OSError:
+                continue
+        info.issues = file_issues(
+            title=info.old_title,
+            artist=info.old_artist,
+            album=info.old_album,
+            has_cover=bool(info.old_cover_base64),
+            lyrics=getattr(embedded, "lyrics", None),
+            duration_ms=info.old_duration_ms,
+            sidecar_lyrics=sidecars,
+            clean_advisory=is_clean_advisory(p, getattr(embedded, "tags", {})),
+        )
 
     if not info.has_tags:
         artist, title = _guess_from_filename(p)

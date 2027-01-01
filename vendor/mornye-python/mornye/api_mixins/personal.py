@@ -7,12 +7,32 @@ it is safe to expose over HTTP: see ALLOWED_METHODS in webapp.py.
 
 from __future__ import annotations
 
+import math
+import os
+from datetime import date
 from typing import TYPE_CHECKING, Any
+
+from ..core import db
+from ..core.owner_scope import owner_filter
+
+#: Longest position or duration kept (a week: audiobooks are long).
+_MAX_SECONDS = 7 * 24 * 3600
+
+
+def _seconds(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return min(number, _MAX_SECONDS) if math.isfinite(number) and number > 0 else 0.0
 
 
 class PersonalMixin:
     if TYPE_CHECKING:
+        download_dir: str
         log: Any
+        _is_approved_path: Any
+        _remember_tracklist: Any
 
     def _personal_owner(self) -> str:
         return getattr(self, "owner", "") or ""
@@ -26,22 +46,129 @@ class PersonalMixin:
         entry = entry if isinstance(entry, dict) else {}
         ok = listening.record(self._personal_owner(), entry)
         # The piece sent when a song stops being the current one may make a
-        # Last.fm scrobble. Desktop only: over --web (where _ws_broadcast is
-        # set) the account would be the server's, not the listener's.
+        # scrobble (Last.fm, Libre.fm) or a ListenBrainz listen. Desktop only:
+        # over --web (where _ws_broadcast is set) the accounts would be the
+        # server's, not the listener's.
         if entry.get("outcome") and getattr(self, "_ws_broadcast", None) is None:
-            try:
-                from ..core import scrobbler
+            from ..core import listenbrainz, scrobbler
 
-                scrobbler.service().listened(entry)
-            except Exception:
-                pass
+            for target in (
+                scrobbler.service,
+                scrobbler.librefm_service,
+                listenbrainz.service,
+            ):
+                try:
+                    target().listened(entry)
+                except Exception:
+                    pass
         return {"status": "ok" if ok else "ignored"}
 
     def clear_listening_record(self) -> dict:
         from ..core import listening
 
         listening.clear(self._personal_owner())
+        db.set_meta(f"resume:{self._personal_owner()}", "")
         return {"status": "ok"}
+
+    # ── Resume ──────────────────────────────────────────────────────────────
+
+    def save_resume_state(self, state: dict) -> dict:
+        """Where the Player stopped. A record with no local file is ignored."""
+        from ..core.player_playlists import is_remote
+
+        if not isinstance(state, dict):
+            return {"status": "error", "error": "The state must be an object."}
+        path = state.get("path")
+        if (
+            not isinstance(path, str)
+            or not 0 < len(path) <= 4096
+            or "\0" in path
+            or "://" in path
+            or is_remote(path)
+        ):
+            return {"status": "ok", "saved": False}
+        duration = _seconds(state.get("duration_s"))
+        position = _seconds(state.get("position_s"))
+        record = {
+            "path": path,
+            **{
+                key: str(state.get(key) or "")[:500]
+                for key in ("title", "artist", "album")
+            },
+            "position_s": min(position, duration) if duration else position,
+            "duration_s": duration,
+        }
+        db.set_meta(f"resume:{self._personal_owner()}", db.dumps(record))
+        return {"status": "ok", "saved": True}
+
+    def get_resume_state(self) -> dict:
+        """`state` is null when there is none, or its file is gone or not
+        one the caller may open."""
+        owner = self._personal_owner()
+        record = db.loads(db.get_meta(f"resume:{owner}"), None)
+        if isinstance(record, dict):
+            real = os.path.realpath(str(record.get("path") or ""))
+            allowed = (
+                owner_filter(
+                    owner, self.download_dir, getattr(self, "account_roots", None)
+                )(real)
+                if owner
+                else self._is_approved_path(real)
+            )
+            if allowed and os.path.isfile(real):
+                return {"status": "ok", "state": record}
+        return {"status": "ok", "state": None}
+
+    # ── Similar songs ───────────────────────────────────────────────────────
+
+    def get_similar_songs(
+        self, path: str, exclude: list | None = None, limit: int = 20
+    ) -> dict:
+        """Library songs to play after `path` (core/song_radio.py), without
+        the ones in `exclude`. None for a file outside the Library."""
+        from datetime import datetime
+
+        from ..core import listening, personal_home, player_favorites, song_radio
+
+        if not isinstance(path, str) or not path:
+            return {"status": "error", "error": "No song given.", "songs": []}
+        try:
+            limit = max(1, min(100, int(limit)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 20
+        skip = {
+            p
+            for p in (exclude[:50_000] if isinstance(exclude, list) else [])
+            if isinstance(p, str)
+        }
+        owner = self._personal_owner()
+        try:
+            library = personal_home.library_songs(getattr(self, "account_roots", None))
+            seed = next((r for r in library if r["path"] == path), None)
+            if seed is None:
+                return {"status": "ok", "songs": []}
+            plays: dict[str, tuple[float, float]] = {}
+            for r in listening.rows(owner):
+                count, last = plays.get(r["track_key"], (0, 0.0))
+                day = datetime.fromisoformat(r["day"]).timestamp()
+                plays[r["track_key"]] = (count + (r["plays"] or 0), max(last, day))
+            # The day says nothing of the hour: the sessions do.
+            for s in listening.sessions(owner):
+                count, last = plays.get(s["track_key"], (0, 0.0))
+                plays[s["track_key"]] = (count, max(last, float(s["at"])))
+            songs = song_radio.rank(
+                seed,
+                library,
+                skip,
+                limit,
+                datetime.now(),
+                favorites={f["path"] for f in player_favorites.list_favorites(owner)},
+                plays=plays,
+            )
+            return {"status": "ok", "songs": [personal_home.song(r) for r in songs]}
+        except Exception as e:
+            self.log(f"[player] could not find similar songs: {e}", "error")
+            return {"status": "error", "error": str(e), "songs": []}
 
     # ── Home ────────────────────────────────────────────────────────────────
 
@@ -59,6 +186,7 @@ class PersonalMixin:
                     self._personal_owner(),
                     session=str(session or ""),
                     recommend=bool(recommend),
+                    roots=getattr(self, "account_roots", None),
                 ),
             }
         except Exception as e:
@@ -74,13 +202,73 @@ class PersonalMixin:
         try:
             tracks = personal_home.recommended(
                 self._personal_owner(),
-                personal_home.library_songs(),
+                personal_home.library_songs(getattr(self, "account_roots", None)),
                 datetime.now(),
                 refresh=bool(refresh),
             )
             return {"status": "ok", "tracks": tracks}
         except Exception as e:
             return {"status": "error", "error": str(e), "tracks": []}
+
+    def find_missing_album_songs(self, path: str = "") -> dict:
+        """The songs every incomplete album on Home is missing, looked up in
+        the catalogue (core/album_completion.py) and kept as one tracklist:
+        nothing is queued here. The page queues `tracks` under `list_id`,
+        as an album page's Download All does. `path`, a song of the caller's
+        library, limits it to that song's album."""
+        from ..core import album_completion, personal_home
+        from ..core.loop_runner import run_sync
+        from ..core.metadata_fallback import get_url_with_fallback
+        from ..core.tracklist import metadata_client_for
+        from .search import search_metadata_async
+
+        async def search(query: str) -> list[dict]:
+            found = await search_metadata_async(query, limit=10)
+            return list(found.get("albums") or [])
+
+        async def fetch(url: str) -> list:
+            result = await get_url_with_fallback(url, lambda: metadata_client_for(url))
+            return list(result[1]) if result and len(result) > 1 else []
+
+        try:
+            library = personal_home.library_songs(getattr(self, "account_roots", None))
+            if path:
+                song = next((s for s in library if s["path"] == path), None)
+                if song is None:
+                    return {
+                        "status": "error",
+                        "error": "That song is not in your library.",
+                    }
+                key = personal_home.album_key(song)
+                library = [s for s in library if personal_home.album_key(s) == key]
+            plans = run_sync(
+                album_completion.plan_missing_songs_async(
+                    library,
+                    search,
+                    fetch,
+                ),
+                timeout=600,
+            )
+        except Exception as e:
+            self.log(f"[home] could not look the incomplete albums up: {e}", "error")
+            return {"status": "error", "error": str(e)}
+        tracks = [t for p in plans if p.found for t in p.missing]
+        list_id = self._remember_tracklist(tracks, "", "") if tracks else None
+        return {
+            "status": "ok",
+            **album_completion.summary(plans),
+            "list_id": list_id,
+            "tracks": [
+                {
+                    "id": getattr(t, "id", "") or "",
+                    "title": getattr(t, "title", "") or "",
+                    "artist": getattr(t, "artists", "") or "",
+                    "album": getattr(t, "album", "") or "",
+                    "url": getattr(t, "external_url", "") or "",
+                }
+                for t in tracks
+            ],
+        }
 
     def save_home_layout(
         self, order: list | None = None, visible: dict | None = None
@@ -157,10 +345,35 @@ class PersonalMixin:
         )
         if pin is None:
             return {"status": "error", "error": "This pin is gone.", "songs": []}
-        songs = personal_home.pin_songs(owner, pin, personal_home.library_songs())
+        songs = personal_home.pin_songs(
+            owner,
+            pin,
+            personal_home.library_songs(getattr(self, "account_roots", None)),
+        )
         return {"status": "ok", "songs": songs}
 
     # ── Listener profile ────────────────────────────────────────────────────
+
+    def get_listening_rewind(self, year: int) -> dict:
+        """The caller's "year in music" (core/listener_profile.py
+        `rewind`)."""
+        from ..core import listener_profile
+
+        # bool is an int, and not a year.
+        if type(year) is not int or not 1970 <= year <= date.today().year:
+            return {"status": "error", "error": "Invalid year."}
+        try:
+            return {
+                "status": "ok",
+                **listener_profile.rewind(
+                    self._personal_owner(),
+                    year,
+                    roots=getattr(self, "account_roots", None),
+                ),
+            }
+        except Exception as e:
+            self.log(f"[rewind] could not read the listening record: {e}", "error")
+            return {"status": "error", "error": str(e)}
 
     def get_listener_profile(self) -> dict:
         """Totals and streaks, the last 30 days and 12 months, taste,
@@ -169,7 +382,13 @@ class PersonalMixin:
         from ..core import listener_profile
 
         try:
-            return {"status": "ok", **listener_profile.profile(self._personal_owner())}
+            return {
+                "status": "ok",
+                **listener_profile.profile(
+                    self._personal_owner(),
+                    roots=getattr(self, "account_roots", None),
+                ),
+            }
         except Exception as e:
             self.log(f"[profile] could not read the listening record: {e}", "error")
             return {"status": "error", "error": str(e)}

@@ -67,30 +67,60 @@ MornyeDownloader: Any | None = None
 _BUILTIN_LYRICS_PROVIDERS = (
     "spotify",
     "apple",
-    "deezer",
+    "lyricsplus",
+    "lrcred",
     "genius",
-    "netease",
     "qq",
-    "youtube",
     "kugou",
-    "musixmatch",
-    "amazon",
     "lrclib",
     "binilyrics",
     "unison",
     "jiosaavn",
 )
+#: Names once accepted that no source answers to: scripts and saved profiles
+#: still hold them, so they are warned about rather than refused.
+_RETIRED_LYRICS_PROVIDERS = ("deezer", "netease", "youtube", "musixmatch", "amazon")
+_DEFAULT_LYRICS_PROVIDERS = ("apple", "binilyrics", "lrclib")
 
 
 def _lyrics_provider_arg(value: str) -> str:
     value = str(value).strip()
-    if value in _BUILTIN_LYRICS_PROVIDERS:
+    if value in _BUILTIN_LYRICS_PROVIDERS + _RETIRED_LYRICS_PROVIDERS:
         return value
-    if value.startswith("ext:") and len(value) > len("ext:"):
-        return value
+    for prefix in ("ext:", "flacora:"):
+        if value.startswith(prefix) and len(value) > len(prefix):
+            return value
     raise argparse.ArgumentTypeError(
         f"invalid choice: {value!r} (choose from "
-        f"{', '.join(_BUILTIN_LYRICS_PROVIDERS)}, or ext:<extension name>)"
+        f"{', '.join(_BUILTIN_LYRICS_PROVIDERS)}, ext:<extension name> "
+        "or flacora:<Flacora extension id>)"
+    )
+
+
+def _drop_retired_lyrics_providers(providers: list[str]) -> list[str]:
+    """`providers` without the retired names, with a warning naming them;
+    the defaults when nothing else was given."""
+    retired = [p for p in providers if p in _RETIRED_LYRICS_PROVIDERS]
+    if not retired:
+        return providers
+    print(
+        f"Warning: ignoring lyrics provider(s) that no longer exist: "
+        f"{', '.join(retired)}",
+        file=sys.stderr,
+    )
+    kept = [p for p in providers if p not in retired]
+    return kept or list(_DEFAULT_LYRICS_PROVIDERS)
+
+
+def _enrich_provider_arg(value: str) -> str:
+    value = str(value).strip()
+    if value in ("deezer", "apple"):
+        return value
+    if value.startswith("flacora:") and len(value) > len("flacora:"):
+        return value
+    raise argparse.ArgumentTypeError(
+        f"invalid choice: {value!r} (choose from deezer, apple, "
+        "or flacora:<Flacora metadata extension id>)"
     )
 
 
@@ -373,14 +403,47 @@ def _coerce_log_level(value: str | int) -> int:
 #: WARNING so the default level can be INFO and stay readable; --verbose
 #: lifts the pin, because a network problem is exactly when their frames
 #: are worth reading.
-_NOISY_LIBRARY_LOGGERS = ("httpx", "httpcore", "hpack", "urllib3", "asyncio")
+_NOISY_LIBRARY_LOGGERS = (
+    "httpx",
+    "httpx2",
+    "httpcore",
+    "httpcore2",
+    "hpack",
+    "urllib3",
+    "asyncio",
+)
+
+#: Loggers that copy httpx's per-request line ("HTTP Request: GET … 200 OK")
+#: themselves. The utilities extension's signed session logs one at INFO for
+#: every gateway call: a single Qobuz lookup printed 38 of them. Only those
+#: lines are dropped, the rest of what these loggers say is kept.
+_REQUEST_TRACE_LOGGERS = ("mornye.core.signed_session_mobile",)
+
+
+class _RequestTraceFilter(logging.Filter):
+    """Drops "HTTP Request:" lines below WARNING, as the httpx pin does."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.WARNING or not str(record.msg).startswith(
+            "HTTP Request:"
+        )
+
+
+_REQUEST_TRACE_FILTER = _RequestTraceFilter()
 
 
 def _quiet_noisy_libraries(level: int) -> None:
     """Pins third-party loggers to WARNING unless we are debugging."""
-    pinned = logging.NOTSET if level <= logging.DEBUG else logging.WARNING
+    debugging = level <= logging.DEBUG
+    pinned = logging.NOTSET if debugging else logging.WARNING
     for name in _NOISY_LIBRARY_LOGGERS:
         logging.getLogger(name).setLevel(pinned)
+    for name in _REQUEST_TRACE_LOGGERS:
+        logger = logging.getLogger(name)
+        if debugging:
+            logger.removeFilter(_REQUEST_TRACE_FILTER)
+        elif _REQUEST_TRACE_FILTER not in logger.filters:
+            logger.addFilter(_REQUEST_TRACE_FILTER)
 
 
 def _resolve_log_level(
@@ -804,6 +867,14 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         help="Launch graphical user interface (GUI)",
     )
     parser.add_argument(
+        "--self-update",
+        action="store_true",
+        default=False,
+        help="Update Mornye to the latest release, the way it was installed "
+        "(pip, pipx, uv, the .dmg app, the Windows installer, the AppImage "
+        "or a single-file build)",
+    )
+    parser.add_argument(
         "--web",
         action="store_true",
         default=False,
@@ -896,13 +967,14 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
     lyrics_grp.add_argument(
         "--lyrics-providers",
         nargs="+",
-        default=pd.get("lyrics_providers", ["apple", "binilyrics", "lrclib"]),
+        default=pd.get("lyrics_providers", list(_DEFAULT_LYRICS_PROVIDERS)),
         dest="lyrics_providers",
         type=_lyrics_provider_arg,
         metavar="PROVIDER",
         help=(
             f"in order of preference: {', '.join(_BUILTIN_LYRICS_PROVIDERS)}, "
-            "or ext:<name> for an installed extension that supplies lyrics"
+            "ext:<name> for an installed extension that supplies lyrics, or "
+            "flacora:<id> for a Flacora lyrics extension"
         ),
     )
     lyrics_grp.add_argument(
@@ -983,7 +1055,12 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         nargs="+",
         default=pd.get("enrich_providers", ["deezer", "apple"]),
         dest="enrich_providers",
-        choices=["deezer", "apple"],
+        type=_enrich_provider_arg,
+        metavar="PROVIDER",
+        help=(
+            "deezer, apple, and flacora:<id> for a Flacora metadata extension "
+            "(run on the FLAC after tagging, in this order)"
+        ),
     )
     enrich_grp.add_argument(
         "--animated-artwork",
@@ -1136,6 +1213,15 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         "deleted only once the replacement is on disk — if every provider "
         "fails, the original is put back. Implies --verify-hires, and only "
         "applies when a Hi-Res quality was requested.",
+    )
+    verify_grp.add_argument(
+        "--check-clean-edits",
+        action="store_true",
+        dest="check_clean_edits",
+        default=pd.get("check_clean_edits", False),
+        help="For explicit tracks, compare the download with short iTunes/Deezer "
+        "previews and refuse a censored version (the next extension is tried). "
+        "Needs ffmpeg and adds some seconds per explicit track.",
     )
 
     # ── Retry ────────────────────────────────────────────────────────────────
@@ -1352,7 +1438,9 @@ def parse_args(profile_defaults: dict | None = None) -> argparse.Namespace:
         "Placeholders: {folder} {succeeded} {failed}",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.lyrics_providers = _drop_retired_lyrics_providers(args.lyrics_providers)
+    return args
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1572,6 +1660,9 @@ def _subscription_downloader(profile_defaults: dict, output_dir_override: str | 
     means reading them from the profile/config like every other run does.
     """
     pd = profile_defaults or {}
+    lyrics_providers = _drop_retired_lyrics_providers(
+        pd.get("lyrics_providers") or list(_DEFAULT_LYRICS_PROVIDERS)
+    )
 
     async def _download(url: str, sub_output_dir: str) -> None:
         destination = output_dir_override or sub_output_dir or pd.get("output_dir")
@@ -1602,8 +1693,7 @@ def _subscription_downloader(profile_defaults: dict, output_dir_override: str | 
             output_path=None,
             allow_fallback=pd.get("allow_fallback", True),
             embed_lyrics=pd.get("embed_lyrics", True),
-            lyrics_providers=pd.get("lyrics_providers")
-            or ["apple", "binilyrics", "lrclib"],
+            lyrics_providers=lyrics_providers,
             apple_lyrics_word_by_word=pd.get("apple_lyrics_word_by_word", True),
             save_lrc=pd.get("save_lrc", False),
             lrc_library_dir=pd.get("lrc_library_dir") or None,
@@ -1640,6 +1730,7 @@ def _subscription_downloader(profile_defaults: dict, output_dir_override: str | 
             auto_rate_limit_cooldown=pd.get("auto_rate_limit_cooldown", True),
             verify_hires=pd.get("verify_hires", False),
             redownload_fake_hires=pd.get("redownload_fake_hires", False),
+            check_clean_edits=pd.get("check_clean_edits", False),
         )
 
     return _download
@@ -1926,6 +2017,7 @@ async def _run_download_async(
     extension_quality: dict[str, str] | None = None,
     verify_hires: bool = False,
     redownload_fake_hires: bool = False,
+    check_clean_edits: bool = False,
     save_lrc: bool = False,
     lrc_library_dir: str | None = None,
     save_canvas: bool = False,
@@ -2089,6 +2181,7 @@ async def _run_download_async(
         auto_rate_limit_cooldown=auto_rate_limit_cooldown,
         verify_hires=verify_hires,
         redownload_fake_hires=redownload_fake_hires,
+        check_clean_edits=check_clean_edits,
         save_lrc=save_lrc,
         lrc_library_dir=lrc_library_dir,
         save_canvas=save_canvas,
@@ -2357,6 +2450,7 @@ async def run_download_from_cfg(
             extension_quality=dict(cfg.get("extension_quality") or {}),
             verify_hires=cfg.get("verify_hires", False),
             redownload_fake_hires=cfg.get("redownload_fake_hires", False),
+            check_clean_edits=cfg.get("check_clean_edits", False),
         )
         request = DownloadRequest(
             sources=_as_source_list(cfg["url"]),
@@ -2410,6 +2504,57 @@ async def _cli_tui() -> None:
     return
 
 
+#: Download flags `mornye --web` also honours, as (flag, setting, kind).
+#: The web server takes its settings from the page, so these used to be
+#: parsed by nobody under --web and silently dropped (issue #301). They are
+#: handed on as MORNYE_<SETTING>, which the server already reads for every
+#: setting the page does not send (core/env_settings.py).
+_WEB_DOWNLOAD_FLAGS: tuple[tuple[str, str, str], ...] = (
+    ("--save-lrc", "save_lrc", "flag"),
+    ("--lrc-dir", "lrc_library_dir", "value"),
+    ("--save-canvas", "save_canvas", "flag"),
+    ("--canvas-dir", "canvas_library_dir", "value"),
+    ("--canvas-providers", "canvas_providers", "list"),
+)
+
+
+def _apply_web_download_flags(
+    argv: list[str], environ: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Copy the download flags given alongside --web into the environment.
+
+    A variable the container already sets wins over the flag only when the
+    flag is absent: an explicit flag on the command line is the newer word.
+    Returns what was set, for logging and tests.
+    """
+    from .core.env_settings import env_name
+
+    target = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    for flag, setting, kind in _WEB_DOWNLOAD_FLAGS:
+        if kind == "flag":
+            parser.add_argument(flag, dest=setting, action="store_true", default=None)
+        elif kind == "list":
+            parser.add_argument(flag, dest=setting, nargs="+", default=None)
+        else:
+            parser.add_argument(flag, dest=setting, default=None)
+    parsed, _ = parser.parse_known_args(argv)
+    applied: dict[str, str] = {}
+    for _flag, setting, kind in _WEB_DOWNLOAD_FLAGS:
+        value = getattr(parsed, setting)
+        if value is None:
+            continue
+        if kind == "flag":
+            text = "true"
+        elif kind == "list":
+            text = ",".join(str(v) for v in value)
+        else:
+            text = str(value)
+        target[env_name(setting)] = text
+        applied[env_name(setting)] = text
+    return applied
+
+
 async def _cli_web() -> None:
     """The --web command, as amain runs it (split out of amain, M2)."""
     # --host/--port need the parsed args (argparse), not a raw sys.argv
@@ -2426,6 +2571,7 @@ async def _cli_web() -> None:
     web_parser.add_argument("--web-token", dest="token", default=None)
     web_parser.add_argument("--web-multiuser", dest="multiuser", action="store_true")
     web_args, _ = web_parser.parse_known_args(sys.argv[1:])
+    _apply_web_download_flags(sys.argv[1:])
 
     try:
         from .webapp import resolve_web_token
@@ -2738,7 +2884,9 @@ async def _cli_health_check() -> None:
         print("Extensions:")
         print_extension_health_report(extension_rows)
         print("Lyrics:")
-    results = await run_health_check(hc_args.lyrics_providers)
+    results = await run_health_check(
+        _drop_retired_lyrics_providers(hc_args.lyrics_providers or []) or None
+    )
     print_health_report(results)
     if not all(r.ok for r in results) or not all(row["ok"] for row in extension_rows):
         sys.exit(1)
@@ -2794,6 +2942,118 @@ def _cli_ext_dry_run() -> None:
     if not report.passed:
         sys.exit(1)
     return
+
+
+def _cli_wait_for_cloakbrowser() -> None:
+    """Installing a Flacora extension starts CloakBrowser's download in the
+    background; a command that exits right after would cut it off, so the
+    CLI waits for it here (Ctrl+C skips: the next install or run resumes)."""
+    from .extensions import cloakbrowser
+
+    current = cloakbrowser.status()
+    if current["state"] == "installing":
+        print("Downloading CloakBrowser for Flacora extensions (Ctrl+C to skip)...")
+        shown = -1
+        try:
+            while cloakbrowser.wait(5.0):
+                percent = cloakbrowser.status()["progress"]
+                if percent // 10 != shown // 10:
+                    print(f"  {percent}%", flush=True)
+                    shown = percent
+        except KeyboardInterrupt:
+            print(
+                "\nSkipped: CloakBrowser installs with the next Flacora install or run."
+            )
+            return
+        current = cloakbrowser.status()
+    if current["state"] == "installed":
+        print(f"CloakBrowser: {current['path']}")
+    elif current["state"] in ("failed", "unsupported"):
+        print(f"CloakBrowser could not be installed: {current['error']}")
+
+
+def _cli_flacora() -> None:
+    """--flacora-install/-list/-remove/-set/-enable/-disable: manage Flacora extensions."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        "--flacora-install", dest="install", action="extend", nargs="+", default=[]
+    )
+    parser.add_argument("--flacora-list", dest="list", action="store_true")
+    parser.add_argument("--flacora-remove", dest="remove", default=None)
+    parser.add_argument(
+        "--flacora-set",
+        dest="assign",
+        nargs=2,
+        metavar=("ID", "KEY=VALUE"),
+        default=None,
+    )
+    args, _ = parser.parse_known_args(sys.argv[1:])
+
+    from .extensions import flacora
+
+    status = 0
+    try:
+        for package in args.install:
+            # One bad package does not stop the others.
+            try:
+                installed = flacora.install_package(package)
+            except (flacora.FlacoraError, OSError) as e:
+                print(f"Not installed: {package}: {e}", file=sys.stderr)
+                status = 1
+                continue
+            m = installed.manifest
+            problem = flacora.status_problem(installed)
+            print(f"Installed {m.name} {m.version}: {flacora.usage(installed)}")
+            if m.is_lookup:
+                flag = (
+                    "--lyrics-providers" if m.kind == "lyrics" else "--enrich-providers"
+                )
+                print(f"  Use it with {flag} ... {flacora.LOOKUP_PREFIX}{m.id}")
+            if problem:
+                print(f"  Not usable here: {problem}")
+        if args.install:
+            _cli_wait_for_cloakbrowser()
+        if args.remove:
+            if flacora.remove(args.remove):
+                print(f"Removed {args.remove}")
+            else:
+                print(
+                    f"Error: Flacora extension {args.remove!r} is not installed",
+                    file=sys.stderr,
+                )
+                status = 1
+        if args.assign:
+            ext_id, assignment = args.assign
+            key, sep, value = assignment.partition("=")
+            if not sep:
+                raise flacora.FlacoraError("use --flacora-set ID KEY=VALUE")
+            flacora.save_option_pick(ext_id, key.strip(), value.strip())
+            print(f"{ext_id}: {key.strip()} = {value.strip()}")
+    except (OSError, flacora.FlacoraError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    acted = args.install or args.remove or args.assign
+    if args.list or not acted:
+        installed_all = flacora.load_installed()
+        if not installed_all:
+            print("No Flacora extensions installed (--flacora-install FILE.fext).")
+        for installed in installed_all:
+            m = installed.manifest
+            problem = flacora.status_problem(installed)
+            state = flacora.usage(installed) if problem is None else problem
+            print(f"{m.id:24} {m.name} {m.version} [{m.kind}] — {state}")
+            if m.services:
+                print(f"    services: {', '.join(m.services)}")
+            picks = flacora.load_option_picks(m.id)
+            for option in m.options:
+                if option.is_quality:
+                    print(f"    {option.key}: follows the download quality setting")
+                    continue
+                current = picks.get(option.key) or option.default_value()
+                values = "/".join(c.value for c in option.choices)
+                print(f"    {option.key} = {current}  ({values})")
+    sys.exit(status)
 
 
 def _cli_trust_key_add() -> None:
@@ -3125,6 +3385,9 @@ async def amain() -> None:
         except Exception:
             pass
 
+    if "--self-update" in sys.argv:
+        sys.exit(_cli_self_update())
+
     if "--gui" in sys.argv:
         _cli_gui()
         return
@@ -3193,6 +3456,18 @@ async def amain() -> None:
 
     if "--ext-dry-run" in sys.argv:
         _cli_ext_dry_run()
+        return
+
+    if any(
+        a in sys.argv
+        for a in (
+            "--flacora-install",
+            "--flacora-list",
+            "--flacora-remove",
+            "--flacora-set",
+        )
+    ):
+        _cli_flacora()
         return
 
     if "--trust-key-add" in sys.argv:
@@ -3474,6 +3749,7 @@ async def amain() -> None:
             extension_quality=extension_quality,
             verify_hires=args.verify_hires,
             redownload_fake_hires=args.redownload_fake_hires,
+            check_clean_edits=args.check_clean_edits,
             # Each --notify* flag falls back to its MORNYE_NOTIFY* variable,
             # so a container is configured the same way as a command line.
             notify=resolve_notify_kind(args.notify) or None,
@@ -3539,6 +3815,7 @@ async def amain() -> None:
                 "auto_rate_limit_cooldown": args.auto_rate_limit_cooldown,
                 "verify_hires": args.verify_hires,
                 "redownload_fake_hires": args.redownload_fake_hires,
+                "check_clean_edits": args.check_clean_edits,
                 "save_lrc": args.save_lrc,
                 "lrc_library_dir": args.lrc_library_dir,
                 "save_canvas": args.save_canvas,
@@ -3555,12 +3832,56 @@ async def amain() -> None:
         await watch_forever(_run_once, args.watch)
 
 
+def _cli_self_update() -> int:
+    """`mornye --self-update`: updates this copy, the way it was installed."""
+    from . import __version__
+    from .core import self_update
+
+    info = self_update.current_install()
+    print(f"Mornye {__version__} — installed as: {info.label}")
+    if not info.auto:
+        print(info.hint)
+        return 1
+    try:
+        release = self_update.latest_release()
+    except Exception as exc:
+        print(f"Could not reach GitHub: {exc}")
+        return 1
+    if not self_update.is_newer(release.version, __version__):
+        print(f"Already up to date (latest release: {release.version}).")
+        return 0
+    print(f"Updating to {release.version}…")
+
+    def progress(stage: str, percent: int, message: str) -> None:
+        line = f"{message} {percent}%" if percent >= 0 else message
+        print(f"\r{line:<60}", end="" if stage == "download" else "\n", flush=True)
+
+    result = self_update.apply_update(info, release, progress, relaunch=False)
+    print()
+    print(result.message)
+    return 0 if result.ok else 1
+
+
 def main() -> None:
     for stream_name in ("stdin", "stdout", "stderr"):
         stream = getattr(sys, stream_name, None)
         if stream is not None and hasattr(stream, "reconfigure"):
             with contextlib.suppress(Exception):
                 stream.reconfigure(encoding="utf-8", errors="replace")
+
+    # `mornye link ...` talks to the running server (tools/link_cli.py): no
+    # banner, update check or extension bootstrap, so scripts can read it.
+    if sys.argv[1:2] == ["link"]:
+        from .tools.link_cli import run as link_cli
+
+        sys.exit(link_cli(sys.argv[2:]))
+
+    # Flacora extensions (and the browsers they open) run in process groups
+    # of their own: stop the ones a previous run left, and this run's on exit.
+    with contextlib.suppress(Exception):
+        from .extensions import flacora
+
+        flacora.install_exit_handlers()
 
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(amain())

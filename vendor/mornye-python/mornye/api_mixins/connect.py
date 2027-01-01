@@ -114,15 +114,15 @@ class ConnectMixin:
         try:
             desktop = getattr(self, "_window", None) is not None
             kind = "window" if desktop and kind == "window" else "browser"
-            if not (name or "").strip() and kind == "window":
-                from ..link_server import computer_name
-
-                name = computer_name()
+            if kind == "window":
+                name = self._connect_computer_name(name)
             hub = self._connect_hub()
             hub.expire()
             self._connect_attach_server(hub)
             device_id = str(device_id or "")
-            snap = hub.register(device_id, name or "", kind)
+            snap = hub.register(
+                device_id, name or "", kind, can_play=self._connect_page_plays(kind)
+            )
             device = hub.device(device_id)
             assert device is not None
             return _ok(
@@ -148,11 +148,28 @@ class ConnectMixin:
         except Exception as exc:
             return _error(exc)
 
+    def _connect_computer_name(self, name: str) -> str:
+        """The desktop window and this computer's Link server share one
+        name: the one chosen in the window becomes the server's too, and a
+        window with none takes the server's (MORNYE_LINK_NAME, else the
+        host name)."""
+        link = getattr(self, "_link", None)
+        if link is None:
+            from ..link_server import computer_name
+
+            return (name or "").strip() or computer_name()
+        server = link()
+        if (name or "").strip():
+            server.set_name(name)
+        return server.name
+
     def connect_rename(self, device_id: str, name: str) -> dict:
         try:
-            return _ok(
-                **self._connect_hub().rename(str(device_id or ""), str(name or ""))
-            )
+            device_id = str(device_id or "")
+            device = self._connect_hub().device(device_id)
+            if device is not None and device.kind == "window":
+                name = self._connect_computer_name(str(name or ""))
+            return _ok(**self._connect_hub().rename(device_id, str(name or "")))
         except Exception as exc:
             return _error(exc)
 
@@ -190,11 +207,48 @@ class ConnectMixin:
 
         attach_server_devices(hub)
 
+    def _connect_page_plays(self, kind: str) -> bool:
+        """A web page is somewhere to play unless the admin turned that off
+        (Settings → Mornye Connect); the desktop window always is."""
+        if kind != "browser" or not self._connect_web():
+            return True
+        from ..core.connect import speaker
+
+        return speaker.web_players_enabled()
+
+    def connect_web_players_set(self, enabled: bool) -> dict:
+        """Lets the web pages show up in "Play on", or not (admin-only over
+        HTTP: webapp.py's CONNECT_ADMIN_METHODS). The pages open now follow
+        at once."""
+        try:
+            if not self._connect_web():
+                raise CommandError("invalid", "Web players are for --web only")
+            from ..core.connect import speaker
+
+            speaker.set_web_players_enabled(bool(enabled))
+            hub = self._connect_hub()
+            plays = speaker.web_players_enabled()
+            for device in hub.snapshot()["devices"]:
+                if device["kind"] == "browser" and device["canPlay"] != plays:
+                    hub.register(
+                        device["id"], device["name"], "browser", can_play=plays
+                    )
+            return self.connect_speaker_status()
+        except Exception as exc:
+            return _error(exc)
+
     def connect_speaker_status(self) -> dict:
         """Settings → Mornye Connect: the server speaker switch."""
         try:
             if not self._connect_web():
-                return _ok(supported=False, enabled=False, available=False, reason="")
+                return _ok(
+                    supported=False,
+                    enabled=False,
+                    available=False,
+                    reason="",
+                    webPlayers=True,
+                    webPlayersForced=False,
+                )
             from ..core.connect import speaker
 
             available, reason = speaker.speaker_available()
@@ -204,6 +258,8 @@ class ConnectMixin:
                 forced=speaker.forced_by_env(),
                 available=available,
                 reason=reason,
+                webPlayers=speaker.web_players_enabled(),
+                webPlayersForced=speaker.web_players_forced_off(),
             )
         except Exception as exc:
             return _error(exc)
@@ -310,6 +366,31 @@ class ConnectMixin:
         except Exception as exc:
             return _error(exc)
 
+    def connect_song_info(self, device_id: str, track: Any) -> dict:
+        """Tags, cover, quality and lyrics of a song (a TrackRef) another
+        computer plays and this library has no file for, asked of it."""
+        try:
+            from ..core.connect.link_peers import PEER_PREFIX, get_link_peers
+
+            ref = TrackRef.from_json(track)
+            device_id = str(device_id or "")
+            server_id = device_id.removeprefix(PEER_PREFIX)
+            # Only a computer this account sees, and only its own song ids. A
+            # page may register under any id, but never as this kind.
+            device = self._connect_hub().device(device_id)
+            if (
+                ref is None
+                or not ref.songId
+                or ref.serverId != server_id
+                or device is None
+                or device.kind != "mornye"
+                or (link := get_link_peers().connection(server_id)) is None
+            ):
+                raise CommandError("unavailable", "That device has no details for it")
+            return _ok(**link.song_info(ref.songId))
+        except Exception as exc:
+            return _error(exc)
+
     def connect_resolve(self, queue: Any) -> dict:
         """TrackRefs (a ``play_queue``'s queue) as this account's page plays
         them: one entry per ref, ``None`` where the library lacks the song,
@@ -323,6 +404,11 @@ class ConnectMixin:
                 for q in (queue if isinstance(queue, list) else [])
             ]
             received = received_files(link_dir() / "received")
+            # A song a phone is still sending plays once it is whole
+            # (prepare_playback waits for it).
+            bridge = getattr(self, "_phone_link_connect", lambda: None)()
+            if bridge is not None:
+                received = {**bridge.arriving_files(), **received}
             resolved = self._connect_catalog().resolve(refs, received)
             # Only what this account may play (the same rule prepare_playback
             # applies): in multi-user mode the library index is machine-wide.

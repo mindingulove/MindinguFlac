@@ -24,7 +24,7 @@ browser-cookie3==0.20.1
 codex-auth==0.1.1
 packaging>=23.0
 pycryptodome>=3.20.0
-yt-dlp[default]>=2026.11.23
+yt-dlp[default]>=2026.12.12
 ytmusicapi>=1.12.4
 imageio-ffmpeg>=0.5.1
 python-dotenv>=1.2.2

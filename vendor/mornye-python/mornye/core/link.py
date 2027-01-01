@@ -7,20 +7,22 @@ behind it; webapi/link.py is the HTTP side and link_server.py runs both.
 - Identity: a self-signed ECDSA P-256 certificate for ``mornye.local``,
   created once under ``<data_dir>/link`` and reused. Phones pin its
   fingerprint, the lowercase hex SHA-256 of the DER certificate.
-- Pairing: the computer shows a 6-digit PIN for five minutes. The phone
-  proves it knows the PIN *and* saw this certificate:
-  ``hex(HMAC-SHA256(key=PIN, msg="mornye-link-pair-v1:" + fp + ":" + id))``,
-  so someone relaying the connection presents another certificate and
-  fails. Five wrong proofs close the window; one request a second per
-  address.
-- Without a PIN (``PairRequests``): the phone asks (``pair/request``) and
-  a person allows it on this computer, or, with "Trust this network" on
-  (``trustNetwork`` in ``server.json``), a device on the local network is
-  paired at once.
+- Pairing: the computer shows a 6-digit PIN for five minutes. Both sides
+  run a key exchange with it (``pair/start``, ``pair/finish``) that takes in
+  the certificate each one sees, so someone relaying the connection fails
+  and learns nothing to try PINs against (core/link_exchange.py). Five wrong
+  confirmations close the window; one start a second per address.
+- Without a PIN (``PairRequests``): the phone asks (``pair/request``,
+  ``pair/reveal``), both screens show the same six digits and a person
+  allows it on this computer. With "Trust this network" on
+  (``trustNetwork`` in ``server.json``), a new device on the local network
+  is paired at once.
 - Devices: every paired phone owns one API key, in ``devices.json``. It
   opens the Subsonic API (as ``apiKey``, as the password of a salted token,
   or as a plain/``enc:`` password, with any username) and the ``/mornye/v1``
   endpoints (``Authorization: Bearer``).
+- Permissions: what a device may do here (core/link_permissions.py), in
+  ``permissions.json``: only the devices narrowed from everything.
 
 Files are replaced atomically and are private to the user where the OS
 allows it.
@@ -44,20 +46,38 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
+from . import link_exchange, link_permissions
+
 logger = logging.getLogger(__name__)
 
 PROTOCOL = 1
-PROOF_CONTEXT = "mornye-link-pair-v1:"
 CERT_FILE = "cert.pem"
 KEY_FILE = "key.pem"
 SERVER_FILE = "server.json"
 DEVICES_FILE = "devices.json"
+PERMISSIONS_FILE = "permissions.json"
 SUBJECT_NAME = "mornye.local"
 VALIDITY_DAYS = 20 * 365 + 5
 MAX_ATTEMPTS = 5
 #: Devices asking to connect without a PIN that can wait at once.
 MAX_PENDING_REQUESTS = 5
 MAX_DEVICE_ID = 200
+#: Key exchanges open at once in a pairing window, one for each address.
+MAX_SESSIONS = 8
+#: How long after ``pair/start`` its ``pair/finish`` may come.
+SESSION_TTL_S = 30.0
+#: How long after ``pair/request`` its ``pair/reveal`` may come.
+REVEAL_TTL_S = 30.0
+#: Starts without a PIN in START_WINDOW_S, for each address and in total.
+#: Every start draws a new code: unlimited ones would find two that match.
+START_WINDOW_S = 600.0
+MAX_STARTS_PER_ADDRESS = 10
+MAX_STARTS = 20
+#: On a trusted network, one address pairs at once this often at most, and
+#: AUTOMATIC_MAX devices in AUTOMATIC_WINDOW_S; the others are asked about.
+AUTOMATIC_INTERVAL_S = 60.0
+AUTOMATIC_WINDOW_S = 600.0
+AUTOMATIC_MAX = 5
 # `lastSeenMs` is written to disk at most this often per device.
 _TOUCH_INTERVAL_MS = 60_000
 
@@ -242,7 +262,8 @@ class Device:
 
 
 class LinkStore:
-    """``server.json`` (server ID, port, name, on/off) and ``devices.json``."""
+    """``server.json`` (server ID, port, name, on/off), ``devices.json`` and
+    ``permissions.json``."""
 
     def __init__(self, directory: Path) -> None:
         self.dir = directory
@@ -256,7 +277,14 @@ class LinkStore:
                 "name": str(raw.get("name") or ""),
                 "enabled": bool(raw.get("enabled", False)),
                 "trustNetwork": bool(raw.get("trustNetwork", False)),
+                # On unless turned off: a server.json from before has none.
+                "acceptDownloads": bool(raw.get("acceptDownloads", True)),
+                "sendFormat": str(raw.get("sendFormat") or ""),
+                "chosenName": str(raw.get("chosenName") or ""),
             }
+            for key in ("directSource", "directServe"):
+                if isinstance(raw.get(key), dict):
+                    self._server[key] = raw[key]
         else:
             self._server = {
                 "serverId": str(uuid.uuid4()),
@@ -283,6 +311,8 @@ class LinkStore:
             except (KeyError, TypeError, ValueError):
                 continue
         self._saved_seen: dict[str, int] = {}
+        #: What the narrowed devices were left; the others may do everything.
+        self._narrowed = self._load_permissions()
 
     # -- server.json --------------------------------------------------------
 
@@ -319,6 +349,84 @@ class LinkStore:
                 self._server["trustNetwork"] = on
                 self._save_server()
 
+    @property
+    def accept_downloads(self) -> bool:
+        """Paired phones may queue downloads here (feature ``downloads``).
+        On unless turned off, so an update changes nothing."""
+        return bool(self._server.get("acceptDownloads", True))
+
+    def set_accept_downloads(self, on: bool) -> None:
+        with self._lock:
+            if self.accept_downloads != on:
+                self._server["acceptDownloads"] = on
+                self._save_server()
+
+    @property
+    def send_format(self) -> str:
+        """The format songs are sent in to phones and other computers
+        (core/connect/link_send_format.py): "" sends them as stored."""
+        return self._server.get("sendFormat", "")
+
+    def set_send_format(self, fmt: str) -> None:
+        with self._lock:
+            if self._server.get("sendFormat", "") != fmt:
+                self._server["sendFormat"] = fmt
+                self._save_server()
+
+    @property
+    def direct_source(self):
+        """Where a phone fetches songs straight from the library's server
+        (core/connect/link_direct.py), or None when it is not set."""
+        from .connect.link_direct import DirectSource
+
+        return DirectSource.parse(self._server.get("directSource"))
+
+    def set_direct_source(self, value: dict[str, str] | None) -> None:
+        """Set (url, mount, secret) or, with None, turn it off."""
+        with self._lock:
+            if value is None:
+                if self._server.pop("directSource", None) is not None:
+                    self._save_server()
+            elif self._server.get("directSource") != value:
+                self._server["directSource"] = dict(value)
+                self._save_server()
+
+    @property
+    def direct_serve(self) -> dict[str, Any]:
+        """This device serving its library to phones (link_direct):
+        ``enabled``, ``port`` and the ``secret`` urls are signed with."""
+        raw = self._server.get("directServe")
+        raw = raw if isinstance(raw, dict) else {}
+        try:
+            port = int(raw.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "port": port if 0 < port < 65536 else 0,
+            "secret": str(raw.get("secret") or ""),
+        }
+
+    def set_direct_serve(self, enabled: bool, port: int, secret: str) -> None:
+        value = {"enabled": bool(enabled), "port": int(port), "secret": secret}
+        with self._lock:
+            if self._server.get("directServe") != value:
+                self._server["directServe"] = value
+                self._save_server()
+
+    @property
+    def chosen_name(self) -> str:
+        """The name chosen for this computer in the desktop window (Settings
+        › Mornye Connect), which the Link server goes by too; empty when
+        none was chosen. ``name`` is the one last advertised."""
+        return self._server.get("chosenName", "")
+
+    def set_chosen_name(self, name: str) -> None:
+        with self._lock:
+            if self._server.get("chosenName", "") != name:
+                self._server["chosenName"] = name
+                self._save_server()
+
     def set_server(self, port: int, name: str) -> None:
         with self._lock:
             if (self._server["port"], self._server["name"]) != (port, name):
@@ -340,21 +448,34 @@ class LinkStore:
         """Pairs (or re-pairs) a device; a re-pair gets a new key, so the
         old one stops working."""
         with self._lock:
-            record = Device(
-                deviceId=device_id,
-                name=name,
-                platform=platform,
-                apiKey=secrets.token_urlsafe(32),
-                pairedMs=now_ms(),
-            )
-            previous = self._devices
-            self._devices = [*(d for d in previous if d.deviceId != device_id), record]
-            try:
-                self._save_devices()
-            except OSError:
-                self._devices = previous
-                raise
-            return record
+            return self._upsert_locked(device_id, name, platform)
+
+    def insert_new(self, device_id: str, name: str, platform: str) -> Device | None:
+        """Pairs a device that is not paired yet; None when it is."""
+        with self._lock:
+            if self.contains(device_id):
+                return None
+            return self._upsert_locked(device_id, name, platform)
+
+    def contains(self, device_id: str) -> bool:
+        return any(d.deviceId == device_id for d in self._devices)
+
+    def _upsert_locked(self, device_id: str, name: str, platform: str) -> Device:
+        record = Device(
+            deviceId=device_id,
+            name=name,
+            platform=platform,
+            apiKey=secrets.token_urlsafe(32),
+            pairedMs=now_ms(),
+        )
+        previous = self._devices
+        self._devices = [*(d for d in previous if d.deviceId != device_id), record]
+        try:
+            self._save_devices()
+        except OSError:
+            self._devices = previous
+            raise
+        return record
 
     def revoke(self, device_id: str) -> bool:
         with self._lock:
@@ -363,7 +484,93 @@ class LinkStore:
                 return False
             self._devices = kept
             self._save_devices()
+            if self._narrowed.pop(device_id, None) is not None:
+                try:
+                    self._save_permissions(self._narrowed)
+                except OSError:
+                    # Left in the file it can only narrow the device again.
+                    logger.warning("[link] permissions not saved", exc_info=True)
             return True
+
+    # -- permissions.json ---------------------------------------------------
+
+    def _load_permissions(self) -> dict[str, list[str]]:
+        """What cannot be read narrows to nothing, never to everything: one
+        entry, or every paired device when the whole file is damaged."""
+        path = self.dir / PERMISSIONS_FILE
+        nothing: dict[str, list[str]] = {d.deviceId: [] for d in self._devices}
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            logger.warning("[link] %s cannot be read", path.name, exc_info=True)
+            return nothing
+        try:
+            entries = json.loads(data)["devices"]
+            return {
+                device_id: (
+                    names
+                    if isinstance(names, list)
+                    and all(isinstance(name, str) for name in names)
+                    else []
+                )
+                for device_id, names in entries.items()
+            }
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            logger.warning(
+                "[link] %s is damaged: paired devices may do nothing until "
+                "their permissions are chosen again",
+                path.name,
+            )
+        try:
+            write_private(path.with_name(path.name + ".bad"), data)
+            self._save_permissions(nothing)
+        except OSError:
+            # Still damaged next time, so still nothing.
+            logger.warning("[link] permissions not saved", exc_info=True)
+        return nothing
+
+    def _save_permissions(self, narrowed: dict[str, list[str]]) -> None:
+        _write_json(self.dir / PERMISSIONS_FILE, {"version": 1, "devices": narrowed})
+
+    def permissions(self, device_id: str) -> dict[str, list[str]]:
+        """``permissions``: those in force; ``chosen``: also those waiting
+        for one they need."""
+        with self._lock:
+            chosen = self._narrowed.get(device_id, link_permissions.PERMISSIONS)
+        return {
+            "permissions": link_permissions.effective(chosen),
+            "chosen": [p for p in link_permissions.PERMISSIONS if p in chosen],
+        }
+
+    def set_permissions(self, device_id: str, changes: dict[str, bool]) -> bool:
+        """Turns the named permissions on or off; False for a device that is
+        not paired. When it cannot be saved nothing changes."""
+        with self._lock:
+            if not self.contains(device_id):
+                return False
+            chosen = {
+                **dict.fromkeys(self.permissions(device_id)["chosen"], True),
+                **changes,
+                # No switch: it must not keep a device narrowed.
+                "relay": True,
+            }
+            names = [p for p in link_permissions.PERMISSIONS if chosen.get(p)]
+            narrowed = {**self._narrowed, device_id: names}
+            if len(names) == len(link_permissions.PERMISSIONS):
+                del narrowed[device_id]
+            self._save_permissions(narrowed)
+            self._narrowed = narrowed
+            return True
+
+    def refusal(self, device_id: str, need: link_permissions.Need) -> str | None:
+        """None when the device may do what ``need`` names now; else the
+        permission its refusal names."""
+        with self._lock:
+            if not self.contains(device_id):
+                return link_permissions.ALL
+            return link_permissions.refusal(self._narrowed.get(device_id), need)
 
     def find(self, matches: Callable[[str], bool]) -> Device | None:
         """The device whose key ``matches``. Every key is tried, so the time
@@ -459,18 +666,14 @@ def authenticate_bearer(store: LinkStore, header: str | None) -> Device | None:
 # ---------------------------------------------------------------------------
 
 
-def pairing_proof(pin: str, fingerprint: str, device_id: str) -> str:
-    message = f"{PROOF_CONTEXT}{fingerprint}:{device_id}".encode()
-    return hmac.new(pin.encode("utf-8"), message, hashlib.sha256).hexdigest()
-
-
 def new_pin() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
 class PairError(Exception):
-    """A refused ``POST /mornye/v1/pair``: ``rate_limited`` (429),
-    ``pairing_closed`` / ``bad_proof`` (403), ``internal`` (500)."""
+    """A refused pairing request: ``invalid`` (400), ``pairing_closed`` /
+    ``session_expired`` / ``bad_proof`` / ``bad_reveal`` (403), ``not_found``
+    (404), ``rate_limited`` (429), ``internal`` (500)."""
 
     def __init__(self, code: str, message: str = "") -> None:
         super().__init__(message or code)
@@ -478,10 +681,21 @@ class PairError(Exception):
 
 
 @dataclass
+class _Session:
+    """A key exchange between its ``start`` and its ``finish``."""
+
+    peer: str
+    device_id: str
+    expires_at: float
+    confirmations: link_exchange.Confirmations
+
+
+@dataclass
 class _Window:
     pin: str
     expires_at: float
     attempts: int
+    sessions: dict[str, _Session] = field(default_factory=dict)
 
 
 class PairingWindow:
@@ -532,16 +746,12 @@ class PairingWindow:
             left = w.expires_at - time.monotonic()
             return {"pin": w.pin, "expiresMs": now_ms() + int(left * 1000)}
 
-    def attempt(
-        self,
-        peer: str,
-        fingerprint: str,
-        device_id: str,
-        proof: str,
-        store: Callable[[], T],
-    ) -> T:
-        """Checks one pairing request. With a valid proof ``store`` runs while
-        the window is held, and the window closes only when it succeeds."""
+    def start(
+        self, peer: str, context: link_exchange.Context, message: object
+    ) -> dict[str, str]:
+        """Answers the message a phone starts an exchange with. It learns
+        nothing about the PIN from the answer, and starting again drops the
+        address's earlier exchange."""
         now = time.monotonic()
         with self._lock:
             self._recent = {
@@ -555,24 +765,57 @@ class PairingWindow:
             window = self._window
             if window is None:
                 raise PairError("pairing_closed")
-            expected = pairing_proof(window.pin, fingerprint, device_id)
-            if not hmac.compare_digest(
-                expected.encode(), proof.strip().lower().encode()
+            window.sessions = {
+                key: s
+                for key, s in window.sessions.items()
+                if now < s.expires_at and s.peer != peer
+            }
+            if len(window.sessions) >= MAX_SESSIONS:
+                raise PairError("rate_limited")
+            try:
+                own, confirmations = link_exchange.answer(context, window.pin, message)
+            except link_exchange.ExchangeError as exc:
+                raise PairError("invalid", str(exc)) from exc
+            session = secrets.token_hex(16)
+            window.sessions[session] = _Session(
+                peer, context.device_id, now + SESSION_TTL_S, confirmations
+            )
+            return {"session": session, "message": own}
+
+    def finish(
+        self, peer: str, session_id: str, confirm: object, store: Callable[[str], T]
+    ) -> tuple[T, str]:
+        """Checks the phone's confirmation for a session, which is gone
+        afterwards. When it is right ``store`` gets the device id while the
+        window is held, and the window closes only when it succeeds. Returns
+        what it stored and this computer's own confirmation."""
+        with self._lock:
+            self._expire_locked()
+            window = self._window
+            if window is None:
+                raise PairError("pairing_closed")
+            session = window.sessions.pop(session_id, None)
+            if (
+                session is None
+                or session.peer != peer
+                or time.monotonic() >= session.expires_at
             ):
+                raise PairError("session_expired")
+            if not session.confirmations.is_phone(confirm):
                 window.attempts += 1
                 if window.attempts >= MAX_ATTEMPTS:
                     self._window = None
                     self.last_ended = ATTEMPTS
                 raise PairError("bad_proof")
             try:
-                value = store()
+                value = store(session.device_id)
             except Exception as exc:
                 raise PairError(
                     "internal", f"The device could not be saved: {exc}"
                 ) from exc
             self._window = None
             self.last_ended = PAIRED
-            return value
+            return value, session.confirmations.computer
 
 
 def is_local_address(address: str) -> bool:
@@ -598,6 +841,8 @@ class PairRequest:
     platform: str
     address: str
     expires_at: float
+    #: The six digits the device shows too.
+    code: str = ""
     status: str = "pending"  # approved, denied, expired
     record: Device | None = None
     done: threading.Event = field(default_factory=threading.Event)
@@ -610,18 +855,118 @@ class PairRequest:
             "name": self.name,
             "platform": self.platform,
             "address": self.address,
+            "code": self.code,
         }
 
 
+@dataclass
+class _Start:
+    """A device that committed to its value and did not reveal it yet."""
+
+    device_id: str
+    address: str
+    commitment: bytes
+    value: bytes
+    expires_at: float
+
+
 class PairRequests:
-    """``POST pair/request``: a device asks, a person allows it (or not) on
-    this computer. At most MAX_PENDING_REQUESTS wait at once, one per
-    address; an unanswered one expires after ``ttl_s``."""
+    """Pairing without a PIN. A device commits to a random value
+    (``start``), reveals it (``reveal``), and then a person who compared the
+    code on both screens allows it or not (``open``, ``answer``). At most
+    MAX_PENDING_REQUESTS wait at once, one per address; an unanswered one
+    expires after ``ttl_s``."""
 
     def __init__(self, ttl_s: float = 120.0) -> None:
         self.ttl_s = ttl_s
         self._lock = threading.Lock()
         self._requests: dict[str, PairRequest] = {}
+        self._starts: dict[str, _Start] = {}
+        #: Addresses and times of the last starts, and of the devices paired
+        #: without asking, oldest first.
+        self._recent_starts: list[tuple[str, float]] = []
+        self._automatic: list[tuple[str, float]] = []
+
+    def start(
+        self, device_id: str, commitment: bytes, address: str
+    ) -> tuple[str, bytes]:
+        """Takes a device's commitment; answers the request's id and this
+        computer's own value. Nobody is asked yet. An address has one start
+        open: a new one replaces it."""
+        now = time.monotonic()
+        with self._lock:
+            self._recent_starts = [
+                (a, at) for a, at in self._recent_starts if now - at < START_WINDOW_S
+            ]
+            own = sum(1 for a, _ in self._recent_starts if a == address)
+            if own >= MAX_STARTS_PER_ADDRESS or len(self._recent_starts) >= MAX_STARTS:
+                raise PairError("rate_limited")
+            self._recent_starts.append((address, now))
+            self._starts = {
+                key: s
+                for key, s in self._starts.items()
+                if now < s.expires_at and s.address != address
+            }
+            # Hex: typed after `mornye link allow`, where a leading "-"
+            # would read as an option.
+            request_id = secrets.token_hex(12)
+            value = link_exchange.new_value()
+            self._starts[request_id] = _Start(
+                device_id, address, commitment, value, now + REVEAL_TTL_S
+            )
+            return request_id, value
+
+    def reveal(
+        self,
+        request_id: str,
+        device_id: str,
+        address: str,
+        fingerprint: str,
+        value: object,
+    ) -> str:
+        """Checks the value a device reveals against its commitment, once;
+        returns the code to compare. ``fingerprint`` is this computer's own
+        certificate, so a commitment made for another one fails."""
+        with self._lock:
+            start = self._starts.pop(request_id, None)
+        if (
+            start is None
+            or start.device_id != device_id
+            or start.address != address
+            or time.monotonic() >= start.expires_at
+        ):
+            raise PairError("not_found")
+        revealed = link_exchange.decode_block(value)
+        if (
+            revealed is None
+            or link_exchange.commitment(device_id, fingerprint, revealed)
+            != start.commitment
+        ):
+            raise PairError("bad_reveal")
+        return link_exchange.compare_code(device_id, fingerprint, revealed, start.value)
+
+    def take_automatic(self, address: str) -> bool:
+        """Whether a new device on a trusted network may pair without asking
+        now, and if so counts it. Not while the address has a request
+        waiting, nor past the limits: then a person is asked."""
+        now = time.monotonic()
+        with self._lock:
+            self._expire_locked()
+            if any(
+                r.status == "pending" and r.address == address
+                for r in self._requests.values()
+            ):
+                return False
+            self._automatic = [
+                (a, at) for a, at in self._automatic if now - at < AUTOMATIC_WINDOW_S
+            ]
+            if len(self._automatic) >= AUTOMATIC_MAX or any(
+                a == address and now - at < AUTOMATIC_INTERVAL_S
+                for a, at in self._automatic
+            ):
+                return False
+            self._automatic.append((address, now))
+            return True
 
     def _expire_locked(self) -> None:
         now = time.monotonic()
@@ -634,25 +979,38 @@ class PairRequests:
                 del self._requests[request_id]
 
     def open(
-        self, device_id: str, name: str, platform: str, address: str
+        self,
+        device_id: str,
+        name: str,
+        platform: str,
+        address: str,
+        *,
+        request_id: str = "",
+        code: str = "",
     ) -> PairRequest:
+        """Opens a request for a person to answer. It replaces the one the
+        same device has from that address, whose code it no longer shows."""
         with self._lock:
             self._expire_locked()
             pending = [r for r in self._requests.values() if r.status == "pending"]
             for req in pending:
                 if req.deviceId == device_id and req.address == address:
-                    return req  # asked again: the same request
+                    req.status = "expired"
+                    req.done.set()
+                    del self._requests[req.id]
+            pending = [r for r in pending if r.status == "pending"]
             if any(r.address == address for r in pending):
                 raise PairError("rate_limited")
             if len(pending) >= MAX_PENDING_REQUESTS:
                 raise PairError("rate_limited")
             req = PairRequest(
-                id=secrets.token_urlsafe(18),
+                id=request_id or secrets.token_hex(12),
                 deviceId=device_id,
                 name=name,
                 platform=platform,
                 address=address,
                 expires_at=time.monotonic() + self.ttl_s,
+                code=code,
             )
             self._requests[req.id] = req
             return req
@@ -688,13 +1046,19 @@ class PairRequests:
             req = self._requests.get(request_id)
             if req is None or req.deviceId != device_id:
                 raise PairError("not_found")
-        req.done.wait(max(0.0, min(timeout, req.expires_at - time.monotonic())))
-        with self._lock:
-            self._expire_locked()
-        return req
+            deadline = min(req.expires_at, time.monotonic() + max(0.0, timeout))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                req.done.wait(remaining)
+            with self._lock:
+                self._expire_locked()
+                if req.status != "pending" or time.monotonic() >= deadline:
+                    return req
 
     def clear(self) -> None:
         with self._lock:
+            self._starts.clear()
             for req in self._requests.values():
                 if req.status == "pending":
                     req.status = "expired"
@@ -723,5 +1087,4 @@ __all__ = [
     "is_local_address",
     "link_dir",
     "load_or_create_identity",
-    "pairing_proof",
 ]

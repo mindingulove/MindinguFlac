@@ -1,10 +1,10 @@
-/* frontend/css/views/logs.css — Logs in the console look (redesign voce 20):
+/* frontend/css/views/logs.css — Logs, the base the look builds on (redesign voce 20):
    one ruled panel, a small-caps legend with a signal lamp, square icon
    buttons, lines in the state colours. No entrance animation per line
    (motion is for state changes only).
 
    The view's structure (grids, positions, the phone layout) comes first,
-   moved out of styles.css in voce 22; the console look follows it.
+   moved out of styles.css in voce 22; the base styling follows it.
    Semantic tokens only; ids and handlers untouched. */
 
 /* ══════════ LOGS VIEW ══════════ */
@@ -39,9 +39,15 @@
 }
 #logArea::-webkit-scrollbar { width: 5px; }
 #logArea::-webkit-scrollbar-thumb { background: var(--rule-strong); border-radius: 99px; }
-.log-line { display: flex; gap: var(--space-3); margin-bottom: 4px; }
-.log-ts { flex-shrink: 0; user-select: none; }
-.log-msg { color: var(--text-2); word-break: break-word; }
+.log-line { display: flex; gap: var(--space-4); margin-bottom: 2px; padding-left: var(--space-2); border-left: 2px solid transparent; }
+/* A fixed column, so every message starts at the same x. */
+.log-ts { flex-shrink: 0; min-width: 8ch; user-select: none; }
+/* pre-wrap keeps a traceback's lines and indentation. */
+.log-msg { min-width: 0; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Problems stand out when scanning a long log, not only by text colour. */
+.log-line[data-level="warn"], .log-line[data-level="warning"] { border-left-color: var(--signal-text); }
+.log-line[data-level="error"] { border-left-color: var(--error); background: color-mix(in srgb, var(--error) 8%, transparent); }
+#logArea:empty::before { content: 'No logs yet.'; color: var(--text-muted); }
 .log-msg.ok    { color: var(--ok); }
 /* Startup diagnostics: visible here, but deliberately never toasted. */
 .log-msg.debug { color: var(--text-muted); }

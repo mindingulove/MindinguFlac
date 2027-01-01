@@ -8,15 +8,19 @@ import logging
 import re
 import unicodedata
 import urllib.parse
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .cross_loop_lock import CrossLoopLock
 from .env import env_value
-from .http import NetworkManager
+from .http import NetworkManager, unavailable_statuses
+from .library_health import lyrics_fit_duration, stamps_collapsed, zero_stamped
 from .lyrics_direct import fetch_genius_async, fetch_kugou_async, fetch_qq_async
+from .lyrics_uncensor import count_masks, is_clean_edition, restore
 from .response_cache import get as get_cached_response
 from .response_cache import put as put_cached_response
+from .text_match import fold, variant_conflict
 
 if TYPE_CHECKING:
     from .apple_music_metadata import AppleMusicMetadataClient
@@ -33,6 +37,9 @@ class LyricsContext:
     #: Apple times every syllable; when True its lyrics are emitted as
     #: word-by-word enhanced LRC, when False as plain line-synced LRC.
     apple_word_by_word: bool = True
+    #: The downloaded file, for providers that read it (Flacora lyrics
+    #: extensions, ``flacora:<id>``); "" when there is none yet.
+    file_path: str = ""
 
     @property
     def clean_track(self) -> str:
@@ -174,6 +181,17 @@ def collapse_line_only_word_tags(lrc_text: str) -> str:
     """
     if not lrc_text or "<" not in lrc_text or has_word_timing(lrc_text):
         return lrc_text
+    return strip_word_timing(lrc_text)
+
+
+def strip_word_timing(lrc_text: str) -> str:
+    """Plain line-synced LRC: every inline ``<mm:ss.xx>`` word or syllable
+    tag goes, each line keeps its ``[mm:ss.xx]`` stamp and its words. What
+    word-by-word off means for every provider: Apple, BiniLyrics and Unison
+    render line-synced lyrics themselves; the others (LyricsPlus, lrc.red,
+    Flacora's lyrics extensions) answer word-by-word whatever is asked."""
+    if not lrc_text or "<" not in lrc_text:
+        return lrc_text
     lines = lrc_text.split("\n")
     out = []
     for line in lines:
@@ -249,8 +267,14 @@ _SPOTIFY_LYRICS = "https://spclient.wg.spotify.com/color-lyrics/v2/track"
 _ITUNES_SEARCH = "https://itunes.apple.com/search"
 _PAXSENIX_APPLE = "https://lyrics.paxsenix.org/apple-music/lyrics"
 _ZARZ_APPLE = "https://api.zarz.moe/apple-music/lyrics"
-_LYRICSPLUS_BASE = "https://lyricsplus.prjktla.my.id"
+#: Tried in this order (the Mornye app does the same).
+_LYRICSPLUS_BASES = (
+    "https://lyricsplus.prjktla.my.id",
+    "https://lyricsplus.binimum.org",
+)
 _LRC_RED_BASE = "https://lrc.red/s"
+_LRC_RED_SEARCH = "https://lrc.red/search.json"
+_ISRC = re.compile(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/145.0.0.0 Safari/537.36"
 _LYRICS_RESPONSE_CACHE_TTL = 7 * 24 * 60 * 60
@@ -776,6 +800,19 @@ def _timeline_payload_to_lrc(payload: object) -> str:
         return _lyrics_from_payload(payload)
 
     word_timed = str(payload.get("type") or "").lower() in {"word", "syllable"}
+    # The v2 shape: each item is a whole line, its words under `syllabus`,
+    # where v1 lists the words, several to one element key.
+    items = [s for s in segments if isinstance(s, dict)]
+    keys = [
+        str(e["key"])
+        for s in items
+        if isinstance(e := s.get("element"), dict) and e.get("key")
+    ]
+    if items and (
+        any("syllabus" in s for s in items)
+        or (not any("isLineEnding" in s for s in items) and len(set(keys)) == len(keys))
+    ):
+        return _timeline_lines_to_lrc(items, word_timed)
     lines: list[str] = []
     current_key: object = None
     current_segments: list[tuple[int, str]] = []
@@ -800,7 +837,7 @@ def _timeline_payload_to_lrc(payload: object) -> str:
             flush()
         try:
             timestamp = max(0, int(float(segment.get("time") or 0)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             timestamp = current_segments[-1][0] if current_segments else 0
         current_key = key
         current_segments.append((timestamp, segment["text"]))
@@ -812,55 +849,180 @@ def _timeline_payload_to_lrc(payload: object) -> str:
     return "\n".join(lines).strip() or _lyrics_from_payload(payload)
 
 
+def _timeline_lines_to_lrc(segments: list, word_timed: bool) -> str:
+    """The v2 lines of a timed lyrics payload as enhanced LRC."""
+
+    def stamp(value: object, opening: str = "[") -> str:
+        try:
+            milliseconds = int(float(value or 0))  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            milliseconds = 0
+        return _format_lrc_timestamp(milliseconds, opening)
+
+    lines = []
+    for line in segments:
+        syllabus = line.get("syllabus")
+        words = [
+            word
+            for word in (syllabus if isinstance(syllabus, list) else [])
+            if isinstance(word, dict) and isinstance(word.get("text"), str)
+        ]
+        joined = "".join(w["text"] for w in words)
+        if word_timed and words:
+            body = "".join(f"{stamp(w.get('time'), '<')}{w['text']}" for w in words)
+            if not joined.strip():
+                continue
+        else:
+            text = line.get("text")
+            body = text if isinstance(text, str) and text.strip() else joined
+        if body.strip():
+            lines.append(f"{stamp(line.get('time'))}{body.strip()}")
+    return "\n".join(lines)
+
+
 async def _fetch_lyricsplus_async(
     track_name: str,
     artist_name: str,
     album_name: str = "",
     duration_s: int = 0,
     isrc: str = "",
-    timeout: int = 7,
+    timeout: int = 9,
 ) -> str:
     if not track_name or not artist_name:
         return ""
-    params = {"title": track_name, "artist": artist_name, "v": "1"}
+    params = {"title": track_name, "artist": artist_name}
     if album_name:
         params["album"] = album_name
     if duration_s > 0:
         params["duration"] = str(duration_s)
     if isrc:
         params["isrc"] = isrc
-    try:
-        client = await NetworkManager.get_async_client_safe()
-        response = await client.get(
-            f"{_LYRICSPLUS_BASE}/v1/lyrics/get",
-            params=params,
-            headers={"User-Agent": _UA, "Accept": "application/json"},
-            timeout=timeout,
-        )
-        if not response.is_success:
-            return ""
-        return _timeline_payload_to_lrc(response.json())
-    except Exception as exc:
-        logger.debug("[lyrics/lyricsplus] async: %s", exc)
+    client = await NetworkManager.get_async_client_safe()
+    # Both hosts must be asked within the time one provider is given, so
+    # each gets half of it, as a whole: httpx's timeout is per phase.
+    share = timeout / len(_LYRICSPLUS_BASES)
+    for base in _LYRICSPLUS_BASES:
+        query = params
+        try:
+            async with asyncio.timeout(share):
+                while True:
+                    response = await client.get(
+                        f"{base}/v2/lyrics/get",
+                        params=query,
+                        headers={"User-Agent": _UA, "Accept": "application/json"},
+                        timeout=share,
+                    )
+                    if response.status_code != 404 or "isrc" not in query:
+                        break
+                    query = {k: v for k, v in query.items() if k != "isrc"}
+            if response.is_success:
+                text = _timeline_payload_to_lrc(response.json())
+                if text:
+                    return text
+        except Exception as exc:
+            logger.debug("[lyrics/lyricsplus] %s: %s", base, exc)
+    return ""
+
+
+def _lrcred_hit(hits: Any, title: str, artist: str, duration_s: int) -> str:
+    """The ISRC of the search hit that is this song: same title, same artist
+    words, and not another version of it (live, acoustic, …). A length within
+    the slack when both are known, the closest winning; with either unknown,
+    only the very same title."""
+
+    def words(value: str) -> list[str]:
+        filler = {"feat", "ft", "featuring", "with", "and"}
+        return sorted(w for w in fold(value).split() if w not in filler)
+
+    wanted_title, wanted_artist = fold(simplify_track_name(title)), words(artist)
+    if not wanted_title or not wanted_artist or not isinstance(hits, list):
         return ""
+    found: list[tuple[float, str]] = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        isrc = str(hit.get("isrc") or "").strip().upper()
+        if not _ISRC.fullmatch(isrc):
+            continue
+        hit_title = str(hit.get("title") or "")
+        if fold(simplify_track_name(hit_title)) != wanted_title:
+            continue
+        if variant_conflict(title, hit_title):
+            continue
+        # Both a version (live, acoustic, …): it must be the same one.
+        if variant_conflict(title, "") and fold(hit_title) != fold(title):
+            continue
+        if words(str(hit.get("artist") or "")) != wanted_artist:
+            continue
+        try:
+            length = float(hit.get("duration") or 0)
+        except (TypeError, ValueError):
+            length = 0.0
+        off = float("inf")
+        if duration_s > 0 and length > 0:
+            off = abs(length - duration_s)
+            if off > _TTML_LENGTH_SLACK_S:
+                continue
+        elif fold(hit_title) != fold(title):
+            continue
+        found.append((off, isrc))
+    return min(found, key=lambda f: f[0])[1] if found else ""
 
 
-async def _fetch_lrcred_async(isrc: str, timeout: int = 7) -> str:
+async def _fetch_lrcred_async(
+    isrc: str,
+    track_name: str = "",
+    artist_name: str = "",
+    duration_s: int = 0,
+    timeout: int = 7,
+) -> str:
+    """lrc.red's document for `isrc`; without one there, for the song its
+    search finds by title and artist."""
     normalized_isrc = (isrc or "").strip().upper()
-    if not re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}", normalized_isrc):
-        return ""
+    if not _ISRC.fullmatch(normalized_isrc):
+        normalized_isrc = ""
     try:
-        client = await NetworkManager.get_async_client_safe()
-        response = await client.get(
-            f"{_LRC_RED_BASE}/{normalized_isrc}.ttml",
-            headers={"User-Agent": _UA, "Accept": "application/ttml+xml"},
-            timeout=timeout,
-        )
-        if not response.is_success or not response.text.strip():
-            return ""
-        from .apple_ttml import ttml_to_lrc
+        # All the requests together stay inside one provider's 10 seconds.
+        async with asyncio.timeout(9):
+            client = await NetworkManager.get_async_client_safe()
 
-        return ttml_to_lrc(response.text)
+            async def document(code: str) -> str:
+                response = await client.get(
+                    f"{_LRC_RED_BASE}/{code}.ttml",
+                    headers={"User-Agent": _UA, "Accept": "application/ttml+xml"},
+                    timeout=timeout,
+                )
+                if not response.is_success or not response.text.strip():
+                    return ""
+                from .apple_ttml import ttml_to_lrc
+
+                return ttml_to_lrc(response.text)
+
+            if normalized_isrc:
+                text = await document(normalized_isrc)
+                if text:
+                    return text
+            if not track_name or not artist_name:
+                return ""
+            query = f"{simplify_track_name(track_name)} {artist_name}"
+            response = await client.get(
+                _LRC_RED_SEARCH,
+                params={"q": query},
+                headers={"User-Agent": _UA, "Accept": "application/json"},
+                timeout=timeout,
+            )
+            if not response.is_success:
+                return ""
+            data = response.json()
+            found = _lrcred_hit(
+                data.get("hits") if isinstance(data, dict) else None,
+                track_name,
+                artist_name,
+                duration_s,
+            )
+            if not found or found == normalized_isrc:
+                return ""
+            return await document(found)
     except Exception as exc:
         logger.debug("[lyrics/lrc.red] async: %s", exc)
         return ""
@@ -1230,7 +1392,12 @@ _PROVIDER_MAP = {
         ctx.duration_s,
         ctx.isrc,
     ),
-    "lrcred": lambda ctx: _fetch_lrcred_async(ctx.isrc),
+    "lrcred": lambda ctx: _fetch_lrcred_async(
+        ctx.isrc,
+        ctx.track_name,
+        ctx.artist_name,
+        ctx.duration_s,
+    ),
     "spotify": lambda ctx: _fetch_spotify_async(
         ctx.spotify_id,
     ),
@@ -1287,20 +1454,119 @@ _PROVIDER_MAP = {
 }
 
 
-async def fetch_lyrics_async(
+#: Longest each of the two steps of putting censored words back may wait.
+_UNCENSOR_WAIT_S = 6.0
+
+
+async def _answers(tasks: list[asyncio.Task]) -> list[tuple[str, str]]:
+    """(lyrics, provider) of the tasks that have something within the wait."""
+    if not tasks:
+        return []
+    done, _ = await asyncio.wait(tasks, timeout=_UNCENSOR_WAIT_S)
+    return [t.result() for t in tasks if t in done and t.result()[0]]
+
+
+async def _uncensor(
+    texts: list[str],
+    listed: list[asyncio.Task],
+    tasks: list[asyncio.Task],
+    providers: list[str],
+    run_provider: Callable[[str], Coroutine[Any, Any, tuple[str, str]]],
+) -> list[str]:
+    """`texts` with censored words put back from other providers' answers:
+    the `listed` tasks first, then the built-in providers not listed. Tasks
+    started here join `tasks`, which the caller cancels."""
+    try:
+        masked = sum(map(count_masks, texts))
+        if not masked:
+            return texts
+        # The same text twice from one provider is one source.
+        sources = list(dict.fromkeys(await _answers(listed)))
+        used: set[int] = set()
+        results = [restore(t, [s for s, _ in sources], used) for t in texts]
+        if any(left for _, left in results):
+            extra = [
+                asyncio.create_task(run_provider(name))
+                for name in DEFAULT_LYRICS_PROVIDERS
+                if name not in providers
+            ]
+            tasks.extend(extra)
+            more = await _answers(extra)
+            if more:
+                sources = list(dict.fromkeys(sources + more))
+                used = set()
+                results = [restore(t, [s for s, _ in sources], used) for t in texts]
+        logger.debug(
+            "[lyrics] Restored %d of %d censored words from %s",
+            masked - sum(left for _, left in results),
+            masked,
+            ", ".join(sources[i][1] for i in sorted(used)) or "no provider",
+        )
+        return [text for text, _ in results]
+    except Exception as exc:
+        logger.debug("[lyrics] Censored words left as they were: %s", exc)
+        return texts
+
+
+async def restore_censored_async(
+    texts: list[str],
     track_name: str,
     artist_name: str,
     album_name: str = "",
     duration_s: int = 0,
-    track_id: str = "",
     isrc: str = "",
     providers: list[str] | None = None,
     apple_word_by_word: bool = True,
-) -> tuple[str, str]:
-
+    file_path: str = "",
+) -> tuple[list[str], bool]:
+    """(`texts`, saved lyrics of one song, with censored words put back,
+    whether the providers could be asked). The second is False when lyrics
+    are off, or nothing answered and a provider failed or was too slow: the
+    same search may do better later."""
     if providers is None:
         providers = DEFAULT_LYRICS_PROVIDERS
+    if not providers:
+        return texts, False
+    if not any(map(count_masks, texts)):
+        return texts, True
+    errors: list[str] = []
+    run_provider = _provider_runner(
+        track_name,
+        artist_name,
+        album_name,
+        duration_s,
+        "",
+        isrc,
+        apple_word_by_word,
+        file_path,
+        errors,
+    )
+    tasks = [asyncio.create_task(run_provider(name)) for name in providers]
+    try:
+        restored = await _uncensor(texts, list(tasks), tasks, providers, run_provider)
+        searched = any(t.done() and t.result()[0] for t in tasks) or (
+            not errors and all(t.done() for t in tasks)
+        )
+        return restored, searched
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
+
+def _provider_runner(
+    track_name: str,
+    artist_name: str,
+    album_name: str,
+    duration_s: int,
+    track_id: str,
+    isrc: str,
+    apple_word_by_word: bool,
+    file_path: str,
+    errors: list[str] | None = None,
+) -> Callable[[str], Coroutine[Any, Any, tuple[str, str]]]:
+    """One track's "ask this provider": (lyrics, provider), or ("", "").
+    Cached and bounded by a timeout; a failure is added to `errors`."""
     # Cached per provider, not per lookup. The cache used to hold the
     # finished *decision* — "these providers, for this track, gave you
     # lrclib's text" — under a key that included the provider list. That
@@ -1347,6 +1613,7 @@ async def fetch_lyrics_async(
         ),
         isrc=isrc,
         apple_word_by_word=apple_word_by_word,
+        file_path=file_path,
     )
 
     async def run_provider(
@@ -1370,6 +1637,30 @@ async def fetch_lyrics_async(
                     ctx.duration_s,
                 )
 
+        timeout = 10
+        if fetcher is None and provider_name.startswith("flacora:"):
+            # A Flacora lyrics extension: it reads the downloaded FLAC, so
+            # it has nothing to say before there is one, and a program
+            # started per track needs longer than a web request.
+            if not ctx.file_path:
+                return "", ""
+            from ..extensions import flacora
+
+            timeout = 90
+
+            def fetcher(ctx: LyricsContext) -> Any:
+                return flacora.fetch_lyrics(
+                    provider_name.removeprefix(flacora.LOOKUP_PREFIX),
+                    ctx.file_path,
+                    {
+                        "TITLE": ctx.track_name,
+                        "ARTIST": ctx.artist_name,
+                        "ALBUM": ctx.album_name,
+                        "ISRC": ctx.isrc,
+                    },
+                    timeout_s=timeout - 5,
+                )
+
         if not fetcher:
             return "", ""
 
@@ -1377,12 +1668,19 @@ async def fetch_lyrics_async(
         if cached is not None:
             return (cached, provider_name) if cached else ("", "")
 
+        # The fetchers answer "" for any response that is not lyrics; the
+        # shared client says when one was a 429 or a 5xx.
+        down: list[int] = []
+        unavailable_statuses.set(down)
         try:
             result = await asyncio.wait_for(
                 fetcher(ctx),
-                timeout=10,
+                timeout=timeout,
             )
             text = result.strip() if result else ""
+            if not text and down:
+                # Says nothing about the song: not remembered as a miss.
+                raise RuntimeError(f"unavailable (HTTP {down[0]})")
             put_cached_response(
                 "lyrics-provider",
                 f"{provider_name}|{_provider_track_key(provider_name)}",
@@ -1392,6 +1690,8 @@ async def fetch_lyrics_async(
                 return result, provider_name
 
         except Exception as exc:
+            if errors is not None:
+                errors.append(provider_name)
             # Not cached: a timeout or a network error says nothing about
             # whether this provider has the lyrics.
             logger.debug(
@@ -1401,6 +1701,39 @@ async def fetch_lyrics_async(
             )
 
         return "", ""
+
+    return run_provider
+
+
+async def fetch_lyrics_async(
+    track_name: str,
+    artist_name: str,
+    album_name: str = "",
+    duration_s: int = 0,
+    track_id: str = "",
+    isrc: str = "",
+    providers: list[str] | None = None,
+    apple_word_by_word: bool = True,
+    file_path: str = "",
+    errors: list[str] | None = None,
+) -> tuple[str, str]:
+    """(lyrics, provider), or ("", ""). The providers that could not be asked
+    (rate limiting, failing, too slow) are added to `errors`."""
+
+    if providers is None:
+        providers = DEFAULT_LYRICS_PROVIDERS
+
+    run_provider = _provider_runner(
+        track_name,
+        artist_name,
+        album_name,
+        duration_s,
+        track_id,
+        isrc,
+        apple_word_by_word,
+        file_path,
+        errors,
+    )
 
     # Every provider is asked at once, but they are *read* in the order the
     # caller listed them. as_completed() used to be the reader, which made
@@ -1421,6 +1754,8 @@ async def fetch_lyrics_async(
     # does — among everything, so a line-synced answer from the first
     # choice no longer beats word-by-word lyrics further down the list.
     def _finish(lyrics_text: str, provider: str) -> tuple[str, str]:
+        if not apple_word_by_word:
+            lyrics_text = strip_word_timing(lyrics_text)
         if _env_flag("MORNYE_LYRICS_JELLYFIN_COMPAT"):
             lyrics_text = apply_jellyfin_word_gap(lyrics_text)
         logger.debug(
@@ -1434,7 +1769,8 @@ async def fetch_lyrics_async(
             provider,
         )
 
-    fallback: tuple[str, str] | None = None
+    chosen: tuple[str, str, asyncio.Task] | None = None
+    fallback: tuple[str, str, asyncio.Task] | None = None
     try:
         for task in tasks:
             lyrics, provider = await task
@@ -1443,14 +1779,41 @@ async def fetch_lyrics_async(
                 continue
 
             lyrics_text = collapse_line_only_word_tags(lyrics.strip())
+            # Synced lyrics timed for another recording (a radio edit, a
+            # different song with the same title), "synced" with every line
+            # at 00:00 or piled onto one timestamp are worse than the next
+            # provider's answer.
+            if stamps_collapsed(lyrics_text) or (
+                duration_s
+                and (
+                    not lyrics_fit_duration(
+                        lyrics_text, duration_s, require_coverage=False
+                    )
+                    or zero_stamped(lyrics_text)
+                )
+            ):
+                logger.debug(
+                    "[lyrics/%s] broken timing for a %ss track: skipped",
+                    provider,
+                    duration_s,
+                )
+                continue
             if not apple_word_by_word or has_word_timing(lyrics_text):
-                return _finish(lyrics_text, provider)
+                chosen = (lyrics_text, provider, task)
+                break
             if fallback is None:
-                fallback = (lyrics_text, provider)
+                fallback = (lyrics_text, provider, task)
 
-        if fallback is not None:
-            return _finish(*fallback)
-        return "", ""
+        chosen = chosen or fallback
+        if chosen is None:
+            return "", ""
+        lyrics_text, provider, winner = chosen
+        if not is_clean_edition(track_name, album_name):
+            others = [t for t in tasks if t is not winner]
+            [lyrics_text] = await _uncensor(
+                [lyrics_text], others, tasks, providers, run_provider
+            )
+        return _finish(lyrics_text, provider)
     finally:
         for task in tasks:
             if not task.done():

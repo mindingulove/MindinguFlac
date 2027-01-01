@@ -39,11 +39,48 @@ from mornye.core.config import (
     DownloadRequest,
     DownloadSkip,
 )
-from mornye.core.models import DownloadResult, TrackMetadata
+from mornye.core import provider_circuit
+from mornye.core.disk_space import is_low_space_message
+from mornye.core.errors import ErrorKind, error_kind_of
+from mornye.core.models import (
+    DownloadResult,
+    ProviderFailure,
+    TrackMetadata,
+    common_error_kind,
+    provider_failure,
+)
 from mornye.core.rate_limiting import await_or_stop, download_rate_limiter
 from mornye.core.retry import RetryPolicy
 
 logger = logging.getLogger(__name__)
+
+
+def _attempt_failures(
+    provider: str, error: Exception, policy: RetryPolicy
+) -> list[ProviderFailure]:
+    """What one provider run says about why it failed."""
+    retryable = ProviderExecutor.is_retryable(error, policy)
+    if isinstance(error, ProviderResultError):
+        result = error.result
+        if result.provider_failures:
+            return result.provider_failures
+        return [
+            provider_failure(
+                result.provider or provider,
+                result.error or "download_failed",
+                result.error_kind,
+                retryable,
+            )
+        ]
+    kind = error_kind_of(error)
+    return [
+        provider_failure(
+            provider,
+            str(error) or type(error).__name__,
+            kind.name if kind else None,
+            retryable,
+        )
+    ]
 
 
 def _quality_attempts(
@@ -390,7 +427,14 @@ class DownloadService:
             )
             attempts = _quality_attempts(request, candidates, provider_executor)
             tier_shown: str | None = None
-            for candidate, tier, permissive in attempts:
+            # An album/playlist run that got some of its tracks: kept as the
+            # source's outcome while the later attempts go after the rest,
+            # so a later service failing outright does not turn the tracks
+            # already downloaded into a failed album.
+            partial: tuple[str, DownloadResult] | None = None
+            provider_failures: list[ProviderFailure] = []
+            disk_full = False
+            for attempt_index, (candidate, tier, permissive) in enumerate(attempts):
                 provider = candidate.name
                 if tier is not None:
                     if quality_adapter is None:
@@ -407,6 +451,29 @@ class DownloadService:
                             tier,
                         )
                     tier_shown = tier
+                # Each run below hands the engine this one provider, and the
+                # engine's own circuit check keeps a provider when it is the
+                # only one left — so an open circuit has to be honoured here,
+                # or a failing service is asked on every track regardless.
+                left = provider_circuit.open_remaining(provider)
+                if left > 0 and any(
+                    provider_circuit.open_remaining(other.name) <= 0
+                    for other, other_tier, _ in attempts
+                    if other_tier == tier and other.name != provider
+                ):
+                    logger.info(
+                        "[circuit] Skipping %s: failing, retried in %d s",
+                        provider,
+                        left,
+                    )
+                    skipped_failure = provider_failure(
+                        provider,
+                        "Not asked: failing, retried later",
+                        ErrorKind.UNAVAILABLE.name,
+                    )
+                    if skipped_failure not in provider_failures:
+                        provider_failures.append(skipped_failure)
+                    continue
                 await self._event_bus.publish(
                     "provider.selected",
                     {
@@ -428,6 +495,19 @@ class DownloadService:
                     },
                 )
                 last_error = None
+                if isinstance(provider_executor, LegacyDownloadAdapter):
+                    # The engine is handed this one service: when its circuit
+                    # opens partway through an album, the tracks left go to
+                    # the services after it instead of waiting for it.
+                    provider_executor.use_next_services(
+                        list(
+                            dict.fromkeys(
+                                later.name
+                                for later, _, _ in attempts[attempt_index + 1 :]
+                                if later.name != provider
+                            )
+                        )
+                    )
 
                 # The executor is bound as a default: the retry helper calls
                 # these within this iteration, and the binding keeps it so.
@@ -468,7 +548,40 @@ class DownloadService:
                     on_rate_limited=pause_after_provider_429,
                 )
                 if last_error is None:
+                    missing = getattr(provider_executor, "incomplete_tracks", 0)
+                    kept = getattr(provider_executor, "last_result", None)
+                    if (
+                        isinstance(missing, int)
+                        and missing > 0
+                        and attempt_index < len(attempts) - 1
+                        and isinstance(kept, DownloadResult)
+                    ):
+                        # A collection link is one source: the tracks this
+                        # service did not have go to the next service or
+                        # tier, as a single track's would. The ones already
+                        # on disk are skipped on the next run.
+                        logger.info(
+                            "[downloader] %s: %d track(s) not downloaded from "
+                            "%s, trying the next service",
+                            source,
+                            missing,
+                            provider,
+                        )
+                        partial = (provider, kept)
+                        continue
+                    partial = None
                     break
+                if isinstance(last_error, ProviderResultError) and is_low_space_message(
+                    last_error.result.error
+                ):
+                    # No other provider would have more room, and none failed.
+                    disk_full = True
+                    break
+                provider_failures.extend(
+                    failure
+                    for failure in _attempt_failures(provider, last_error, policy)
+                    if failure not in provider_failures
+                )
                 if not ProviderExecutor.is_retryable(last_error, policy):
                     continue
             if attempts and attempts[0][1] is not None:
@@ -477,20 +590,32 @@ class DownloadService:
                         "Quality tiers require a legacy download adapter"
                     )
                 quality_adapter.use_quality(None)
+            if getattr(provider_executor, "all_dropped", False) is True:
+                continue  # Dropped by the user: no outcome to report.
+            structured_result = getattr(provider_executor, "last_result", None)
+            if partial is not None and (
+                last_error is not None
+                or not isinstance(structured_result, DownloadResult)
+            ):
+                provider, structured_result = partial
+                last_error = None
             if last_error is not None:
                 result_error = (
                     last_error.result
                     if isinstance(last_error, ProviderResultError)
                     else None
                 )
-                await self._event_bus.publish(
-                    "provider.failed",
-                    {
-                        "source": source,
-                        "provider": provider,
-                        "attempts": policy.attempts,
-                    },
-                )
+                if disk_full:
+                    provider = "none"
+                else:
+                    await self._event_bus.publish(
+                        "provider.failed",
+                        {
+                            "source": source,
+                            "provider": provider,
+                            "attempts": policy.attempts,
+                        },
+                    )
                 await self._event_bus.publish(
                     "download.failed",
                     {
@@ -509,16 +634,23 @@ class DownloadService:
                         ),
                         provider=(
                             result_error.provider
-                            if result_error is not None and result_error.provider
+                            if result_error is not None
+                            and result_error.provider
+                            and not disk_full
                             else provider
                         ),
                         attempts=policy.attempts,
                         retryable=ProviderExecutor.is_retryable(last_error, policy),
+                        error_kind=(
+                            ErrorKind.FILE_IO.name
+                            if disk_full
+                            else common_error_kind(provider_failures)
+                        ),
+                        provider_failures=provider_failures,
                     )
                 )
                 continue
 
-            structured_result = getattr(provider_executor, "last_result", None)
             if not isinstance(structured_result, DownloadResult):
                 failed.append(
                     DownloadFailure(

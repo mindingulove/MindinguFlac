@@ -205,6 +205,25 @@ class PlaybackSourceTests(unittest.TestCase):
         # — not once per track for either.
         self.assertEqual(find_audio.call_count, 2)
 
+    def test_single_lookup_skips_unrelated_audio_and_does_not_retag_cache_hits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = SimpleNamespace(music_dir=root / "music", cache_dir=root / "cache", default_quality="best")
+            with patch.object(service_downloader, "JOBS_PATH", root / "jobs.json"):
+                manager = service_downloader.ServiceDownloadManager(config)
+            for title in ("Selected", "Unrelated"):
+                path = config.cache_dir / title / f"{title} - Artist.flac"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"fLaC" + bytes(101 * 1024))
+                manager.jobs[title] = {"id": title, "status": "finished", "mode": "stream", "artist": "Artist",
+                                       "title": title, "library_path": str(path), "output_dir": str(path.parent)}
+            with patch.object(service_downloader, "is_valid_audio_file", wraps=service_downloader.is_valid_audio_file) as validate, \
+                    patch.object(manager, "_normalize_downloaded_audio") as normalize:
+                source = manager.playback_source({"artist": "Artist", "title": "Selected"})
+            self.assertEqual(source["path"], manager.jobs["Selected"]["library_path"])
+            self.assertNotIn(Path(manager.jobs["Unrelated"]["library_path"]), [c.args[0] for c in validate.call_args_list])
+            normalize.assert_not_called()
+
     def test_cache_status_still_matches_a_sidecar_entry_missing_its_own_artist(self):
         # _cache_job_from_sidecar used to fall back to the identity being
         # *searched for* when a sidecar entry had no artist/album of its own,

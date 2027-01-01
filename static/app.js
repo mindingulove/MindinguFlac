@@ -6975,7 +6975,7 @@ async function recoverLibraryDownload(payload, requestId, options = {}) {
     const status = await api("/api/library/status", {method:"POST",body:JSON.stringify(payload),timeout:5000}).catch(() => null);
     if (status?.in_library && (!options.downloadOnly || albumDownloadSatisfied(status))) return {ok:true,action:"saved",...status};
     if (status?.active_job_id) {
-      const data = await api("/api/service/downloads", {timeout:5000}).catch(() => ({jobs:[]}));
+      const data = await api(`/api/service/downloads?job_id=${encodeURIComponent(status.active_job_id)}`, {timeout:5000}).catch(() => ({jobs:[]}));
       const job = (data.jobs || []).find(item => item.id === status.active_job_id);
       return {ok:true,action:job?.client_request_id === requestId ? "started" : "queued",job,...status};
     }
@@ -7160,7 +7160,7 @@ async function waitForLibraryToggle(track, jobId = "", button = null, options = 
       return status;
     }
     if (jobId) {
-      const data = await api("/api/service/downloads").catch(() => ({ jobs: [] }));
+      const data = await api(`/api/service/downloads?job_id=${encodeURIComponent(jobId)}`).catch(() => ({ jobs: [] }));
       const job = (data.jobs || []).find(item => item.id === jobId);
       if (job && job.status === "error" && job.youtube_login_required) {
         requestYoutubeLoginAndRetry(job, async () => {
@@ -7198,7 +7198,7 @@ async function startServiceDownload(track, mode = "stream", requestId = state.pl
   try {
     let job;
     if (existingJobId) {
-      const data = await api("/api/service/downloads");
+      const data = await api(`/api/service/downloads?job_id=${encodeURIComponent(existingJobId)}`);
       job = data.jobs.find(j => j.id === existingJobId);
     } else {
       try {

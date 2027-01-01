@@ -1,0 +1,219 @@
+/* frontend/css/components/home.css — Home, the same in both interface
+   styles (docs/design-system-plan.md, voce 12): the greeting, the fetch
+   bar, Explore's feed (the user's choice: inside Home), the
+   personal shelves and Recent fetches. The feed has its own place in the
+   markup; nothing is moved at run time.
+
+   "html:root" opens every selector for the reason given at the top of
+   controls.css. */
+
+/* Page headings everywhere: the large bold title of a music app. */
+html:root .s-header h1,
+html:root #explore-greeting {
+  font-family: var(--font-display); font-size: 34px; font-weight: 700;
+  letter-spacing: -.02em; line-height: 1.15;
+}
+html:root #search-bar { padding: 20px var(--page-x) 8px; border-bottom: 0; }
+/* Recent fetches and the feed share #recent-wrap: shelf titles in the
+   17px bold of a music app, artwork with rounded corners. */
+html:root #recent-wrap { padding: 8px 0 120px; }
+html:root .recent-label,
+html:root .explore-section-title {
+  margin: 34px 0 10px; padding: 0; border: 0;
+  font-family: var(--font); font-size: 17px; font-weight: 700;
+  letter-spacing: normal; text-transform: none; color: var(--text);
+}
+html:root #recent-grid,
+html:root .explore-grid {
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 22px 20px;
+}
+html:root .recent-card img,
+html:root .explore-card img,
+html:root .explore-cover-blank {
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px var(--rule);
+}
+/* Keep the artwork in a square frame without cropping off text or faces
+   from non-square covers. */
+html:root .explore-card img,
+html:root .explore-cover-blank {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  object-position: center;
+  overflow: hidden;
+}
+html:root .explore-card img.m-featured-cover {
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+}
+/* Hover brightens the artwork instead of scaling the card: a scaled card
+   pokes past the shelf's clipping edge and loses its left side. */
+html:root .explore-card img { transition: filter var(--motion) var(--ease); }
+html:root .explore-card:hover img { filter: brightness(1.08); }
+html:root .explore-card img { margin-bottom: 8px; }
+html:root .explore-card-title { font-size: 13px; color: var(--text); }
+html:root .explore-card-subtitle { font-size: 13px; color: var(--text-2); }
+/* The feed on Home: a greeting with the source picker beside it… */
+html:root #recent-wrap #explore-feed { margin-top: 18px; }
+html:root #recent-wrap .explore-head { margin-bottom: 0; }
+html:root #recent-wrap #explore-greeting { font-size: 22px; }
+/* Home: the title row with the feed's source beside it. */
+html:root .m-home-head {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 16px;
+  padding: var(--space-8) var(--page-x) 0;
+}
+html:root .m-home-head h1 {
+  margin: 0; font-family: var(--font-display); font-size: 34px; font-weight: 700; letter-spacing: -.02em; color: var(--text);
+}
+html:root:has(#home-edit-modal:not(.hidden)) .m-feed-pick select {
+  transform: scale(.92); transform-origin: right center;
+}
+html:root .m-feed-pick { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+/* The feed's own header (greeting, "Feed" picker) has an inline display,
+   hence the !important; its picker already sits beside Home's title. */
+html:root #recent-wrap .explore-head { display: none !important; }
+/* A Fetch pill with its word. */
+html:root #fetchBtn > svg { display: none; }
+/* A title that opens something carries a chevron; the others are plain. */
+html:root .explore-section-title.m-shelf-link::after { content: " \203A"; color: var(--text-2); font-weight: 600; }
+/* No red hover outline on artwork in the music style. */
+html:root .explore-card img,
+html:root .explore-cover-blank,
+html:root .explore-card:hover img,
+html:root .explore-card:hover .explore-cover-blank { outline: 0; }
+/* Recently Added: three columns of three songs. */
+html:root #m-recent-songs { display: block; }
+html:root #m-recent-songs.hidden { display: none; }
+/* Shelves are one row that scrolls sideways, six across. */
+html:root #recent-wrap .explore-grid {
+  grid-template-columns: none; grid-auto-flow: column;
+  grid-auto-columns: max(150px, calc((100% - 5 * 20px) / 6));
+  overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none;
+  padding-bottom: 4px; margin-bottom: 0;
+}
+html:root #recent-wrap .explore-grid::-webkit-scrollbar { display: none; }
+/* A shelf opened from its title: every card, wrapped into rows. */
+html:root #recent-wrap #explore-sections > .show-all .explore-grid {
+  grid-auto-flow: row; grid-auto-columns: auto; overflow-x: visible;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+html:root .explore-section-title.m-shelf-link::after {
+  /* inline-block (so it can turn) drops the content's leading space:
+     the gap comes from the margin instead. */
+  content: "\203A"; display: inline-block; margin-left: 0.3em; transition: transform var(--motion) var(--ease); }
+html:root .show-all > .explore-section-title::after { transform: rotate(90deg); }
+/* Recent fetches line up with the shelves above them. */
+html:root #recent-wrap .recent-container { padding-left: 0; padding-right: 0; }
+html:root .search-container > #pasteBtn { order: 0; flex: none; width: var(--control-lg); height: var(--control-lg); border: 0; border-radius: var(--radius-2); background: var(--m-fill); }
+html:root .search-container > #fetchBtn { order: 0; flex: none; }
+@media (max-width: 700px) {
+  html:root .search-container > #fetchBtn { flex: 1 1 auto; }
+}
+@media (max-width: 700px) {
+  html:root .m-home-head { padding: 20px 16px 0; }
+  html:root #search-bar { padding: 14px 16px 8px; }
+}
+/* Page titles: 30px bold, as FLACintosh's "Home" and "Albums". */
+html:root .s-header h1,
+html:root #explore-greeting { font-size: 30px; letter-spacing: -.01em; }
+
+html:root #fetchBtn {
+  width: auto; min-width: var(--control-lg); height: var(--control-lg); padding: 0 var(--space-5);
+  border: 0; border-radius: var(--radius-pill);
+  background: var(--m-key); color: var(--m-key-ink);
+}
+html:root #fetchBtn { font: 600 var(--text-lg) var(--font); }
+
+/* A card says two things, one line each. */
+html:root #recent-wrap .explore-card-title,
+html:root #recent-wrap .explore-card-subtitle { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── Listen (js/listen.js, js/setup.js) ───────────────────────────────── */
+html:root #recent-wrap.m-personal > .listen-notice { order: -3; }
+html:root #recent-wrap.m-personal > .listen-hero { order: -2; }
+html:root #recent-wrap.m-personal > .listen-empty { order: -1; }
+html:root #recent-wrap.m-personal > .feed-note { order: 1001; }
+html:root .listen-hero {
+  display: flex; align-items: center; gap: var(--space-6); margin-top: var(--space-4);
+  padding: var(--space-6); border-radius: 12px; background: var(--field); color: var(--field-ink);
+}
+html:root .lh-cover {
+  width: clamp(120px, 20vw, 220px); aspect-ratio: 1; flex: none; display: grid; place-items: center;
+  border-radius: 6px; overflow: hidden; font-size: 48px;
+  background: color-mix(in srgb, var(--field-ink) 12%, transparent);
+}
+html:root .lh-cover img { width: 100%; height: 100%; object-fit: cover; }
+html:root .lh-text { min-width: 0; display: flex; flex-direction: column; gap: var(--space-1); }
+html:root .lh-text p, html:root .lh-title { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html:root .lh-kicker { font-size: var(--text-md); opacity: .75; }
+html:root .lh-title { font-family: var(--font-display); font-size: clamp(22px, 3vw, 34px); line-height: 1.15; }
+html:root .lh-artist { font-size: var(--text-lg); }
+html:root .lh-time { font-size: var(--text-md); opacity: .75; font-variant-numeric: tabular-nums; }
+html:root .lh-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
+html:root .lh-btn {
+  min-height: 44px; padding: 0 var(--space-5); border: 0; border-radius: 8px; cursor: pointer;
+  font: 600 var(--text-lg) var(--font); color: var(--field-ink);
+  background: color-mix(in srgb, var(--field-ink) 16%, transparent);
+}
+html:root .lh-btn.lh-resume { background: var(--field-ink); color: var(--field); }
+html:root .lh-btn:hover { filter: brightness(.92); }
+html:root .lh-btn:focus-visible { outline: 2px solid var(--field-ink); outline-offset: 2px; }
+body.in-setup #player-bar { display: none; }
+html:root .listen-notice {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3);
+  margin-top: var(--space-4); padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--rule-strong); border-radius: 8px; color: var(--text);
+}
+html:root .listen-notice p { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+html:root .listen-empty { padding: var(--space-8) 0; }
+html:root .listen-empty h2 { margin: 0 0 var(--space-2); font-size: var(--text-2xl); color: var(--text); }
+html:root .listen-empty p { margin: 0 0 var(--space-4); color: var(--text-2); }
+html:root .listen-empty-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+html:root .listen-empty-actions .act-btn { min-height: 44px; }
+/* Its empty state replaces the empty "Recent fetches". */
+html:root #recent-wrap:has(> #listen-empty:not(.hidden)) > .recent-container:has(.empty-state) { display: none; }
+html:root .feed-note { margin: var(--space-6) 0 0; font-size: var(--text-md); color: var(--text-muted); }
+html:root #explore-sections > .error-state { padding: var(--space-4); margin: var(--space-4) 0 0; min-height: 0; }
+html:root #explore-sections > .error-state .es-icon { display: none; }
+@media (max-width: 560px) {
+  /* Compact: the cover beside the text, the buttons under both. */
+  html:root .listen-hero { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: var(--space-1) var(--space-3); padding: var(--space-3); }
+  html:root .lh-cover { grid-column: 1; grid-row: 1 / span 4; width: 96px; align-self: start; }
+  html:root .lh-text { display: contents; }
+  html:root .lh-text > * { grid-column: 2; min-width: 0; }
+  html:root .lh-title { font-size: var(--text-2xl); }
+  html:root .lh-actions { grid-column: 1 / -1; margin-top: var(--space-2); }
+  html:root .lh-btn { flex: 1; }
+}
+
+/* ── First run (js/setup.js) ──────────────────────────────────────────── */
+.setup {
+  position: fixed; inset: 0; z-index: calc(var(--z-modal) - 1); overflow: auto;
+  display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr);
+  background: var(--ground); color: var(--text);
+}
+/* The desktop window keeps its titlebar, to be moved and closed by. */
+body:not(.web-mode) .setup { top: var(--titlebar); }
+.su-main { display: flex; flex-direction: column; justify-content: center; gap: var(--space-6); padding: clamp(24px, 6vw, 80px); min-width: 0; }
+.su-count { margin: 0; font-size: var(--text-md); color: var(--text-muted); }
+.su-step { display: flex; flex-direction: column; gap: var(--space-4); max-width: 34em; }
+.su-step h1 { margin: 0; font-family: var(--font-display); font-size: clamp(28px, 4vw, 44px); line-height: 1.1; outline: none; }
+.su-step p { margin: 0; color: var(--text-2); }
+.su-step .su-path { color: var(--text); overflow-wrap: anywhere; }
+.su-label { font-size: var(--text-md); color: var(--text-2); }
+html:root #setup-source-url { width: 100%; height: 44px; }
+.su-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+html:root .su-actions .act-btn { min-height: 44px; padding: 0 var(--space-5); }
+.su-skip { align-self: flex-start; min-height: 44px; padding: 0; border: 0; background: none; color: var(--text-muted); font: inherit; text-decoration: underline; cursor: pointer; }
+.su-skip:hover { color: var(--text); }
+.su-art {
+  background: var(--field) radial-gradient(circle at 70% 50%, transparent 0 8%, color-mix(in srgb, var(--field-ink) 30%, transparent) 8% 22%, transparent 22% 34%, color-mix(in srgb, var(--field-ink) 14%, transparent) 34% 35%, transparent 35% 48%, color-mix(in srgb, var(--field-ink) 14%, transparent) 48% 49%, transparent 49%);
+}
+@media (max-width: 700px) {
+  .setup { grid-template-columns: minmax(0, 1fr); }
+  .su-art { display: none; }
+  .su-main { justify-content: flex-start; }
+}

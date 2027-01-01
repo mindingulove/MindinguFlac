@@ -4,11 +4,15 @@ Replace raw dicts to guarantee validation, coercion, and zero KeyError.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+
+from .errors import RETRYABLE_KINDS, ErrorKind
 
 _COPYRIGHT_MARK = re.compile(r"^\s*(?:[©℗]|\([cp]\))\s*", re.IGNORECASE)
 
@@ -255,6 +259,33 @@ class TrackMetadata(BaseModel):
 AudioFormat = Literal["flac", "mp3", "m4a", "mp4", "wav", "aiff", "wv", "tta", "opus"]
 
 
+@dataclass
+class ProviderFailure:
+    """Why one provider did not deliver a track."""
+
+    provider: str
+    reason: str
+    #: An ErrorKind name ("NETWORK_ERROR"), or None when it is not known.
+    error_kind: str | None = None
+    retryable: bool = False
+
+
+def common_error_kind(failures: Iterable[ProviderFailure]) -> str | None:
+    """The kind every failure shares, or None: one provider being down must
+    not be read as the track being missing."""
+    kinds = {failure.error_kind for failure in failures}
+    return kinds.pop() if len(kinds) == 1 else None
+
+
+def provider_failure(
+    provider: str, reason: str, kind: str | None, retryable: bool = False
+) -> ProviderFailure:
+    """A ProviderFailure whose `retryable` follows `kind` when it is known."""
+    if kind is not None:
+        retryable = ErrorKind[kind] in RETRYABLE_KINDS
+    return ProviderFailure(provider, reason, kind, retryable)
+
+
 class DownloadResult(BaseModel):
     """Represents the outcome of a download operation."""
 
@@ -265,6 +296,10 @@ class DownloadResult(BaseModel):
     format: AudioFormat | None = None
     error: str | None = None
     skipped: bool = False
+    #: An ErrorKind name, or None when the cause is not known.
+    error_kind: str | None = None
+    #: What each provider asked for this track answered, in the order tried.
+    provider_failures: list[ProviderFailure] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check_consistency(self) -> DownloadResult:
@@ -308,8 +343,20 @@ class DownloadResult(BaseModel):
         )
 
     @classmethod
-    def fail(cls, provider: str, error: str) -> DownloadResult:
-        return cls(success=False, provider=provider, error=error)
+    def fail(
+        cls,
+        provider: str,
+        error: str,
+        kind: ErrorKind | str | None = None,
+        provider_failures: Iterable[ProviderFailure] = (),
+    ) -> DownloadResult:
+        return cls(
+            success=False,
+            provider=provider,
+            error=error,
+            error_kind=kind.name if isinstance(kind, ErrorKind) else kind,
+            provider_failures=list(provider_failures),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +464,13 @@ def sanitize(value: str, fallback: str = "Unknown") -> str:
     return cleaned or fallback
 
 
+def leaves_folder(fmt: str) -> bool:
+    """Whether a filename template itself is absolute or climbs with ".."."""
+    parts = [part.strip() for part in re.split(r"[/\\]", fmt.strip())]
+    absolute = len(parts) > 1 and not parts[0]
+    return absolute or ".." in parts or bool(re.match(r"~|[A-Za-z]:", parts[0]))
+
+
 def build_filename(
     metadata: TrackMetadata,
     fmt: str | Callable[..., str],
@@ -501,7 +555,7 @@ def build_filename(
     )
     title = sanitize(metadata.title)
     album = sanitize(metadata.album)
-    year = metadata.year
+    year = sanitize(metadata.year, fallback="")
     date = sanitize(metadata.release_date)
     disc = metadata.disc_number
 
@@ -512,6 +566,8 @@ def build_filename(
     )
 
     if "{" in fmt:
+        # The format already numbers the file: the option adds no second one.
+        has_track_placeholder = "{track}" in fmt or "{position}" in fmt
         result = (
             fmt.replace("{title}", title)
             .replace("{artist}", artist)
@@ -531,6 +587,15 @@ def build_filename(
             result = result.replace("{track}", f"{metadata.track_number:02d}")
         else:
             result = re.sub(r"\{track\}[\.\s-]*", "", result)
+        if include_track_number and not has_track_placeholder and track_number > 0:
+            result = f"{track_number:02d}. {result}"
+        if not leaves_folder(fmt):
+            # An album called ".." or a missing {year} must not do what the
+            # format itself does not: climb out of the folder.
+            result = re.sub(r"^[\s/\\]+", "", result)
+            result = re.sub(r"(^|[/\\])\s*\.\.\s*(?=[/\\])", r"\1_", result)
+            if os.name == "nt":
+                result = re.sub(r"^([A-Za-z]):", r"\1_", result)
     else:
         if fmt == "artist-title":
             result = f"{artist} - {title}"

@@ -340,13 +340,16 @@ def resolve_download_url(track: dict, service: str = "tidal", kind: str = "track
     return ""
 
 
-def _find_audio_files(root: Path, delete_invalid: bool = False) -> list[Path]:
+def _find_audio_files(root: Path, delete_invalid: bool = False, *, skip_paths=(), skip_dirs=()) -> list[Path]:
     files: list[Path] = []
     if not root.exists():
         return files
-    for path in root.rglob("*"):
-        if path.is_file() and path.suffix.lower() in AUDIO_SUFFIXES:
-            if "_race" in path.relative_to(root).parts:
+    for folder, dirs, names in os.walk(root):
+        parent = Path(folder)
+        dirs[:] = [name for name in dirs if name != "_race" and parent / name not in skip_dirs]
+        for name in names:
+            path = parent / name
+            if path in skip_paths or path.suffix.lower() not in AUDIO_SUFFIXES or not path.is_file():
                 continue
             path = _repair_audio_extension(path)
             if is_valid_audio_file(path):
@@ -354,7 +357,8 @@ def _find_audio_files(root: Path, delete_invalid: bool = False) -> list[Path]:
             elif delete_invalid:
                 try:
                     path.unlink()
-                except Exception: pass
+                except OSError:
+                    pass
     files.sort(key=lambda item: item.stat().st_mtime, reverse=True)
     return files
 
@@ -1251,10 +1255,11 @@ class ServiceDownloadManager:
             path_text = job.get("library_path") or ""
             if job.get("status") == "finished" and job.get("mode") == "download" and path_text:
                 path = Path(path_text)
-                if path.exists() and is_valid_audio_file(path) and _job_matches_identity(job, identity):
-                    exact_matches.append({"path": path, "job": job, "quality": _quality_rank(path, job.get("quality"))})
-                elif path.exists() and is_valid_audio_file(path) and _norm(job.get("artist")) == identity["artist"] and _norm(job.get("title")) == identity["title"]:
-                    fallback_matches.append({"path": path, "job": job, "quality": _quality_rank(path, job.get("quality"))})
+                exact = _job_matches_identity(job, identity)
+                same_name = _norm(job.get("artist")) == identity["artist"] and _norm(job.get("title")) == identity["title"]
+                if (exact or same_name) and is_valid_audio_file(path):
+                    matches = exact_matches if exact else fallback_matches
+                    matches.append({"path": path, "job": job, "quality": _quality_rank(path, job.get("quality"))})
 
         album_dir = self.config.music_dir / identity["artist_part"] / identity["album_part"]
         if library_files is None:
@@ -1294,9 +1299,8 @@ class ServiceDownloadManager:
         # small remainder — the backend writes a metadata.json sidecar next
         # to its own downloads, so most cache files resolve through the first
         # group.
-        owns_pool = pool is None
-        if owns_pool:
-            pool = self._cache_candidate_pool()
+        if pool is None:
+            pool = self._cache_candidate_pool(identity)
         matches = [entry for entry in pool["resolved"] if _job_matches_identity(entry["job"], identity)]
         for path in pool["unresolved_paths"]:
             job = self._cache_job_from_filename(path, identity)
@@ -1307,7 +1311,7 @@ class ServiceDownloadManager:
         matches.sort(key=lambda item: (item["quality"], item["path"].stat().st_mtime), reverse=True)
         return matches[0]
 
-    def _cache_candidate_pool(self) -> dict:
+    def _cache_candidate_pool(self, identity: dict | None = None) -> dict:
         """Cache candidates split into what can be resolved to a concrete
         track without knowing the search identity (run once per batch) and
         what cannot (tested per track, see _find_cache_entry)."""
@@ -1316,20 +1320,27 @@ class ServiceDownloadManager:
         with self._lock:
             jobs = list(self.jobs.values())
         for job in jobs:
+            if job.get("status") != "finished" or job.get("mode", "stream") != "stream":
+                continue
+            if identity is not None and not _job_matches_identity(job, identity):
+                continue
             if self._repair_finished_audio_path(job):
                 changed = True
-            path_text = job.get("library_path") or ""
-            if job.get("status") == "finished" and job.get("mode", "stream") == "stream" and path_text:
-                path = Path(path_text)
-                matches_audio, _ = downloaded_track_matches_request(path, job) if path.exists() else (False, "")
-                if path.exists() and is_valid_audio_file(path) and matches_audio:
-                    normalized = self._normalize_downloaded_audio(path, job)
-                    if normalized != path:
-                        with self._lock:
-                            job["library_path"] = str(normalized)
-                        path = normalized
-                        changed = True
-                    resolved.append({"path": path, "job": job, "quality": _quality_rank(path, job.get("quality"))})
+            path_text = job.get("library_path")
+            if not path_text:
+                continue
+            path = Path(path_text)
+            if not is_valid_audio_file(path) or not downloaded_track_matches_request(path, job)[0]:
+                continue
+            expected_stem = f"{clean_part(job.get('title') or 'Unknown Track')} - {clean_part(job.get('artist') or 'Unknown Artist')}"
+            if path.stem != expected_stem:
+                normalized = self._normalize_downloaded_audio(path, job)
+                if normalized != path:
+                    with self._lock:
+                        job["library_path"] = str(normalized)
+                    path = normalized
+                    changed = True
+            resolved.append({"path": path, "job": job, "quality": _quality_rank(path, job.get("quality"))})
         disk_resolved, unresolved_paths = self._find_cache_files_on_disk()
         resolved.extend(disk_resolved)
         if changed:
@@ -1343,19 +1354,15 @@ class ServiceDownloadManager:
         resolved = []
         unresolved: list[Path] = []
         known_paths = set()
-        unfinished_roots = []
+        unfinished_roots = set()
         with self._lock:
             for job in self.jobs.values():
                 if job.get("library_path"):
-                    known_paths.add(str(job["library_path"]))
+                    known_paths.add(Path(job["library_path"]))
                 if job.get("status") != "finished" and job.get("mode", "stream") == "stream" and job.get("output_dir"):
-                    unfinished_roots.append(Path(job["output_dir"]).resolve())
+                    unfinished_roots.add(Path(job["output_dir"]))
 
-        for path in _find_audio_files(cache_dir):
-            if any(path.resolve().is_relative_to(root) for root in unfinished_roots):
-                continue
-            if str(path) in known_paths:
-                continue
+        for path in _find_audio_files(cache_dir, skip_paths=known_paths, skip_dirs=unfinished_roots):
             # Sidecar-backed files resolve to one concrete track regardless of
             # what is being searched for — walking the directory tree and
             # reading each metadata.json is the expensive part, and it is now
@@ -1869,7 +1876,7 @@ class ServiceDownloadManager:
         # Catalog selections already identify the recording. Optional metadata
         # lookups should not delay handing a playback request to its provider.
         track = payload.get("track") or {}
-        if (job.get("mode") == "stream" and job.get("engine") in {"spotiflac", "ytp-dl"}
+        if (job.get("engine") in {"spotiflac", "ytp-dl"}
                 and track.get("artist") and track.get("title") and track.get("spotify_id")):
             return payload
         with self._lock:

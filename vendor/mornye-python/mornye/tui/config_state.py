@@ -40,18 +40,23 @@ from ..core.transcode import is_lossless
 LYRICS_PROVIDERS: tuple[str, ...] = (
     "spotify",
     "apple",
-    "deezer",
+    "lyricsplus",
+    "lrcred",
     "genius",
-    "netease",
     "qq",
-    "youtube",
     "kugou",
-    "musixmatch",
     "lrclib",
-    "amazon",
     "binilyrics",
     "unison",
     "jiosaavn",
+)
+#: Offered once, answered by no source: dropped from saved profiles.
+RETIRED_LYRICS_PROVIDERS: tuple[str, ...] = (
+    "deezer",
+    "netease",
+    "youtube",
+    "musixmatch",
+    "amazon",
 )
 
 
@@ -224,6 +229,7 @@ class ConfigState:
     # makes `to_cfg()` a complete answer rather than a partial one.
     verify_hires: bool = False
     redownload_fake_hires: bool = False
+    check_clean_edits: bool = False
     m3u_format: str = "m3u8"
 
     # ── Scheduling ──────────────────────────────────────────────────────
@@ -516,6 +522,7 @@ class ConfigState:
             "extension_quality": dict(state.extension_quality or {}),
             "verify_hires": state.verify_hires,
             "redownload_fake_hires": state.redownload_fake_hires,
+            "check_clean_edits": state.check_clean_edits,
             "m3u_format": state.m3u_format,
             "loop": state.loop,
             "watch": state.watch,
@@ -546,6 +553,11 @@ class ConfigState:
         ):
             if key in data and data[key] is not None:
                 data[key] = list(data[key])
+
+        if data.get("lyrics_providers"):
+            data["lyrics_providers"] = [
+                p for p in data["lyrics_providers"] if p not in RETIRED_LYRICS_PROVIDERS
+            ] or list(DEFAULT_LYRICS_PROVIDERS)
 
         for key in (
             "url",

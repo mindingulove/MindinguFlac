@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import queue
 import re
@@ -36,9 +37,10 @@ from typing import Any, cast
 from typing import Self
 
 from mornye.core.base import BaseProvider
-from mornye.core.errors import ErrorKind, MornyeError
+from mornye.core.errors import ErrorKind, MornyeError, error_kind_of
 from mornye.core.models import DownloadResult, TrackMetadata
 from mornye.core.output_lock import output_path_lock
+from mornye.core.quality import normalize_quality
 from mornye.core.link_resolver import LinkResolver
 from mornye.core.loop_runner import spawn
 from mornye.core.text_match import track_identity_mismatch
@@ -52,6 +54,93 @@ from .runtime import ExtensionRuntimeError, JSRuntime
 from .runtime_features import signed_fetch, signed_session_client
 
 logger = logging.getLogger(__name__)
+
+
+def complete_url_track(
+    item: dict, get_track: Callable[[str], Any], ext_name: str = ""
+) -> dict:
+    """The song itself when handleUrl answered with a stand-in.
+
+    YouTube Music's handleUrl, written for the mobile app that asks again,
+    answers a video link it has not cached with
+    `{"title": "Loading...", "artist": "", "duration": 0}` and fetches the
+    rest in the background. Taken as the answer, that named the song
+    "Loading..." by "Unknown". A track with neither artist nor duration is
+    asked for again through getTrack, which waits for the data; the stand-in
+    stays only when that brings nothing better.
+    """
+    has_artist = any(item.get(key) for key in ("artists", "artist"))
+    has_duration = any(item.get(key) for key in ("duration_ms", "duration"))
+    track_id = str(item.get("id") or "").strip()
+    if has_artist or has_duration or not track_id:
+        return tidy_youtube_track(item)
+    try:
+        full = get_track(track_id)
+    except Exception as exc:
+        logger.debug("[%s] getTrack(%s) failed: %s", ext_name, track_id, exc)
+        return item
+    if isinstance(full, dict) and (full.get("name") or full.get("title")):
+        return tidy_youtube_track(full)
+    return item
+
+
+#: What a music video's title says about the upload rather than the song.
+_YT_TITLE_NOISE = re.compile(
+    r"\s*[(\[](?:official\s+)?(?:music\s+|lyrics?\s+|hd\s+|4k\s+)?"
+    r"(?:video|audio|visuali[sz]er|lyrics?)(?:\s+ufficiale|\s+oficial)?"
+    r"(?:\s+(?:hd|4k))?[)\]]"
+    r"|\s*[(\[]video\s+ufficiale[)\]]",
+    re.IGNORECASE,
+)
+_YT_TITLE_SEPARATOR = re.compile(r"\s+[-–—]\s+")
+_ARTIST_SPLIT = re.compile(r"\s*(?:,|&|\bx\b|\bfeat\.?|\bft\.?|\bwith\b)\s*", re.I)
+
+
+def _artist_names(value: Any) -> set[str]:
+    if isinstance(value, list):
+        value = ", ".join(
+            str(v.get("name") if isinstance(v, dict) else v) for v in value if v
+        )
+    return {n.casefold() for n in _ARTIST_SPLIT.split(str(value or "")) if n}
+
+
+def tidy_youtube_track(item: dict) -> dict:
+    """A YouTube video's title as the song's title.
+
+    A video found through the YouTube search, not a song of YouTube Music's
+    own catalogue, is titled the way its uploader typed it:
+    "Enzo Dong - Higuain (Official Video)". Its artist is already the
+    channel's, so the title kept the artist twice and the upload's labels,
+    on screen and in the downloaded file's tags and name. The leading
+    "Artist - " goes when every name in it is one of the track's artists;
+    anything else in the title is left as it was.
+    """
+    source = str(item.get("source") or item.get("provider_id") or "").lower()
+    if "youtube" not in source and not source.startswith("ytmusic"):
+        return item
+    key = "name" if item.get("name") else "title"
+    title = str(item.get(key) or "")
+    tidy = _YT_TITLE_NOISE.sub("", title).strip()
+    parts = _YT_TITLE_SEPARATOR.split(tidy, maxsplit=1)
+    if len(parts) == 2 and parts[1].strip():
+        credited = _artist_names(item.get("artists") or item.get("artist"))
+        named = _artist_names(parts[0])
+        if named and credited and named <= credited:
+            tidy = parts[1].strip()
+    tidy = tidy or title
+    # A video has no album: it is released as a single, named after itself,
+    # so the album tag and the album subfolder say "Higuain", not "Unknown".
+    album = item.get("album_name") or item.get("album")
+    if isinstance(album, dict):
+        album = album.get("name")
+    has_album = isinstance(album, str) and album.strip() not in ("", "Unknown")
+    if tidy == title and has_album:
+        return item
+    return {
+        **item,
+        key: tidy,
+        **({} if has_album or not tidy else {"album_name": tidy}),
+    }
 
 
 def _human_bytes(size: float) -> str:
@@ -105,6 +194,11 @@ def _concatenate_files(parts: list[Any], destination: Path) -> None:
                 shutil.copyfileobj(part_f, out_f, 1024 * 1024)
 
 
+#: One percent: a progress fraction cut down to a whole percent can be up
+#: to this far below the real one; a rounded one, half of it either way.
+_PERCENT_STEP = 0.01
+
+
 class _TransferProgress:
     """What is actually known about one download's byte counts.
 
@@ -116,13 +210,34 @@ class _TransferProgress:
     poller stops guessing the moment the bridge starts reporting.
     """
 
-    __slots__ = ("bridge_reporting", "bytes_on_disk", "total_bytes")
+    __slots__ = (
+        "bridge_reporting",
+        "bytes_on_disk",
+        "estimate",
+        "estimate_range",
+        "first_byte_at",
+        "total_bytes",
+    )
 
     def __init__(self) -> None:
         self.bytes_on_disk = 0
         self.total_bytes = 0
         #: The bridge has sent at least one event carrying real byte counts.
         self.bridge_reporting = False
+        #: time.monotonic() when the first audio byte was seen, by the bridge
+        #: or on disk. Before it, the extension was still asking its service
+        #: for the stream (tickets, URLs, keys, rate-limit waits): the
+        #: "Download finished" line keeps that apart from the transfer.
+        self.first_byte_at: float | None = None
+        #: The last size estimate_total() gave, kept while new reports agree,
+        #: and the sizes every report so far allows.
+        self.estimate = 0
+        self.estimate_range: tuple[float, float] = (0.0, math.inf)
+
+    def saw_bytes(self, received: int | None) -> None:
+        """Note when the first byte of the transfer arrived."""
+        if self.first_byte_at is None and int(received or 0) > 0:
+            self.first_byte_at = time.monotonic()
 
     def note(
         self, received: int, total: int | None, *, from_bridge: bool = False
@@ -135,6 +250,7 @@ class _TransferProgress:
         poller to stand down. Tying the two together let a total-less
         transfer be overwritten by the poller's guesses.
         """
+        self.saw_bytes(received)
         self.bytes_on_disk = max(self.bytes_on_disk, int(received or 0))
         if total:
             self.total_bytes = int(total)
@@ -152,9 +268,57 @@ class _TransferProgress:
         """
         if self.total_bytes:
             return self.total_bytes
-        if fraction >= 0.01 and self.bytes_on_disk > 0:
-            return int(self.bytes_on_disk / min(1.0, fraction))
-        return 0
+        if fraction < 0.01 or self.bytes_on_disk <= 0:
+            return 0
+        fraction = min(1.0, fraction)
+        # Extensions report whole percents, rounded or cut down, so "27%" is
+        # anything from 26.5 to 28, and dividing by it moved the total at
+        # every event (37.9, 35.7, 36.8 MB for one file). Each report gives a
+        # range of sizes; the ranges of all of them narrow around the real
+        # one, and the shown total moves only when it falls outside.
+        low = self.bytes_on_disk / min(1.0, fraction + _PERCENT_STEP)
+        high = self.bytes_on_disk / max(fraction - _PERCENT_STEP / 2, 1e-9)
+        lo, hi = self.estimate_range
+        lo, hi = max(lo, low), min(hi, high)
+        if lo > hi:
+            # The reports disagree (a percent that does not follow the
+            # bytes): this one alone decides.
+            lo, hi = low, high
+        self.estimate_range = (lo, hi)
+        if not (self.estimate and lo <= self.estimate <= hi):
+            # This report's own figure when every report allows it, the
+            # middle of what they allow otherwise.
+            point = self.bytes_on_disk / fraction
+            self.estimate = int(point if lo <= point <= hi else (lo + hi) / 2)
+        return max(self.estimate, self.bytes_on_disk)
+
+
+def _timing_note(
+    written: int,
+    elapsed: float,
+    started_at: float,
+    first_byte_at: float | None,
+    ended_at: float,
+) -> str:
+    """The bracket after "Download finished: … in N s".
+
+    The extension's download() first asks its service for the stream
+    (tickets, URLs, decryption keys, rate-limit waits) and only then moves
+    bytes. Dividing the file by the whole call made a 3-second transfer
+    after 10 seconds of waiting read as 2 MB/s. When the first byte was
+    seen, the two are reported apart and the speed is the transfer's own.
+    """
+    if not written or elapsed <= 0:
+        return ""
+    mb = written / (1024 * 1024)
+    if first_byte_at is None or not started_at <= first_byte_at < ended_at:
+        return f" ({mb / elapsed:.1f} MB/s)"
+    preparing = first_byte_at - started_at
+    transfer = ended_at - first_byte_at
+    return (
+        f" (preparing {preparing:.1f}s, transfer {transfer:.1f}s "
+        f"at {mb / transfer:.1f} MB/s)"
+    )
 
 
 class JSExtensionProvider(BaseProvider):
@@ -177,7 +341,12 @@ class JSExtensionProvider(BaseProvider):
         ext_dir: str | None = None,
         node_executable: str = "node",
         timeout_s: int = 180,
+        signed_requests: bool = True,
     ) -> None:
+        """`signed_requests=False` gives the extension no signed session:
+        ``session.signedFetch`` answers with an error, so the extension is
+        left with whatever public sources it falls back to. Nothing is
+        signed, no verification starts."""
         super().__init__(timeout_s=timeout_s)
 
         self._timeout_s = timeout_s
@@ -201,7 +370,8 @@ class JSExtensionProvider(BaseProvider):
 
         # signedSession configuration
         self._signed_session: SignedSessionClient | None = None
-        self._signed_session = signed_session_client(self._ext.manifest)
+        if signed_requests:
+            self._signed_session = signed_session_client(self._ext.manifest)
 
         # Shared by every runtime in the pool below: what the extension saved
         # with storage.set survives restarts, encrypted (extensions/storage.py).
@@ -472,11 +642,24 @@ class JSExtensionProvider(BaseProvider):
             external_url,
             re.IGNORECASE,
         )
+        if not match:
+            match = re.fullmatch(
+                r"spotify:track:([A-Za-z0-9]{22})",
+                external_url,
+                re.IGNORECASE,
+            )
         if match:
             return f"https://open.spotify.com/track/{match.group(1)}"
 
         raw_id = str(metadata.id or "").strip()
-        if raw_id.lower().startswith("spotify_"):
+        uri_match = re.fullmatch(
+            r"spotify:track:([A-Za-z0-9]{22})",
+            raw_id,
+            re.IGNORECASE,
+        )
+        if uri_match:
+            raw_id = uri_match.group(1)
+        elif raw_id.lower().startswith("spotify_"):
             raw_id = raw_id[8:]
         if re.fullmatch(r"[A-Za-z0-9]{22}", raw_id):
             return f"https://open.spotify.com/track/{raw_id}"
@@ -503,7 +686,9 @@ class JSExtensionProvider(BaseProvider):
             return match.group(1).upper() if match else ""
         return ""
 
-    async def _provider_match_options(self, metadata: TrackMetadata) -> dict[str, Any]:
+    async def _provider_match_options(
+        self, metadata: TrackMetadata, *, resolve_links: bool = True
+    ) -> dict[str, Any]:
         """Build provider-specific match hints without changing extensions.
 
         The resolver is best effort.  Every JavaScript provider already has
@@ -527,13 +712,20 @@ class JSExtensionProvider(BaseProvider):
             "spotify_id": metadata.id,
             "track": track_hint,
         }
+        # A track this extension's own catalog listed: ask it with its own
+        # track ID, not only by ISRC and name (Mornye mobile asks the source
+        # provider this way during fallback too).
+        own = str((metadata.extra_info or {}).get("source_extension") or "").strip()
+        if own and metadata.id and own == self.name.removeprefix("ext:"):
+            track_hint["id"] = metadata.id
+            return options
         spotify_url = self._spotify_track_url(metadata)
         if not spotify_url:
             return options
         options["spotify_url"] = spotify_url
 
         provider = self._provider_key()
-        if provider not in {"tidal", "qobuz", "deezer", "amazon"}:
+        if not resolve_links or provider not in {"tidal", "qobuz", "deezer", "amazon"}:
             return options
         try:
             target_url = await LinkResolver().resolve_provider_url_async(
@@ -541,9 +733,10 @@ class JSExtensionProvider(BaseProvider):
                 provider,
             )
         except Exception as exc:
-            logger.debug(
-                "[%s] cross-catalogue link resolution failed: %s",
+            logger.warning(
+                "[%s] cross-catalogue link resolution failed for %s: %s",
                 self.name,
+                provider,
                 exc,
             )
             return options
@@ -690,6 +883,7 @@ class JSExtensionProvider(BaseProvider):
                     "Extension returned no track metadata",
                     self.name,
                 )
+            item = self._complete_url_track(item)
             track = self._url_metadata_track(item)
             return track.title, [track], track.cover_url
 
@@ -742,6 +936,9 @@ class JSExtensionProvider(BaseProvider):
                 )
         return collection_name, tracks, collection_cover
 
+    def _complete_url_track(self, item: dict) -> dict:
+        return complete_url_track(item, self.get_track, self.name)
+
     def get_track(self, track_id: str) -> dict:
         return self._call("getTrack", track_id) or {}
 
@@ -764,6 +961,38 @@ class JSExtensionProvider(BaseProvider):
         return self._call("enrichTrack", track, options or {}) or {}
 
     # ─────────────────────── BaseProvider (async, richiesto da 1.3.x) ─────
+
+    def _catalog_below_requested(
+        self, avail: dict, requested: str, allow_fallback: bool
+    ) -> str:
+        """Why a strict Hi-Res request stops before the download, or "".
+
+        The catalogue metadata checkAvailability() already fetched says
+        what the service has, and failing that the ``quality`` object the
+        extension reports (core/catalog_quality.availability_hires). When
+        it explicitly lists the track at 16-bit, the file would only be
+        downloaded for the engine to delete it, so the same "Quality below
+        requested" answer is given up front. A listing that is missing or
+        ambiguous changes nothing.
+        """
+        if allow_fallback or requested not in ("HI_RES_LOSSLESS", "HI_RES"):
+            return ""
+        from mornye.core.catalog_quality import availability_hires, service_of
+
+        hires, listing = availability_hires(service_of(self.name), avail)
+        if hires is not False:
+            return ""
+        logger.info(
+            "[%s] Catalogue lists the track at %s, wanted %s: skipped before "
+            "download (quality fallback is off)",
+            self.name,
+            listing,
+            requested,
+        )
+        return (
+            f"Quality below requested: catalogue lists {listing}, "
+            f"wanted {requested} (nothing downloaded)"
+        )
 
     async def download_track_async(
         self,
@@ -795,6 +1024,9 @@ class JSExtensionProvider(BaseProvider):
             # Qobuz's JS extension treats an unrecognised "27" as CD quality.
             # Always hand the extension one of the ids its manifest declares.
             extension_quality = kwargs.pop("extension_quality", None)
+            # The tier before it becomes an id of the extension's own: Amazon
+            # declares a single lossless id ("best") for CD and Hi-Res alike.
+            requested_quality = normalize_quality(quality)
             quality = self.select_quality(quality, extension_quality)
             if extension_quality:
                 # A per-service quality is the user's choice, and the host
@@ -811,6 +1043,7 @@ class JSExtensionProvider(BaseProvider):
                 first_artist_only=first_artist_only,
                 artist_separator=artist_separator,
                 quality=quality,
+                requested_quality=requested_quality,
                 allow_fallback=allow_fallback,
                 embed_lyrics=embed_lyrics,
                 lyrics_providers=lyrics_providers,
@@ -822,10 +1055,12 @@ class JSExtensionProvider(BaseProvider):
                 transcode_to=transcode_to,
             )
         except MornyeError as e:
-            return DownloadResult.fail(self.name, str(e))
+            return DownloadResult.fail(self.name, str(e), e.kind)
         except Exception as e:
             logger.exception("[%s] Unexpected error", self.name)
-            return DownloadResult.fail(self.name, f"Unexpected error: {e}")
+            return DownloadResult.fail(
+                self.name, f"Unexpected error: {e}", error_kind_of(e)
+            )
 
     async def _do_download_async(
         self,
@@ -838,6 +1073,7 @@ class JSExtensionProvider(BaseProvider):
         use_album_track_num: bool,
         first_artist_only: bool,
         quality: str,
+        requested_quality: str | None = None,
         artist_separator: str | None = None,
         allow_fallback: bool = True,
         embed_lyrics: bool = False,
@@ -855,17 +1091,31 @@ class JSExtensionProvider(BaseProvider):
         and return a success, skip, or failure result after post-processing.
         """
         availability_options = await self._provider_match_options(metadata)
+        # What was asked for and whether less is acceptable, so an extension
+        # can turn a track down before spending quota or bandwidth on a file
+        # the engine would delete. download() receives the same three keys.
+        request_options = {
+            "quality": quality,
+            "requestedQuality": requested_quality or normalize_quality(quality),
+            # Extensions that walk their own quality ladder (TIDAL: Atmos →
+            # Hi-Res → CD) need this to stop at the requested tier. Without it
+            # a failed Atmos request downloads a stereo file the host then
+            # deletes, instead of moving straight on to the next provider.
+            "allowFallback": bool(allow_fallback),
+        }
         avail = await asyncio.to_thread(
             self.check_availability,
             isrc=metadata.isrc,
             track_name=metadata.title,
             artist_name=metadata.artists,
-            options=availability_options,
+            options={**availability_options, **request_options},
         )
 
         if not avail.get("available"):
             reason = avail.get("reason", "not found")
-            return DownloadResult.fail(self.name, f"Track not available: {reason}")
+            return DownloadResult.fail(
+                self.name, f"Track not available: {reason}", _answer_kind(avail)
+            )
 
         track_id = avail.get("track_id", "")
         if not track_id:
@@ -874,21 +1124,22 @@ class JSExtensionProvider(BaseProvider):
                 "checkAvailability returned no track_id",
             )
 
+        listed_below = self._catalog_below_requested(
+            avail, requested_quality or normalize_quality(quality), allow_fallback
+        )
+        if listed_below:
+            return DownloadResult.fail(self.name, listed_below)
+
         # The JS contract accepts the same provider-specific hints in
         # download() as in checkAvailability().  Forward both the resolver
         # hints and the verified context returned by the extension.  The old
         # bridge discarded them after availability, forcing extensions to
         # look up the track a second time and, for some catalogues, losing a
         # match that had already been found.
-        download_options = dict(availability_options)
+        download_options = {**availability_options, **request_options}
         prepared_context = avail.get("prepared_context")
         if isinstance(prepared_context, dict):
             download_options["preparedContext"] = prepared_context
-        # Extensions that walk their own quality ladder (TIDAL: Atmos →
-        # Hi-Res → CD) need this to stop at the requested tier. Without it a
-        # failed Atmos request downloads a stereo file the host then deletes,
-        # instead of moving straight on to the next provider.
-        download_options["allowFallback"] = bool(allow_fallback)
 
         ext_hint = _quality_to_ext(quality)
         output_path = self._build_output_path(
@@ -961,6 +1212,8 @@ class JSExtensionProvider(BaseProvider):
                 `bytesReceived`/`bytesTotal` all along and JSRuntime already
                 offers them here; nothing was accepting them.
                 """
+                # Timed even with nobody listening: the finish line uses it.
+                transfer.saw_bytes(bytes_received)
                 if self._progress_cb is None or self._stop_requested():
                     # Nothing is listening to a cancelled run, and the UI
                     # that was has already given the terminal back.
@@ -1051,7 +1304,8 @@ class JSExtensionProvider(BaseProvider):
                 with contextlib.suppress(asyncio.CancelledError):
                     await poll_task
 
-            elapsed = time.monotonic() - download_started_at
+            download_ended_at = time.monotonic()
+            elapsed = download_ended_at - download_started_at
 
             if not dl_result or not dl_result.get("success"):
                 err = (dl_result or {}).get("error_message", "download failed")
@@ -1066,7 +1320,16 @@ class JSExtensionProvider(BaseProvider):
                     elapsed,
                     err if dl_result else "the extension returned no result",
                 )
-                return DownloadResult.fail(self.name, err)
+                if (
+                    not allow_fallback
+                    and dl_result
+                    and dl_result.get("error_type") == "quality_unavailable"
+                ):
+                    # The same answer the engine gives a file it had to
+                    # delete, so the provider is not asked again on retry
+                    # (_definitive_failure): each attempt can cost quota.
+                    err = f"Quality below requested: {err}"
+                return DownloadResult.fail(self.name, err, _answer_kind(dl_result))
 
             # ── Reassemble any segments (e.g., Tidal DASH via extension) ──
             actual_path = await self._finalize_segments_async(dl_result, output_path)
@@ -1089,10 +1352,12 @@ class JSExtensionProvider(BaseProvider):
                 metadata.title,
                 _human_bytes(written),
                 elapsed,
-                (
-                    f" ({written / elapsed / (1024 * 1024):.1f} MB/s)"
-                    if elapsed > 0 and written
-                    else ""
+                _timing_note(
+                    written,
+                    elapsed,
+                    download_started_at,
+                    transfer.first_byte_at,
+                    download_ended_at,
                 ),
             )
 
@@ -1156,6 +1421,9 @@ class JSExtensionProvider(BaseProvider):
                             self.name,
                             codec or "audio",
                         )
+
+            if Path(actual_path).suffix.lower() in _VIDEO_CONTAINERS:
+                actual_path = await _drop_video_async(actual_path, self.name)
 
             fmt = _ext_to_fmt(Path(actual_path).suffix)
 
@@ -1593,6 +1861,7 @@ class JSExtensionProvider(BaseProvider):
                 if size <= 0:
                     continue
 
+                transfer.saw_bytes(size)
                 transfer.bytes_on_disk = size
 
                 # The bridge is reporting real byte counts for this
@@ -1663,6 +1932,24 @@ async def _resolve_atmos_target(
     if file_exists(output_path.with_suffix(".m4a")):
         return output_path.with_name(names[1] + ".m4a"), None
     return output_path.with_suffix(".m4a"), None
+
+
+#: What an extension may put in ``error_type`` on a refusal.
+_ANSWER_KINDS = {
+    "not_found": ErrorKind.TRACK_NOT_FOUND,
+    "track_not_found": ErrorKind.TRACK_NOT_FOUND,
+    "rate_limited": ErrorKind.RATE_LIMITED,
+    "network_error": ErrorKind.NETWORK_ERROR,
+    "unavailable": ErrorKind.UNAVAILABLE,
+    "auth_failed": ErrorKind.AUTH_FAILED,
+}
+
+
+def _answer_kind(answer: Any) -> ErrorKind | None:
+    """The kind an extension's answer states; its free text is not read."""
+    if not isinstance(answer, dict):
+        return None
+    return _ANSWER_KINDS.get(str(answer.get("error_type") or "").strip().lower())
 
 
 def _quality_to_ext(quality: str) -> str:
@@ -1907,6 +2194,122 @@ async def _remux_to_flac_async(
     except Exception as exc:
         logger.warning("FLAC remux error: %s", exc)
         return False
+
+
+#: Containers that can carry a picture track as well as the sound.
+_VIDEO_CONTAINERS = (".m4a", ".mp4", ".webm", ".mkv")
+
+#: Where an audio stream goes once the picture is taken out: (extension,
+#: ffmpeg muxer), by codec. A codec missing here is left alone.
+_AUDIO_ONLY_CONTAINER = {
+    "aac": (".m4a", "mp4"),
+    "alac": (".m4a", "mp4"),
+    "flac": (".m4a", "mp4"),
+    "ac3": (".m4a", "mp4"),
+    "eac3": (".m4a", "mp4"),
+    "opus": (".opus", "ogg"),
+    "vorbis": (".ogg", "ogg"),
+    "mp3": (".mp3", "mp3"),
+}
+
+
+async def _drop_video_async(path: str, provider_name: str = "") -> str:
+    """The download without its moving picture, by stream copy.
+
+    YouTube Music falls back to format 18 when no audio-only format can be
+    had — always the case for a song that exists only as a music video —
+    and that format is the 360p video with its sound. Saved as it came, the
+    "song" was the whole clip: H.264 frames beside the AAC, three times the
+    size, opened as a film. The audio is copied out untouched; a cover
+    (an attached picture) is not a video and does not trigger this, and the
+    tagger embeds the cover again anyway. Returns the path to use, the
+    original one whenever nothing was done or something failed.
+    """
+    import json
+    import os
+
+    try:
+        probe = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-show_entries",
+            "stream=codec_type,codec_name:stream_disposition=attached_pic",
+            "-of",
+            "json",
+            path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await probe.communicate()
+        streams = json.loads(stdout.decode() or "{}").get("streams") or []
+    except Exception as exc:
+        logger.debug("[%s] ffprobe on %s failed: %s", provider_name, path, exc)
+        return path
+
+    moving = [
+        s
+        for s in streams
+        if s.get("codec_type") == "video"
+        and not (s.get("disposition") or {}).get("attached_pic")
+    ]
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not moving or audio is None:
+        return path
+    target = _AUDIO_ONLY_CONTAINER.get(str(audio.get("codec_name") or "").lower())
+    if target is None:
+        return path
+
+    suffix, muxer = target
+    source = Path(path)
+    final = source.with_suffix(suffix)
+    temp = source.with_name(f"{source.stem}.audio-only{suffix}")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-map",
+            "0:a:0",
+            "-c",
+            "copy",
+            "-map_metadata",
+            "0",
+            "-f",
+            muxer,
+            str(temp),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0 or not temp.is_file() or temp.stat().st_size == 0:
+            logger.warning(
+                "[%s] Could not take the video out of %s: %s",
+                provider_name,
+                source.name,
+                stderr.decode(errors="ignore")[-300:].strip(),
+            )
+            with contextlib.suppress(OSError):
+                temp.unlink()
+            return path
+        os.replace(temp, final)
+        if final != source:
+            with contextlib.suppress(OSError):
+                source.unlink()
+    except Exception as exc:
+        logger.warning("[%s] Video removal failed: %s", provider_name, exc)
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        return path
+    logger.info(
+        "[%s] The download was a video: kept its %s audio only.",
+        provider_name,
+        audio.get("codec_name"),
+    )
+    return str(final)
 
 
 def make_extension_provider(

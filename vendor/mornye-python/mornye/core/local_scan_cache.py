@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 #: A stored result older than this is worked out again (30 days).
 MAX_AGE_S = 30 * 24 * 3600
 
+#: Raised when core/library_health.py learns to find something new, so that
+#: stored results are worked out again once.
+CHECKS_VERSION = 2
+
 #: Longest side of the cover the list shows, in pixels (it is drawn at 40).
 COVER_PX = 96
 
@@ -48,7 +52,12 @@ class Stored:
     def matches(self, mtime_ns: int, size: int, now: float | None = None) -> bool:
         """Whether this result still holds for the file as it is on disk."""
         age = (time.time() if now is None else now) - self.scanned_at
-        return self.mtime_ns == mtime_ns and self.size == size and age < MAX_AGE_S
+        return (
+            self.mtime_ns == mtime_ns
+            and self.size == size
+            and age < MAX_AGE_S
+            and self.entry.get("checks") == CHECKS_VERSION
+        )
 
 
 def _under(path: str, root: Path) -> bool:

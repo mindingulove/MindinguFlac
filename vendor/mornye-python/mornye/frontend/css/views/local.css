@@ -1,10 +1,10 @@
-/* frontend/css/views/local.css — Fix Local Files in the console look
-   (redesign voce 15). Sections, buttons and the result rows come from the
+/* frontend/css/views/local.css — Fix Local Files, the base the
+   look builds on (redesign voce 15). Sections, buttons and the result rows come from the
    shared sheets (legacy.css, settings.css's .s-section, home.css's
    .track-row); this adds the drop zone and the view's own fields.
 
    The view's structure (grids, positions, the phone layout) comes first,
-   moved out of styles.css in voce 22; the console look follows it.
+   moved out of styles.css in voce 22; the base styling follows it.
    Semantic tokens only; ids and handlers untouched. */
 
 /* ══════════ LOCAL AUTO-TAGGER ══════════ */
@@ -55,6 +55,14 @@
 }
 
 .local-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+/* What needs fixing in the file as it is (core/library_health.py). */
+.local-issues { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; min-width: 0; }
+.local-issue {
+  padding: 1px 6px; border-radius: var(--radius-1);
+  border: 1px solid color-mix(in srgb, var(--signal) 55%, transparent);
+  color: var(--text-2); font-size: var(--text-xs); white-space: nowrap;
+}
+.local-issue[data-issue^="lyrics_"] { border-style: dashed; }
 .local-convert-btn {
   padding: 1px 7px; border: 1px solid var(--rule); border-radius: 6px;
   background: transparent; color: var(--text-2); font: inherit; font-size: 9.5px; cursor: pointer;
@@ -84,21 +92,6 @@
 }
 .local-drop-zone-text { font-size: var(--text-sm); }
 
-/* Fields of the view, at the console's field; :where() keeps the type
-   filter weightless. */
-#view-local input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])),
-#view-local select {
-  height: var(--row);
-  border: 1px solid var(--control-border);
-  border-radius: var(--radius-1);
-  background-color: var(--raised);
-  color: var(--text);
-  font-family: var(--font);
-  font-size: var(--text-sm);
-  box-shadow: none;
-}
-#view-local input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="file"])):focus,
-#view-local select:focus { border-color: var(--signal-strong); box-shadow: none; outline: none; }
 #view-local input[type="checkbox"] { accent-color: var(--signal-strong); }
 
 /* The footer under the results: a ruled strip, not a tinted band. */
@@ -172,6 +165,7 @@
 .local-chip.active { border-color: var(--signal-strong); background: var(--selected); color: var(--text); }
 .local-chip-n { font-weight: var(--weight-bold); font-variant-numeric: tabular-nums; }
 .local-chip.matched .local-chip-n { color: var(--ok); }
+.local-chip.issues .local-chip-n { color: var(--signal-text); }
 .local-chip.review .local-chip-n { color: var(--signal-text); }
 .local-chip.none .local-chip-n, .local-chip.error .local-chip-n { color: var(--error); }
 #local-track-rows > .hidden { display: none !important; }
@@ -205,3 +199,20 @@
   #view-local .local-drop-zone { flex-direction: column; align-items: stretch; }
   .local-drop-icon { display: none; }
 }
+
+/* Auto-fix: the schedule reads as off while auto-fix is. */
+.local-autofix .s-row { gap: var(--space-4); }
+.local-autofix #local-autofix-schedule-row.is-off .s-label { opacity: .55; }
+
+/* Edit History: one row per change, with what it changed and Undo. */
+.edit-history-list { display: flex; flex-direction: column; gap: 6px; max-height: 56vh; overflow-y: auto; }
+.edit-row { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: start; padding: 10px 12px; background: var(--raised); border-radius: var(--radius-2); }
+.edit-row.undone { opacity: .6; }
+.edit-row-file { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.edit-row-meta { grid-column: 1; font-size: 11.5px; color: var(--text-muted); }
+.edit-row-changes { grid-column: 1 / -1; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 12px; }
+.edit-row-changes dt { color: var(--text-muted); }
+.edit-row-changes dd { margin: 0; overflow-wrap: anywhere; }
+.edit-row-changes del { color: var(--text-muted); }
+.edit-row-action { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+.edit-row-note { font-size: 11.5px; color: var(--text-muted); max-width: 180px; text-align: right; }

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import glob
 import inspect
 import logging
 import math
@@ -43,16 +44,27 @@ from ..core.animated_artwork import (
     artwork_api_url,
     animated_artworks_enabled_by_default,
 )
-from ..core.errors import ErrorKind, MornyeError
+from ..core.clean_edit import clean_edit_reason_async
+from ..core.disk_space import low_space_message
+from ..core.errors import (
+    NOT_FOUND_KINDS,
+    ErrorKind,
+    MornyeError,
+    error_kind_of,
+)
 from ..core.hooks import Hook, load_hooks, run_hooks
 from ..core.http import AsyncHttpClient
 from ..core.isrc_helper import IsrcHelper
+from ..core.isrc_utils import normalize_isrc
 from ..core.models import (
     DownloadResult,
+    ProviderFailure,
     TrackMetadata,
     album_dir_name,
     build_filename,
+    common_error_kind,
     fit_name_bytes,
+    provider_failure,
     safe_dir_name,
     sanitize,
 )
@@ -75,6 +87,7 @@ from ..core.progress import (
     DownloadManager,
     ProgressCallback,
     ProgressManager,
+    batch_owner,
     install_console_interception,
     safe_tqdm_write,
     uninstall_console_interception,
@@ -100,7 +113,7 @@ from ..core.transcode import (
     result_format_for,
     transcoded_file_exists,
 )
-from ..core.url_utils import url_host_has_label, url_host_matches
+from ..core.url_utils import url_host_matches
 from .post_processing import PostProcessingService, apply_post_processing
 from .download_worker import ApplicationDownloadWorker
 from .batch_finalizer import BatchFinalizer
@@ -205,6 +218,17 @@ class DownloadOptions:
     # the extension does not declare is ignored.
     extension_quality: dict[str, str] = field(default_factory=dict)
     allow_fallback: bool = True
+    #: True while a strict pass is one of the quality tiers that fallback
+    #: walks (Hi-Res from every service, then Lossless): fallback is on, the
+    #: pass is strict only so a 16-bit file cannot win over a 24-bit one from
+    #: the next service. A file below that tier is then an expected answer,
+    #: not a provider failure (issue #300).
+    quality_tier_pass: bool = False
+    #: The services DownloadService asks after this run, when it hands the
+    #: engine one service at a time. A track whose services all have an
+    #: open circuit fails at once when one of these is working, so the next
+    #: service gets it, rather than waiting for this one to come back.
+    next_services: list[str] = field(default_factory=list)
     preferred_service: str | None = None
     fallback_services: bool = True
     inter_track_delay_s: float = 1.0
@@ -297,6 +321,11 @@ class DownloadOptions:
     # The gentle stop: once set, no further track is started, while the ones
     # already downloading finish normally. stop_event is the hard one.
     finish_event: threading.Event | None = None
+    #: Asked with a track's id just before it starts; False leaves it out
+    #: (the user dropped it, core/job_queue.py).
+    claim_track: Callable[[str, str], bool] | None = None
+    #: (id, url): True for a dropped track, before it is even looked up.
+    leave_out: Callable[[str, str], bool] | None = None
     post_download_action: str = "none"
     post_download_command: str = ""
     tidal_custom_api: str | None = None
@@ -343,12 +372,21 @@ class DownloadOptions:
     # standard-definition audio is not a fake, it is the request.
     redownload_fake_hires: bool = False
 
+    # For a track requested as explicit: compare the downloaded audio with
+    # short iTunes/Deezer previews and refuse a censored version (see
+    # core/clean_edit.py). Needs ffmpeg and adds some seconds per track.
+    check_clean_edits: bool = False
+
     # Playlist file written next to a playlist download ("m3u8", "m3u", or
     # "none"). A whole-playlist run rewrites it in playlist order; a run of
     # loose tracks that belong to a playlist folder appends unless the full
     # current listing is supplied for a followed-playlist refresh.
     m3u_format: str = "m3u8"
     m3u_playlist_tracks: list[TrackMetadata] | None = None
+    # Set when only the missing tracks of a playlist are downloaded: {id of
+    # each track not selected: its file, or ""}. The M3U is then only ever
+    # rewritten complete, else added to.
+    m3u_owned_paths: dict[str, str] | None = None
 
     # The library root when `output_dir` is one playlist's subfolder inside
     # it. Loose tracks are then looked up across the whole library first: a
@@ -1084,6 +1122,7 @@ async def _inject_provider_metadata_async(
                 enrich_providers=opts.enrich_providers,
                 enrich_qobuz_token=opts.qobuz_token or "",
                 is_album=is_album,
+                source_url=str(getattr(result, "source", "") or ""),
             ),
         )
     except Exception as exc:
@@ -1148,12 +1187,55 @@ async def _reject_wrong_recording_async(
     if not reason:
         return result
 
+    return _refuse_recording(metadata, snapshot, result, provider_name, reason)
+
+
+def _refuse_recording(
+    metadata: TrackMetadata,
+    snapshot: TrackMetadata,
+    result: DownloadResult,
+    provider_name: str,
+    reason: str,
+) -> DownloadResult:
+    """Removes the refused file and fails this provider's attempt."""
     logger.warning("[%s] Wrong recording: %s", provider_name, reason)
     if result.file_path:
         with contextlib.suppress(OSError):
             Path(result.file_path).unlink()
     _restore_metadata(metadata, snapshot)
     return DownloadResult.fail(provider_name, f"Wrong recording: {reason}")
+
+
+async def _reject_clean_edit_async(
+    metadata: TrackMetadata,
+    snapshot: TrackMetadata,
+    result: DownloadResult,
+    provider_name: str,
+    opts: DownloadOptions,
+) -> DownloadResult:
+    """`result` unchanged, or a failure if the audio of an explicit track is
+    decisively a censored version. See core/clean_edit.py.
+    """
+    if not (opts.check_clean_edits and snapshot.is_explicit and result.file_path):
+        return result
+    delivered = await asyncio.to_thread(_delivered_tier, result.file_path)
+    if delivered and delivered[0] == "ATMOS":
+        # Another mix than the stereo previews: a comparison proves nothing.
+        return result
+    try:
+        reason = await clean_edit_reason_async(
+            file_path=result.file_path,
+            title=snapshot.title,
+            artist=(snapshot.artist_names or snapshot.artists.split(","))[0],
+            isrc=normalize_isrc(snapshot.isrc),
+            duration_ms=snapshot.duration_ms,
+        )
+    except Exception as exc:  # noqa: BLE001 - a check must never fail a download
+        logger.debug("[clean-edit] skipped for '%s': %s", result.file_path, exc)
+        return result
+    if not reason:
+        return result
+    return _refuse_recording(metadata, snapshot, result, provider_name, reason)
 
 
 #: Ranks for the "is this at least what was asked for" check below.
@@ -1244,26 +1326,49 @@ def _offers_tier(provider: Any, tier: str, opts: DownloadOptions) -> bool:
     Hi-Res request) only for the file to be thrown away. A service that
     declares nothing, or for which the user picked a quality, is asked.
     Dolby Atmos is narrowed inside the pass (_strict_atmos_providers).
+
+    One exception to the picked quality: in a Hi-Res pass of the quality
+    fallback (DownloadService walking the tiers), a pick that is plainly not
+    Hi-Res — Deezer set to "FLAC 16-bit" — is left out too. Asked, it could
+    only answer with a 16-bit file that ends the search before a later
+    service gets to offer the 24-bit one; the Lossless pass asks it anyway.
     """
-    if tier not in _HI_RES_OPTION_IDS or _extension_quality_override(provider, opts):
+    if tier not in _HI_RES_OPTION_IDS:
         return True
     options = getattr(provider, "quality_options", None)
-    if not isinstance(options, list) or not options:
-        return True
-    for option in options:
-        if not isinstance(option, dict):
-            continue
-        option_id = str(option.get("id") or "").upper()
-        # Amazon's "FLAC Best Available" says "up to 24-bit/192kHz" only in
-        # its description, so that is read too.
-        text = " ".join(
-            str(option.get(key) or "") for key in ("label", "description")
-        ).lower()
-        if option_id in _HI_RES_OPTION_IDS or any(
-            h in text for h in _HI_RES_OPTION_HINTS
+    override = _extension_quality_override(provider, opts)
+    if override:
+        if not getattr(opts, "quality_tier_pass", False) or not isinstance(
+            options, list
         ):
             return True
-    return False
+        picked = next(
+            (
+                option
+                for option in options
+                if isinstance(option, dict)
+                and str(option.get("id") or "").lower() == override.lower()
+            ),
+            None,
+        )
+        return picked is None or _is_hi_res_option(picked)
+    if not isinstance(options, list) or not options:
+        return True
+    return any(
+        isinstance(option, dict) and _is_hi_res_option(option) for option in options
+    )
+
+
+def _is_hi_res_option(option: dict) -> bool:
+    option_id = str(option.get("id") or "").upper()
+    # Amazon's "FLAC Best Available" says "up to 24-bit/192kHz" only in
+    # its description, so that is read too.
+    text = " ".join(
+        str(option.get(key) or "") for key in ("label", "description")
+    ).lower()
+    return option_id in _HI_RES_OPTION_IDS or any(
+        h in text for h in _HI_RES_OPTION_HINTS
+    )
 
 
 async def _download_by_tier_async(
@@ -1286,6 +1391,7 @@ async def _download_by_tier_async(
     the second. The last tier keeps the fallback the services do themselves.
     """
     failures: list[str] = []
+    asked: list[ProviderFailure] = []
     for index, tier in enumerate(tiers):
         last = index == len(tiers) - 1
         if index:
@@ -1315,14 +1421,19 @@ async def _download_by_tier_async(
             metadata,
             output_dir,
             pass_providers,
-            replace(opts, quality=tier, allow_fallback=last),
+            replace(
+                opts, quality=tier, allow_fallback=last, quality_tier_pass=not last
+            ),
             position,
             is_album,
         )
         if result.success:
             return result
         failures.append(f"{_TIER_LABELS.get(tier, tier)}: {result.error}")
-    return DownloadResult.fail("none", " | ".join(failures))
+        asked.extend(f for f in result.provider_failures if f not in asked)
+    return DownloadResult.fail(
+        "none", " | ".join(failures), common_error_kind(asked), asked
+    )
 
 
 def _required_tier(quality: str) -> str | None:
@@ -1384,10 +1495,146 @@ def _delivered_tier(path: str) -> tuple[str, str] | None:
     return "LOSSLESS", desc
 
 
+# ── Files a strict tier pass turned down ────────────────────────────────────
+# Quality fallback asks every service for Hi-Res before any for Lossless
+# (DownloadService walks the tiers). A 16-bit file served in the Hi-Res pass
+# used to be deleted, and the Lossless pass then downloaded the same 16-bit
+# song again from the first service: 20 MB thrown away per track, and a
+# second chance to hit a 429. The file is now set aside next to where it was
+# written, and the next pass whose tier it meets takes it before asking any
+# service. Process-wide, because each service runs in its own engine.
+
+
+@dataclass
+class _HeldFile:
+    held_path: str
+    original_path: str
+    provider: str
+    tier: str
+    fmt: str | None
+    handles_metadata_injection: bool
+
+
+_HELD: dict[str, _HeldFile] = {}
+_HELD_LOCK = threading.Lock()
+_HELD_PREFIX = ".mornye-held-"
+
+
+def _hold_key(metadata: Any, output_dir: str) -> str:
+    """One track in one folder: the same song downloaded into two folders
+    (two accounts, a playlist subfolder) never shares a held file."""
+    # The id before the ISRC: an extension can write an ISRC it found back
+    # onto the metadata (see _download_one_pass_async), the id stays put.
+    ident = (
+        getattr(metadata, "id", "")
+        or getattr(metadata, "isrc", "")
+        or f"{getattr(metadata, 'title', '')}|{getattr(metadata, 'artists', '')}"
+    )
+    return f"{os.path.abspath(output_dir)}::{ident}"
+
+
+def _discard_held(key: str | None) -> None:
+    if not key:
+        return
+    with _HELD_LOCK:
+        held = _HELD.pop(key, None)
+    if held is not None:
+        with contextlib.suppress(OSError):
+            Path(held.held_path).unlink()
+
+
+def _hold_below_tier_file(
+    key: str, result: DownloadResult, provider: Any, tier: str
+) -> bool:
+    """Sets the file aside for a later pass; False when it was not kept (a
+    better one is already held, or it could not be moved)."""
+    path = Path(str(result.file_path))
+    held_path = path.with_name(f"{_HELD_PREFIX}{uuid.uuid4().hex}{path.suffix}")
+    with _HELD_LOCK:
+        current = _HELD.get(key)
+        if current is not None and _TIER_RANK[current.tier] >= _TIER_RANK[tier]:
+            return False
+        try:
+            os.replace(path, held_path)
+        except OSError:
+            return False
+        _HELD[key] = _HeldFile(
+            held_path=str(held_path),
+            original_path=str(path),
+            provider=str(getattr(provider, "name", result.provider or "")),
+            tier=tier,
+            fmt=result.format,
+            handles_metadata_injection=bool(
+                getattr(provider, "handles_metadata_injection", False)
+            ),
+        )
+    if current is not None:
+        with contextlib.suppress(OSError):
+            Path(current.held_path).unlink()
+    return True
+
+
+def _take_held(key: str, opts: DownloadOptions) -> _HeldFile | None:
+    """The held file, when this pass accepts its tier: any tier in the last,
+    permissive pass, otherwise one at least as good as the pass asks for."""
+    with _HELD_LOCK:
+        held = _HELD.get(key)
+        if held is None:
+            return None
+        if not Path(held.held_path).is_file():
+            _HELD.pop(key, None)
+            return None
+        if not opts.allow_fallback:
+            required = _required_tier(opts.quality)
+            if required is not None and _TIER_RANK[held.tier] < _TIER_RANK[required]:
+                return None
+        return _HELD.pop(key)
+
+
+class _HeldFileProvider:
+    """Hands back a held file as if its service had just downloaded it, so it
+    goes through the same checks, tagging and transcode as any download."""
+
+    def __init__(self, held: _HeldFile) -> None:
+        self._held = held
+        self.name = held.provider
+        self.handles_metadata_injection = held.handles_metadata_injection
+
+    def select_quality(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ARG002
+        return None
+
+    def set_progress_callback(self, callback: Any) -> None:  # noqa: ARG002
+        return None
+
+    async def download_track_async(
+        self,
+        metadata: Any,
+        output_dir: str,  # noqa: ARG002
+        **kwargs: Any,  # noqa: ARG002
+    ) -> DownloadResult:
+        held = self._held
+        try:
+            await asyncio.to_thread(os.replace, held.held_path, held.original_path)
+        except OSError as exc:
+            return DownloadResult.fail(
+                held.provider, f"Held file is gone: {exc}", ErrorKind.FILE_IO
+            )
+        logger.info(
+            "[%s] Using the file already downloaded in the stricter pass: %s — %s",
+            held.provider,
+            getattr(metadata, "artists", ""),
+            getattr(metadata, "title", ""),
+        )
+        return DownloadResult.ok(
+            held.provider, held.original_path, cast(Any, held.fmt or "flac")
+        )
+
+
 async def _reject_quality_downgrade_async(
     result: DownloadResult,
     opts: DownloadOptions,
     provider: Any,
+    hold_key: str | None = None,
 ) -> DownloadResult:
     """`result` unchanged, or a failure when quality fallback is off and the
     provider quietly served less than the requested quality.
@@ -1412,19 +1659,45 @@ async def _reject_quality_downgrade_async(
         return result
 
     wanted = normalize_quality(opts.quality)
-    logger.warning(
-        "[%s] Quality below requested (%s, wanted %s) and fallback is off",
+    reason = _strict_reason(opts)
+    log = logger.info if opts.quality_tier_pass else logger.warning
+    log(
+        "[%s] Quality below requested (%s, wanted %s): %s",
         provider.name,
         delivered[1],
         wanted,
+        reason,
     )
-    with contextlib.suppress(OSError):
-        Path(result.file_path).unlink()
+    # In a tier pass the file is what a later, lower pass would download
+    # again: kept for it (see _HeldFile). With fallback really off it is
+    # not wanted at all.
+    kept = (
+        bool(getattr(opts, "quality_tier_pass", False))
+        and hold_key is not None
+        and _hold_below_tier_file(hold_key, result, provider, delivered[0])
+    )
+    if not kept:
+        with contextlib.suppress(OSError):
+            Path(result.file_path).unlink()
     return DownloadResult.fail(
         provider.name,
-        f"Quality below requested: got {delivered[1]}, wanted {wanted} "
-        "(quality fallback is off)",
+        f"Quality below requested: got {delivered[1]}, wanted {wanted} ({reason})",
     )
+
+
+def _strict_reason(opts: Any) -> str:
+    """Why a strict pass discards a lower-quality file, in the user's terms."""
+    if getattr(opts, "quality_tier_pass", False):
+        return "trying the other services at this quality before a lower one"
+    return "quality fallback is off"
+
+
+def _is_tier_miss(opts: Any, error: str | None) -> bool:
+    """A strict tier pass where the provider simply lacks that tier: an
+    expected step of quality fallback, not a provider failure."""
+    return bool(getattr(opts, "quality_tier_pass", False)) and str(
+        error or ""
+    ).startswith("Quality below requested")
 
 
 async def _record_provider_outcome(
@@ -1469,9 +1742,84 @@ def _definitive_failure(error: str | None) -> bool:
     """Whether a provider's failure is an answer ("not there") rather than
     a hiccup. A 503 or a timeout is never definitive."""
     text = str(error or "")
+    # A refused file (see _refuse_recording): the same request returns the
+    # same one. Asked first, since the reason may quote any title or length.
+    if text.startswith("Wrong recording:"):
+        return True
     if re.search(r"\b(5\d\d|429)\b|timed? ?out|timeout|connection", text, re.I):
         return False
     return bool(_DEFINITIVE_FAILURE.search(text))
+
+
+# ── "Not there", remembered from one quality tier to the next ──────────────
+# Quality fallback asks every service for Hi-Res, then every service again
+# for Lossless. A service that answered "the track is not there" in the
+# Hi-Res pass was asked again in the Lossless one, with its whole chain of
+# extensions: the log of a song only Apple Music carries showed Qobuz
+# repeating 18 s of searches for the same "Track not available". The
+# answer is kept per track and skipped by a later pass at a *lower* tier
+# only, so a fresh attempt (which starts at the top tier again) still asks
+# everyone, and "Quality below requested" is never kept: that one is the
+# reason the next tier is tried at all.
+
+#: How long an answer is trusted: well past one tier walk.
+_NOT_THERE_TTL_S = 15 * 60
+#: key -> provider name -> (tier rank it was asked at, monotonic time, answer)
+_NOT_THERE: dict[str, dict[str, tuple[int, float, ProviderFailure]]] = {}
+_NOT_THERE_LOCK = threading.Lock()
+
+
+def _pass_rank(opts: DownloadOptions) -> int | None:
+    tier = _required_tier(opts.quality)
+    return _TIER_RANK.get(tier) if tier else None
+
+
+def _carried_not_there(key: str, opts: DownloadOptions) -> dict[str, ProviderFailure]:
+    """{provider name: its answer} for the providers this pass can skip."""
+    rank = _pass_rank(opts)
+    if rank is None:
+        return {}
+    now = time.monotonic()
+    with _NOT_THERE_LOCK:
+        known = _NOT_THERE.get(key) or {}
+        return {
+            name: answer
+            for name, (asked_rank, at, answer) in known.items()
+            if asked_rank > rank and now - at < _NOT_THERE_TTL_S
+        }
+
+
+def _remember_answers(
+    key: str, opts: DownloadOptions, answers: dict[str, ProviderFailure]
+) -> None:
+    """Keeps the "not there" answers of a pass, and forgets an older one
+    for a provider that answered anything else this time."""
+    rank = _pass_rank(opts)
+    if rank is None:
+        return
+    now = time.monotonic()
+    with _NOT_THERE_LOCK:
+        known = _NOT_THERE.setdefault(key, {})
+        for name, answer in answers.items():
+            error = answer.reason
+            if _definitive_failure(error) and not str(error).startswith(
+                "Quality below requested"
+            ):
+                known[name] = (rank, now, answer)
+            else:
+                known.pop(name, None)
+        stale = [
+            k
+            for k, v in _NOT_THERE.items()
+            if all(now - at >= _NOT_THERE_TTL_S for _, at, _ in v.values())
+        ]
+        for k in stale:
+            _NOT_THERE.pop(k, None)
+
+
+def _forget_answers(key: str) -> None:
+    with _NOT_THERE_LOCK:
+        _NOT_THERE.pop(key, None)
 
 
 async def _download_one_pass_async(
@@ -1482,14 +1830,166 @@ async def _download_one_pass_async(
     position: int = 1,
     is_album: bool = False,
 ) -> DownloadResult:
+    """One pass, with the file an earlier tier pass set aside (_HeldFile).
+
+    Taken here, so it is accounted for however the pass ends: a held file
+    the pass did not get to use (its service left out by the circuit, the
+    run stopped) goes back for the next pass, and a track that ends up
+    downloaded leaves nothing held behind.
+    """
+    key = _hold_key(metadata, output_dir)
+    carried = _carried_not_there(key, opts)
+    if carried:
+        asked = [p for p in providers if getattr(p, "name", "") not in carried]
+        skipped = len(providers) - len(asked)
+        if skipped:
+            logger.info(
+                "[quality] %s — %s: not asking %d service(s) that already said "
+                "the track is not there",
+                metadata.artists,
+                metadata.title,
+                skipped,
+            )
+        providers = asked
+    held = _take_held(key, opts)
+    if not providers and held is None:
+        return DownloadResult.fail(
+            "none",
+            "; ".join(f"{name}: {a.reason}" for name, a in carried.items())
+            or "No provider left to ask",
+            common_error_kind(carried.values()),
+            carried.values(),
+        )
+    result: DownloadResult | None = None
+    answers: dict[str, ProviderFailure] = {}
+    try:
+        result = await _download_one_pass_inner_async(
+            metadata,
+            output_dir,
+            providers,
+            opts,
+            position,
+            is_album,
+            hold_key=key,
+            held=held,
+            answers=answers,
+        )
+        if result.success:
+            _forget_answers(key)
+        else:
+            _remember_answers(key, opts, answers)
+            if carried:
+                earlier = [
+                    a for a in carried.values() if a not in result.provider_failures
+                ]
+                result.provider_failures[:0] = earlier
+                result.error_kind = (
+                    common_error_kind(result.provider_failures)
+                    if result.provider_failures
+                    else result.error_kind
+                )
+        return result
+    finally:
+        if held is not None and Path(held.held_path).is_file():
+            with _HELD_LOCK:
+                current = _HELD.get(key)
+                if current is None:
+                    _HELD[key] = held
+            if current is not None:
+                with contextlib.suppress(OSError):
+                    Path(held.held_path).unlink()
+        if result is not None and result.success:
+            _discard_held(key)
+
+
+#: How often a track waiting on open circuits checks for a stop or a probe.
+_CIRCUIT_POLL_S = 5.0
+
+
+def _working_next_service(opts: DownloadOptions) -> str | None:
+    """The first service DownloadService asks after this run whose circuit
+    is closed, or None when there is none to hand the track to."""
+    from ..core import provider_circuit
+
+    for name in getattr(opts, "next_services", None) or []:
+        if provider_circuit.is_closed(name):
+            return name
+    return None
+
+
+async def _wait_for_a_working_provider_async(
+    providers: list[BaseProvider], opts: DownloadOptions, position: int
+) -> tuple[list, str | None]:
+    """The providers to try now, after waiting out open circuits if need be.
+
+    `(providers, None)` to go ahead; `([], reason)` when the track should
+    fail without asking anyone: every provider was given up on, the run was
+    stopped while it waited, or a service DownloadService asks after this
+    run is working (opts.next_services), which is then the one to ask.
+    """
+    from ..core import provider_circuit
+
+    announced = False
+    while True:
+        usable, wait_s, given_up = provider_circuit.select(providers)
+        if usable or not providers:
+            return usable, None
+        if not wait_s:
+            return [], (
+                f"{', '.join(given_up)} not answering (failed again after "
+                "every pause): skipped, try this track again later"
+            )
+        for event in (opts.stop_event, opts.finish_event):
+            if event is not None and event.is_set():
+                return [], "Stopped while waiting for a failing service"
+        handed_to = _working_next_service(opts)
+        if handed_to is not None:
+            names = ", ".join(p.name for p in providers)
+            logger.info(
+                "[circuit] [#%d] %s failing: left to the next service (%s)",
+                position,
+                names,
+                handed_to,
+            )
+            return [], f"{names} failing: left to {handed_to}"
+        if not announced:
+            announced = True
+            names = ", ".join(p.name for p in providers)
+            logger.info(
+                "[circuit] [#%d] every service is failing (%s): waiting %d s",
+                position,
+                names,
+                round(wait_s),
+            )
+            safe_tqdm_write(
+                f"  ⏸  [#{position}] {names} failing: waiting {round(wait_s)}s…"
+            )
+        await asyncio.sleep(min(wait_s, _CIRCUIT_POLL_S))
+
+
+async def _download_one_pass_inner_async(
+    metadata: TrackMetadata,
+    output_dir: str,
+    providers: list[BaseProvider],
+    opts: DownloadOptions,
+    position: int = 1,
+    is_album: bool = False,
+    *,
+    hold_key: str | None = None,
+    held: _HeldFile | None = None,
+    answers: dict[str, ProviderFailure] | None = None,
+) -> DownloadResult:
     """One full pass over the providers for a single track.
+
+    ``answers`` (when given) is filled with each provider's last error, for
+    the "not there" memory between tier passes (_remember_answers).
 
     Attempts the download across all providers in order, with per-track
     retry if track_max_retries > 0. Called twice for the same track only by
     download_one_async(), when a Hi-Res file turns out to be upsampled and
     is fetched again at LOSSLESS.
     """
-    from ..core import provider_cooldown
+    from ..core import provider_circuit, provider_cooldown
 
     stop_event = asyncio.Event()
     DownloadManager()
@@ -1509,9 +2009,25 @@ async def _download_one_pass_async(
             return DownloadResult.fail(
                 "none",
                 f"No enabled provider offers {_TIER_LABELS[requested_tier]} "
-                "(quality fallback is off)",
+                f"({_strict_reason(opts)})",
             )
+    # A file an earlier, stricter tier pass set aside goes first when this
+    # pass accepts it: no service is asked for the same song again.
+    if held is not None:
+        providers = [cast(Any, _HeldFileProvider(held)), *providers]
     errors: dict[str, str] = {}
+    #: Each provider's last answer, kept across retries for the report.
+    failures: dict[str, ProviderFailure] = {}
+
+    def add_unasked(reason: str) -> list[ProviderFailure]:
+        # A provider left out (paused, failing) may well have the track.
+        for p in providers:
+            if p.name not in failures:
+                failures[p.name] = provider_failure(
+                    p.name, reason, ErrorKind.UNAVAILABLE.name
+                )
+        return list(failures.values())
+
     #: Providers that answered "not there" (see _definitive_failure).
     settled: set[str] = set()
     started_at = time.monotonic()
@@ -1574,9 +2090,23 @@ async def _download_one_pass_async(
             return DownloadResult.fail(
                 "none",
                 f"Download timed out after {opts.timeout_s}s",
+                ErrorKind.NETWORK_ERROR,
+                failures.values(),
             )
 
-        usable = provider_cooldown.usable_providers(providers)
+        # Paused (said when it works again) or failing over and over (see
+        # core/provider_circuit.py): left out of the rotation for a while.
+        # When that is every provider, the track waits for one to come back
+        # instead of asking it anyway, or fails at once once it is given up.
+        usable, circuit_error = await _wait_for_a_working_provider_async(
+            provider_cooldown.usable_providers(providers), opts, position
+        )
+        if circuit_error is not None:
+            safe_tqdm_write(f"  ✗  [#{position}] {circuit_error}")
+            asked = add_unasked(f"Not asked: {circuit_error}")
+            return DownloadResult.fail(
+                "none", circuit_error, common_error_kind(asked), asked
+            )
         if attempt > 0:
             # A provider that answered "not there" is not asked again: the
             # log of a track no service carries showed every provider asked
@@ -1716,6 +2246,7 @@ async def _download_one_pass_async(
                         result = DownloadResult.fail(
                             provider.name,
                             "Dolby Atmos is unavailable (HTTP 502 Bad Gateway)",
+                            ErrorKind.UNAVAILABLE,
                         )
                     else:
                         attempted_qualities = {
@@ -1795,6 +2326,7 @@ async def _download_one_pass_async(
                                 result = DownloadResult.fail(
                                     provider.name,
                                     f"Provider timed out after {opts.timeout_s}s",
+                                    ErrorKind.NETWORK_ERROR,
                                 )
                             except Exception as exc:
                                 pause_after_429(exc, provider.name)
@@ -1807,6 +2339,7 @@ async def _download_one_pass_async(
                                 result = DownloadResult.fail(
                                     provider.name,
                                     str(exc) or type(exc).__name__,
+                                    error_kind_of(exc),
                                 )
                             if result.success:
                                 break
@@ -1841,6 +2374,7 @@ async def _download_one_pass_async(
                 result = DownloadResult.fail(
                     provider.name,
                     f"Provider timed out after {opts.timeout_s}s",
+                    ErrorKind.NETWORK_ERROR,
                 )
             except Exception as exc:
                 # A well-behaved provider never raises — it returns
@@ -1857,7 +2391,7 @@ async def _download_one_pass_async(
                 )
                 pause_after_429(exc, provider.name)
                 result = DownloadResult.fail(
-                    provider.name, str(exc) or type(exc).__name__
+                    provider.name, str(exc) or type(exc).__name__, error_kind_of(exc)
                 )
 
             if not result.success:
@@ -1876,9 +2410,23 @@ async def _download_one_pass_async(
                     result,
                     opts,
                     provider,
+                    hold_key=hold_key,
                 )
                 if not result.success:
                     _restore_metadata(metadata, requested)
+
+            # The provider's time, without our own analysis of its file.
+            provider_elapsed = time.monotonic() - provider_started_at
+
+            # After the quality check, so a file refused there is not analysed.
+            if result.success and not result.skipped:
+                result = await _reject_clean_edit_async(
+                    metadata,
+                    requested,
+                    result,
+                    provider.name,
+                    opts,
+                )
 
             if result.success and not result.skipped:
                 await _inject_provider_metadata_async(
@@ -1899,8 +2447,9 @@ async def _download_one_pass_async(
                 await _record_provider_outcome(
                     provider.name,
                     True,
-                    time.monotonic() - provider_started_at,
+                    provider_elapsed,
                 )
+                provider_circuit.record_success(provider.name)
 
             if result.success:
                 if result.skipped:
@@ -1917,6 +2466,7 @@ async def _download_one_pass_async(
                     # would make a re-run of an already-complete album look
                     # like the provider had got dramatically faster.
                     await _record_provider_outcome(provider.name, True, 0.0)
+                    provider_circuit.record_success(provider.name)
                     return result
                 if opts.output_path and result.file_path:
                     _, ext = os.path.splitext(result.file_path)
@@ -1950,25 +2500,76 @@ async def _download_one_pass_async(
             _restore_identity(metadata, requested)
 
             errors[provider.name] = result.error or "unknown error"
+            failures[provider.name] = provider_failure(
+                provider.name,
+                errors[provider.name],
+                result.error_kind,
+                not _definitive_failure(result.error),
+            )
+            if answers is not None:
+                answers[provider.name] = failures[provider.name]
             if _definitive_failure(result.error):
                 settled.add(provider.name)
-            await _record_provider_outcome(
-                provider.name,
-                False,
-                time.monotonic() - provider_started_at,
-                errors[provider.name],
-            )
+                # "Not there" is an answer: the provider itself works.
+                provider_circuit.record_success(provider.name)
+            elif not _is_tier_miss(opts, result.error):
+                provider_circuit.record_failure(provider.name, errors[provider.name])
+            if not _is_tier_miss(opts, result.error):
+                await _record_provider_outcome(
+                    provider.name,
+                    False,
+                    provider_elapsed,
+                    errors[provider.name],
+                )
             safe_tqdm_write(
                 f"  ✗  [#{position}] {provider.name}  ·  {result.error}",
                 file=sys.stderr,
             )
             logger.debug("[%s] ✗ %s", provider.name, result.error)
 
+    return _all_failed(
+        errors, attempts_made, add_unasked("Not asked: failing or paused")
+    )
+
+
+def _provider_label(name: str) -> str:
+    """A provider's name as a person reads it: the extension without "ext:"."""
+    return name.removeprefix("ext:")
+
+
+def _all_failed(
+    errors: dict[str, str],
+    attempts_made: int,
+    failures: Sequence[ProviderFailure] = (),
+) -> DownloadResult:
+    """The failure of a track no provider delivered.
+
+    "On any service" is only true when more than one was asked: with Auto
+    Fallback off, a preferred provider alone, or every other one paused, the
+    one provider that was really asked is named (Mornye mobile 5.5.0).
+    """
+    logger.info("[downloader] providers tried: %d", len(errors))
+    kind = common_error_kind(failures)
+    if len(errors) == 1:
+        ((name, error),) = errors.items()
+        # A refused recording was found and downloaded: not "not found".
+        if _definitive_failure(error) and not error.startswith("Wrong recording:"):
+            return DownloadResult.fail(
+                name, f"Not found on {_provider_label(name)}: {error}", kind, failures
+            )
+        return DownloadResult.fail(
+            name,
+            f"Download failed on {_provider_label(name)}: {error}",
+            kind,
+            failures,
+        )
     attempts_str = f"{attempts_made} attempt(s)"
     summary = "; ".join(f"{k}: {v}" for k, v in errors.items())
     return DownloadResult.fail(
         "none",
         f"All providers failed after {attempts_str} — {summary}",
+        kind,
+        failures,
     )
 
 
@@ -2161,6 +2762,47 @@ def _honour_source_extension(
     return providers, opts
 
 
+def _low_space_reason(
+    metadata: TrackMetadata,
+    output_dir: str,
+    providers: list[BaseProvider],
+    opts: DownloadOptions,
+    position: int,
+) -> str | None:
+    """Why this track must not be downloaded for lack of space, or None.
+
+    None too when its file seems to be there already, so that the providers
+    can report it as skipped, and when a tier pass left a file to reuse.
+    """
+    folder = os.path.dirname(opts.output_path) if opts.output_path else output_dir
+    reason = low_space_message(folder or ".")
+    if reason is None or _hold_key(metadata, output_dir) in _HELD:
+        return None
+
+    any_id = "mornyeanyid"
+    for provider in providers:
+        if opts.output_path:
+            target = Path(opts.output_path)
+        else:
+            platform = provider.name.lower().removeprefix("ext:")
+            target = Path(output_dir) / build_filename(
+                metadata,
+                fmt=opts.filename_format,
+                position=position,
+                include_track_number=opts.use_track_numbers,
+                use_album_track_number=opts.use_album_track_numbers,
+                first_artist_only=opts.first_artist_only,
+                platform=platform.removesuffix("-web").removesuffix("-py"),
+                native_id=any_id,
+            )
+        # The provider's own id is not known yet: any one matches.
+        stem = glob.escape(target.stem).replace(any_id, "*")
+        for suffix in _PROVIDER_AUDIO_SUFFIXES:
+            if any(p.stat().st_size for p in target.parent.glob(stem + suffix)):
+                return None
+    return reason
+
+
 async def download_one_async(
     metadata: TrackMetadata,
     output_dir: str,
@@ -2179,6 +2821,14 @@ async def download_one_async(
     the file the user actually ends up with.
     """
     providers, opts = _honour_source_extension(metadata, providers, opts)
+
+    low_space = await asyncio.to_thread(
+        _low_space_reason, metadata, output_dir, providers, opts, position
+    )
+    if low_space:
+        safe_tqdm_write(f"  ✗  [#{position}] {low_space}")
+        logger.warning("[downloader] %s", low_space)
+        return DownloadResult.fail("none", low_space, ErrorKind.FILE_IO)
 
     # Taken before any provider runs, so the replacement pass can be given
     # the request rather than the rejected download's version of it.
@@ -2341,6 +2991,8 @@ class LegacyDownloadWorker:
         self._results: dict[str, DownloadResult] = {}
         self._providers: list[BaseProvider] = self._build_providers()
         self._base_out: str | None = None
+        #: Ids of the tracks dropped by the user: not run, not failed.
+        self.dropped: list[str] = []
 
     @property
     def completed_paths(self) -> dict[str, str]:
@@ -2476,7 +3128,9 @@ class LegacyDownloadWorker:
                 logger.exception(
                     "[worker] Unexpected exception downloading '%s'", track.title
                 )
-                return DownloadResult.fail("none", f"Unexpected error: {exc}")
+                return DownloadResult.fail(
+                    "none", f"Unexpected error: {exc}", error_kind_of(exc)
+                )
 
         async def output_directory(track: TrackMetadata) -> str:
             return await self._track_output_dir_async(base_out, track)
@@ -2532,12 +3186,17 @@ class LegacyDownloadWorker:
         report = await worker.run(self._opts)
         self._completed.update(report.completed)
         self._results.update(report.results)
+        self.dropped = report.dropped
+        for track_id in self.dropped:
+            # Off the live list of what is waiting.
+            await manager.skip_download(track_id)
+            ProgressManager.increment_master()
         await BatchFinalizer(
             self._opts,
             self._completed,
             self._failed,
             self._skipped,
-            total,
+            total - len(self.dropped),
         ).finalize(base_out)
         self._print_summary(time.perf_counter() - start)
         return self._failed
@@ -2558,10 +3217,6 @@ class LegacyDownloadWorker:
                 self._is_playlist
                 and self._collection_name
                 and getattr(self._opts, "create_playlist_subfolders", True)
-            ) or (
-                self._is_album
-                and self._collection_name
-                and not self._opts.use_album_subfolders
             ):
                 out = os.path.join(out, safe_dir_name(self._collection_name))
 
@@ -2590,10 +3245,11 @@ class LegacyDownloadWorker:
         return await asyncio.to_thread(_do_track_dir)
 
     def _print_summary(self, elapsed: float) -> None:
-        succeeded = len(self._tracks) - len(self._failed) - len(self._skipped)
+        total = len(self._tracks) - len(self.dropped)
+        succeeded = total - len(self._failed) - len(self._skipped)
         skipped_count = len(self._skipped)
         display = [(t, a, e) for _, t, a, e in self._failed]
-        print_summary(len(self._tracks), succeeded, skipped_count, display, elapsed)
+        print_summary(total, succeeded, skipped_count, display, elapsed)
 
 
 # Public compatibility name. Batch orchestration lives in the application
@@ -2642,6 +3298,7 @@ async def _match_in_libraries_async(
                 track,
                 track_stem(track, opts, position),
                 opts.transcode_to,
+                same_album=opts.is_album,
             )
             if existing is not None:
                 matches[track.id] = existing
@@ -2669,6 +3326,8 @@ class MornyeDownloader:
         # and playlist operations that inject their own metadata source.
         self._client: SpotifyMetadataClient | None = None
         self._last_results: dict[str, DownloadResult] = {}
+        #: How many tracks the runs so far left out as dropped by the user.
+        self._dropped = 0
 
     def _metadata_client(self) -> SpotifyMetadataClient:
         if self._client is None:
@@ -2707,6 +3366,8 @@ class MornyeDownloader:
     #: the same host is how a run earns a 429 before it has downloaded
     #: anything.
     TRACK_RESOLVE_CONCURRENCY = 8
+    #: Links resolved and downloaded per chunk in run_tracks_async (#302).
+    TRACK_RUN_CHUNK = 100
 
     async def run_tracks_async(
         self,
@@ -2739,16 +3400,6 @@ class MornyeDownloader:
         numbered as one batch they count 1..N in the order selected, which is
         what downloading the same tracks as a collection already did.
         """
-        tracks = await self._resolve_track_list_async(urls, prefetched)
-        if not tracks:
-            logger.warning(
-                "[downloader] No track could be resolved from %d link(s)",
-                len(urls),
-            )
-            return
-
-        pending = await self._resolve_isrc_bulk_async(tracks)
-        existing_paths = await self._library_matches_async(pending)
         # The full current listing rewrites the M3U only inside a library:
         # without library_dir (playlist subfolders off) the tracks already
         # downloaded are never looked up, and the rewrite would leave the
@@ -2756,19 +3407,60 @@ class MornyeDownloader:
         current_playlist = (
             self._opts.m3u_playlist_tracks if self._opts.library_dir else None
         )
-        playlist_existing_paths = (
-            await self._library_matches_async(current_playlist)
-            if current_playlist is not None
-            else None
-        )
         playlist_file = (
             "rewrite"
             if current_playlist is not None
             else "append" if self._opts.library_dir else None
         )
+
+        # Large selections go in chunks (issue #302). Every link used to be
+        # resolved — composer, ISRC, release date, library match — before the
+        # first download began: for 2,389 queued tracks that was 5–10 minutes
+        # with nothing downloading and nothing said. Each chunk now starts
+        # downloading as soon as its own tracks are resolved. Positions keep
+        # counting across chunks, so use_track_numbers still numbers 1..N.
+        chunk = max(1, int(self.TRACK_RUN_CHUNK))
+        results: dict[str, DownloadResult] = {}
+        failed: list[TrackMetadata] = []
+        resolved_any = False
+        position = 0
+        seen_ids: set[str] = set()
+        if self._opts.leave_out is not None:
+            known = prefetched or {}
+            asked, urls = urls, []
+            for url in asked:
+                track = known.get(url)
+                if self._opts.leave_out(track.id if track else "", url):
+                    self._dropped += 1
+                else:
+                    urls.append(url)
+            if not urls:
+                return
         try:
-            while True:
-                failed = await self._run_worker_async(
+            for start in range(0, len(urls), chunk):
+                tracks = [
+                    t
+                    for t in await self._resolve_track_list_async(
+                        urls[start : start + chunk], prefetched
+                    )
+                    if t.id not in seen_ids
+                ]
+                seen_ids.update(t.id for t in tracks)
+                if not tracks:
+                    continue
+                resolved_any = True
+                pending = await self._resolve_isrc_bulk_async(tracks)
+                existing_paths = await self._library_matches_async(pending)
+                # Read again per chunk: the previous chunk's downloads are
+                # in the library now, and the rewritten M3U must list them.
+                playlist_existing_paths = (
+                    await self._library_matches_async(current_playlist)
+                    if current_playlist is not None
+                    else None
+                )
+                positions = list(range(position + 1, position + len(pending) + 1))
+                position += len(pending)
+                failed += await self._run_worker_async(
                     pending,
                     "",
                     {},
@@ -2778,11 +3470,35 @@ class MornyeDownloader:
                     playlist_file=playlist_file,
                     playlist_tracks=current_playlist,
                     playlist_existing_paths=playlist_existing_paths,
+                    positions=positions,
                 )
-                if not loop_minutes or loop_minutes <= 0 or not failed:
-                    break
+                results.update(self._last_results)
+                self._last_results = dict(results)
+            if not resolved_any:
+                logger.warning(
+                    "[downloader] No track could be resolved from %d link(s)",
+                    len(urls),
+                )
+                return
+            while loop_minutes and loop_minutes > 0 and failed:
                 await asyncio.sleep(loop_minutes * 60)
-                pending = failed
+                failed = await self._run_worker_async(
+                    failed,
+                    "",
+                    {},
+                    False,
+                    False,
+                    existing_paths=await self._library_matches_async(failed),
+                    playlist_file=playlist_file,
+                    playlist_tracks=current_playlist,
+                    playlist_existing_paths=(
+                        await self._library_matches_async(current_playlist)
+                        if current_playlist is not None
+                        else None
+                    ),
+                )
+                results.update(self._last_results)
+                self._last_results = dict(results)
         finally:
             await _close_shared_browser_sessions()
 
@@ -2834,7 +3550,12 @@ class MornyeDownloader:
                 try:
                     _name, tracks, _info = await self._resolve_metadata_async(url)
                 except MornyeError as exc:
-                    logger.error("[downloader] %s: %s", url, exc)
+                    # A song the catalogue no longer has is one song skipped,
+                    # not a failed batch: a warning, the rest carry on.
+                    log = (
+                        logger.warning if exc.kind in NOT_FOUND_KINDS else logger.error
+                    )
+                    log("[downloader] %s: %s", url, exc)
                     return []
                 if not tracks:
                     logger.warning("[downloader] No track found at %s", url)
@@ -3235,6 +3956,8 @@ class MornyeDownloader:
                 track_count=len(tracks),
                 url_type=url_type,
                 artist=artist,
+                # The account the batch runs for, "" outside multi-user.
+                owner=batch_owner() or "",
             )
         except Exception as exc:
             logger.debug("[downloader] Failed operation: %s", exc)
@@ -3282,12 +4005,6 @@ class MornyeDownloader:
         is_soundcloud = url_host_matches(url, "soundcloud.com")
         is_youtube = url_host_matches(url, "youtube.com", "youtu.be")
         is_pandora = url_host_matches(url, "pandora.com", "pandora.app.link")
-
-        if url_host_has_label(url, "amazon"):
-            raise MornyeError(
-                ErrorKind.INVALID_URL,
-                "Amazon links cannot be inserted.",
-            )
 
         from ..core.extension_metadata import (
             ExtensionMetadataClient,
@@ -3748,6 +4465,7 @@ class MornyeDownloader:
         playlist_file: str | None = None,
         playlist_tracks: list[TrackMetadata] | None = None,
         playlist_existing_paths: dict[str, Path] | None = None,
+        positions: list[int] | None = None,
     ) -> list[TrackMetadata]:
         """Runs one worker over `tracks`.
 
@@ -3765,10 +4483,18 @@ class MornyeDownloader:
             is_album=is_album,
             is_playlist=is_playlist,
             existing_paths=existing_paths,
+            positions=positions,
         )
 
         failed_tuples = await worker.run_async()
         self._last_results = worker.results
+        dropped = getattr(worker, "dropped", [])
+        self._dropped += len(dropped)
+        # A dropped song already on disk stays in the playlist file.
+        ids = set(dropped)
+        on_disk = {i: p for i, p in (existing_paths or {}).items() if i in ids}
+        if on_disk:
+            playlist_existing_paths = {**on_disk, **(playlist_existing_paths or {})}
         if playlist_file is not None:
             await self._write_run_playlist_file_async(
                 effective,
@@ -3807,6 +4533,13 @@ class MornyeDownloader:
         from .download_worker import _inside, bring_into_library
 
         completed: dict[str, str] = {}
+        owned = opts.m3u_owned_paths
+        if owned is not None:
+            existing_paths = dict(existing_paths or {})
+            for track_id, known in owned.items():
+                on_disk = bool(known) and await asyncio.to_thread(Path(known).is_file)
+                if on_disk:
+                    existing_paths[track_id] = Path(known)
         for track_id, path in (existing_paths or {}).items():
             # A listed track found in one of the user's other music folders
             # is placed beside the playlist first, as the worker does for
@@ -3823,12 +4556,36 @@ class MornyeDownloader:
             for track in (playlist_tracks if playlist_tracks is not None else tracks)
             if completed.get(track.id)
         ]
-        if not entries and mode != "rewrite":
-            return None
         name = collection_name.strip() or Path(base_out).name
         safe_name = re.sub(r'[<>:"/\\|?*]', "_", name).strip() or "playlist"
         target = Path(base_out) / f"{safe_name}.{fmt}"
         try:
+            if owned is not None and mode == "rewrite":
+                listed = 0
+                exists = await asyncio.to_thread(target.is_file)
+                if exists:
+                    old = await asyncio.to_thread(target.read_text, encoding="utf-8")
+                    listed = sum(
+                        1
+                        for line in old.splitlines()
+                        if line.strip() and not line.startswith("#")
+                    )
+                unresolved = sum(1 for track_id in owned if track_id not in completed)
+                if unresolved or len(entries) < listed:
+                    logger.warning(
+                        "[m3u] %s is not rewritten: %d of the playlist's songs "
+                        "were not found and it lists %d, this run has %d.",
+                        target.name,
+                        unresolved,
+                        listed,
+                        len(entries),
+                    )
+                    if not exists:
+                        return None
+                    mode = "append"
+            # Every song dropped: the file there is not emptied.
+            if not entries and (mode != "rewrite" or getattr(worker, "dropped", None)):
+                return None
             if mode == "append":
                 existing = ""
                 if await asyncio.to_thread(target.is_file):

@@ -18,7 +18,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from . import db
+from . import db, player_favorites
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +134,7 @@ def list_playlists(owner: str = "") -> list[dict[str, Any]]:
     conn = db.connection()
     rows = conn.execute(
         "SELECT id, name, description, cover, created_at, updated_at, "
-        "source_url, synced_at "
+        "source_url, synced_at, smart "
         "FROM player_playlists WHERE owner = ? "
         "ORDER BY updated_at DESC, name COLLATE NOCASE",
         (owner,),
@@ -159,10 +159,23 @@ def list_playlists(owner: str = "") -> list[dict[str, Any]]:
             "updated_at": float(row["updated_at"]),
             "source_url": row["source_url"] or "",
             "synced_at": float(row["synced_at"] or 0),
+            **_smart_fields(row["smart"]),
             "tracks": tracks[row["id"]],
         }
         for row in rows
     ]
+
+
+def _smart_fields(text: str) -> dict[str, Any]:
+    """`smart`: the rule set of a smart playlist (None for an ordinary one),
+    and `smart_summary`, the rules in a line."""
+    from . import smart_playlists
+
+    spec = smart_playlists.parse_stored(text)
+    return {
+        "smart": spec,
+        "smart_summary": smart_playlists.describe(spec) if spec else "",
+    }
 
 
 def get_playlist(playlist_id: str, owner: str) -> dict[str, Any] | None:
@@ -221,6 +234,7 @@ def create_playlist(
     *,
     source_url: str = "",
     source_keys: Iterable[str] = (),
+    playlist_id: str | None = None,
 ) -> dict[str, Any]:
     """`source_url` is the provider playlist this one follows (see
     :func:`record_source_sync`), with `source_keys` the songs it listed."""
@@ -233,7 +247,9 @@ def create_playlist(
     entries = list(tracks)
     if len(entries) > MAX_TRACKS:
         raise ValueError(f"A playlist can contain at most {MAX_TRACKS} tracks.")
-    playlist_id = uuid.uuid4().hex
+    playlist_id = str(playlist_id or uuid.uuid4().hex).strip()
+    if not playlist_id or len(playlist_id) > 200:
+        raise ValueError("Playlist id must be between 1 and 200 characters.")
     now = time.time()
     with db.transaction() as conn:
         conn.execute(
@@ -402,7 +418,11 @@ def set_tracks(
     return get_playlist(playlist_id, owner)
 
 
-def link_tracks(owner: str, links: Mapping[str, Mapping[str, Any]]) -> int:
+def link_tracks(
+    owner: str,
+    links: Mapping[str, Mapping[str, Any]],
+    vanished: Iterable[str] = (),
+) -> int:
     """Point not-downloaded entries at the files that now hold them.
 
     `links` maps a ``remote:`` key to a library track (a dict with `path`
@@ -410,8 +430,12 @@ def link_tracks(owner: str, links: Mapping[str, Mapping[str, Any]]) -> int:
     in that place, under the file's own title, artist and album. When the
     file is already in that playlist, the remote entry is dropped rather
     than listing the song twice. Returns how many entries changed.
+
+    A key may also be the path of a file that is gone, when the caller has
+    confirmed it and names it in `vanished`; `owner`'s favorite moves along.
     """
-    wanted = {key: track for key, track in links.items() if is_remote(key)}
+    gone = set(vanished)
+    wanted = {k: t for k, t in links.items() if is_remote(k) or k in gone}
     if not wanted:
         return 0
     changed = 0
@@ -449,8 +473,54 @@ def link_tracks(owner: str, links: Mapping[str, Mapping[str, Any]]) -> int:
             # song that was already there as a file is not listed twice.
             _replace_tracks(conn, playlist_id, updated)
             _touch(conn, playlist_id)
+        announce = player_favorites.move(
+            conn, owner, {k: str(t["path"]) for k, t in wanted.items() if k in gone}
+        )
     _changed(owner, playlist_ids)
+    announce()
     return changed
+
+
+def repoint_paths(conn, new_path: Callable[[str], str | None]) -> Callable[[], None]:
+    """Follow files that moved, in every account's playlists.
+
+    `new_path` gives where a stored path points now (None: it stays). An
+    entry keeps its place, or is dropped when the playlist already lists the
+    new path. Runs in the caller's transaction; call what it returns after
+    the commit, to tell the listeners.
+    """
+    mapping = {
+        row["path"]: new
+        for row in conn.execute(
+            "SELECT DISTINCT path FROM player_playlist_tracks"
+        ).fetchall()
+        if (new := new_path(row["path"]))
+    }
+    owners: dict[str, str] = {}  # playlist id -> owner
+    for old in mapping:
+        for row in conn.execute(
+            "SELECT p.id, p.owner FROM player_playlist_tracks t "
+            "JOIN player_playlists p ON p.id = t.playlist_id WHERE t.path = ?",
+            (old,),
+        ).fetchall():
+            owners[row["id"]] = row["owner"]
+    for playlist_id in owners:
+        tracks = _tracks_of(conn, playlist_id)
+        # Entries that stay put; one that is itself moving frees its path.
+        staying = {t["path"] for t in tracks if t["path"] not in mapping}
+        updated = [
+            {**t, "path": mapping.get(t["path"], t["path"])}
+            for t in tracks
+            if mapping.get(t["path"]) not in staying
+        ]
+        _replace_tracks(conn, playlist_id, updated)
+        _touch(conn, playlist_id)
+
+    def announce() -> None:
+        for owner in set(owners.values()):
+            _changed(owner, [i for i, o in owners.items() if o == owner])
+
+    return announce
 
 
 def playlist_source(playlist_id: str, owner: str) -> tuple[str, set[str]] | None:

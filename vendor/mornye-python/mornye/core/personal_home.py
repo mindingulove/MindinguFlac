@@ -26,6 +26,7 @@ import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from . import db, listening
@@ -36,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 #: Sections in the order Home ships. Saved layouts store the names.
 SECTIONS = (
+    "shortcuts",
     "topPicks",
     "recentlyPlayed",
     "quickPlay",
@@ -45,12 +47,14 @@ SECTIONS = (
     "unfinished",
     "recommended",
     "onRepeat",
+    "newEpisodes",
 )
 
 #: Sections that ship turned off; Edit Home turns them on.
 OFF_BY_DEFAULT = frozenset({"unfinished", "onRepeat"})
 
 SECTION_NAMES = {
+    "shortcuts": "Jump back in",
     "topPicks": "Top picks",
     "recentlyPlayed": "Recently played",
     "quickPlay": "Quick play",
@@ -60,9 +64,11 @@ SECTION_NAMES = {
     "unfinished": "Finish your collection",
     "recommended": "Recommended for you",
     "onRepeat": "On repeat",
+    "newEpisodes": "New episodes",
 }
 
 SECTION_ABOUT = {
+    "shortcuts": "Your pins and the albums you played lately, as a grid of tiles at the top",
     "topPicks": "Today's mixes and playlists from your recommendations source",
     "recentlyPlayed": "Albums you played lately",
     "quickPlay": "Songs you play most and the day's picks from your Library, one tap from playing",
@@ -72,6 +78,7 @@ SECTION_ABOUT = {
     "unfinished": "Playlist songs not downloaded, albums missing songs and failed downloads",
     "recommended": "Songs outside your Library, picked from what you play and add",
     "onRepeat": "Your most played songs, or Library albums while nothing is recorded",
+    "newEpisodes": "The latest episodes of the podcasts you follow (Settings > Sources)",
 }
 
 
@@ -219,6 +226,41 @@ def _save_pins(owner: str, pins: list[dict]) -> None:
     db.set_meta(_meta_key("pins", owner), db.dumps(pins))
 
 
+def repoint_paths(conn, new_path: Callable[[str], str | None]) -> None:
+    """Point every account's pin covers at files that moved. Runs in the
+    caller's transaction (core/library_reorganize.py)."""
+    for row in conn.execute(
+        "SELECT key, value FROM meta WHERE key LIKE 'home!_pins:%' ESCAPE '!'"
+    ).fetchall():
+        pins = decode_pins(db.loads(row["value"], []))
+        changed = False
+        for pin in pins:
+            if new := new_path(pin.get("cover_path", "")):
+                pin["cover_path"] = new
+                changed = True
+        if changed:
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = ?",
+                (db.dumps(pins), row["key"]),
+            )
+
+
+def follow_albums(owner: str, moves: dict[str, tuple[str, dict]]) -> None:
+    """Moves album pins to the albums' new keys, after their tags were edited.
+    `moves` maps an old key to (new key, a library row of the album)."""
+    pins = load_pins(owner)
+    changed = False
+    for pin in pins:
+        if pin["kind"] != "album" or pin["id"] not in moves:
+            continue
+        key, row = moves[pin["id"]]
+        title = (row.get("album") or "").strip() or "Unknown album"
+        pin.update(id=key, title=title, subtitle=artist_of(row))
+        changed = True
+    if changed:
+        _save_pins(owner, decode_pins(pins))
+
+
 def add_pin(owner: str, pin: dict) -> tuple[bool, list[dict]]:
     """Pins `pin` after the others. False when Home already holds the limit
     (a pin already there is True)."""
@@ -276,12 +318,13 @@ def song(row: dict) -> dict:
     }
 
 
-def library_songs() -> list[dict]:
-    """Every Player library row, with its path."""
+def library_songs(roots: list[Path] | None = None) -> list[dict]:
+    """Every Player library row, with its path; only those under `roots`
+    when given."""
     from . import player_library
 
     out = []
-    for path, _size, row in player_library.all_rows():
+    for path, _size, row in player_library.all_rows(roots):
         out.append({**row, "path": row.get("path") or path})
     return out
 
@@ -393,6 +436,15 @@ MAX_DECADE_MIXES = 2
 MAX_ARTIST_MIXES = 2
 MIN_ANCHOR_SONGS = 5
 ANCHOR_CHOICES = 4
+#: Artist radio: the artists played most that can seed a station, the songs
+#: a seed needs, the stations a shelf shows, and the similar artists asked.
+RADIO_SEEDS = 6
+RADIO_MIN_SONGS = 8
+MAX_RADIO_MIXES = 2
+RADIO_MIN_SIMILAR = 2
+RADIO_MAX_SIMILAR = 4
+RADIO_SIMILAR_MIN_SONGS = 3
+RADIO_MIN_LIKENESS = 0.3
 DEEP_CUT_ARTISTS = 10
 FRESH_DAYS = 30
 MIN_GENRE_CORE = 12
@@ -414,6 +466,7 @@ def mix_title(mix: dict) -> str:
         "discover": "Discover Mix",
         "year": f"{label} Mix",
         "deepCuts": "Deep Cuts Mix",
+        "artistRadio": f"{label} & Similar Artists",
     }.get(kind, "Mix")
 
 
@@ -760,6 +813,102 @@ class _Mixes:
         seeds = self.by_plays(own, self.rng("artist", a))
         return self.compose("artist", a, self.artist_names.get(a, a), pool, seeds)
 
+    # -- artist radio (Mornye mobile 5.5.0) --
+
+    def genre_profile(self, a: str) -> Counter:
+        return Counter(
+            g
+            for g in (listening.normalize(first_genre(s)) for s in self.artist_songs[a])
+            if g
+        )
+
+    @staticmethod
+    def likeness(one: Counter, other: Counter) -> float:
+        """The cosine of two artists' genre counts."""
+        dot = sum(one[g] * other[g] for g in one.keys() & other.keys())
+        if not dot:
+            return 0.0
+        norm = sum(v * v for v in one.values()) ** 0.5
+        norm *= sum(v * v for v in other.values()) ** 0.5
+        return dot / norm if norm else 0.0
+
+    def radio_seeds(self, avoid: set[str]) -> list[str]:
+        """The artists played most with songs enough, from a different one
+        each day; those without an artist mix of their own today first."""
+        heard = {
+            a: sum(self.plays(s) for s in songs)
+            for a, songs in self.artist_songs.items()
+        }
+        seeds = sorted(
+            (
+                a
+                for a, songs in self.artist_songs.items()
+                if a and heard[a] > 0 and len(songs) >= RADIO_MIN_SONGS
+            ),
+            key=lambda a: (-heard[a], a),
+        )[:RADIO_SEEDS]
+        if not seeds:
+            return []
+        start = self.rng("artistRadio", "rotation").randrange(len(seeds))
+        seeds = seeds[start:] + seeds[:start]
+        return [a for a in seeds if a not in avoid] + [a for a in seeds if a in avoid]
+
+    def similar_artists(self, seed: str) -> list[str]:
+        """Artists whose genres are like the seed's, not credited with it."""
+        mine = self.genre_profile(seed)
+        if not mine:
+            return []
+        scored = []
+        for a, songs in self.artist_songs.items():
+            if a == seed or len(songs) < RADIO_SIMILAR_MIN_SONGS:
+                continue
+            # A feature of the seed's is the seed again, not a neighbour.
+            if any(seed in (s.get("artist") or "").casefold() for s in songs):
+                continue
+            like = self.likeness(mine, self.genre_profile(a))
+            if like >= RADIO_MIN_LIKENESS:
+                scored.append((like, a))
+        scored.sort(key=lambda e: (-e[0], e[1]))
+        return [a for _, a in scored[:RADIO_MAX_SIMILAR]]
+
+    def artist_radio(self, seed: str) -> dict | None:
+        """A station: about half the seed's songs, drawn for the day with
+        played ones likelier, and the rest by turns from similar artists.
+        The seed opens and never plays twice in a row."""
+        similar = self.similar_artists(seed)
+        if len(similar) < RADIO_MIN_SIMILAR:
+            return None
+        rng = self.rng("artistRadio", seed)
+
+        def drawn(songs: list[dict]) -> list[dict]:
+            top = max([self.plays(s) for s in songs] + [1])
+            weight = {s["path"]: rng.random() + self.plays(s) / top for s in songs}
+            return sorted(songs, key=lambda s: -weight[s["path"]])
+
+        own = drawn(self.artist_songs[seed])
+        others = [drawn(self.artist_songs[a]) for a in similar]
+        songs: list[dict] = []
+        turn = 0
+        while len(songs) < MIX_TARGET and own:
+            songs.append(own.pop(0))
+            for _ in range(len(others)):
+                queue = others[turn % len(others)]
+                turn += 1
+                if queue:
+                    songs.append(queue.pop(0))
+                    break
+            else:
+                break
+        if len(songs) < MIX_MIN_SONGS:
+            return None
+        return {
+            "kind": "artistRadio",
+            "key": seed,
+            "label": self.artist_names.get(seed, seed),
+            "artists": [self.artist_names.get(a, a) for a in [seed, *similar[:2]]],
+            "songs": [song(s) for s in songs],
+        }
+
     def build(self) -> list[dict]:
         if len(self.songs) < MIX_MIN_LIBRARY:
             return []
@@ -799,6 +948,11 @@ class _Mixes:
             lambda a: None if any(m["key"] == a for m in made) else self.artist(a),
             3 if sparse else MAX_ARTIST_MIXES,
         )
+        stations = make(
+            self.radio_seeds({m["key"] for m in made if m["kind"] == "artist"}),
+            self.artist_radio,
+            MAX_RADIO_MIXES,
+        )
         others = [g for g in ranked if g not in tried]
         self.rng("genre", "rotation").shuffle(others)
         extra = make(others, genre, 1)
@@ -808,9 +962,11 @@ class _Mixes:
             *found,
             *decades[:1],
             *artists[:1],
+            *stations[:1],
             *genres[LEAD_GENRE_MIXES:],
             *decades[1:],
             *artists[1:],
+            *stations[1:],
             *extra,
         ][:MIX_MAX]
 
@@ -842,7 +998,11 @@ class _Mixes:
                 ordered.append(later[i])
         for m in ordered:
             m["title"] = mix_title(m)
-            m["subtitle"] = mix_subtitle(m["artists"])
+            m["subtitle"] = (
+                "Radio Station"
+                if m["kind"] == "artistRadio"
+                else mix_subtitle(m["artists"])
+            )
         return ordered
 
 
@@ -889,6 +1049,43 @@ def recently_played(
     return list(albums.values())
 
 
+#: Tiles in the shortcut grid at the top of Home.
+SHORTCUT_COUNT = 8
+
+
+def shortcuts(
+    pins: list[dict], albums: list[dict], limit: int = SHORTCUT_COUNT
+) -> list[dict]:
+    """The grid at the top of Home (as Spotifast and Spotify lay it out): the
+    pins first, then the albums played lately that are not pinned, each as
+    {kind, id, title, cover_path}."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for pin in pins:
+        key = pin_key(pin)
+        if key in seen:
+            continue
+        seen.add(key)
+        tile = {"kind": pin["kind"], "id": pin["id"], "title": pin["title"]}
+        if pin.get("cover_path"):
+            tile["cover_path"] = pin["cover_path"]
+        out.append(tile)
+    for album in albums:
+        key = pin_key({"kind": "album", "id": album["key"]})
+        if key in seen or not album.get("title"):
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "kind": "album",
+                "id": album["key"],
+                "title": album["title"],
+                "cover_path": album["cover_path"],
+            }
+        )
+    return out[:limit]
+
+
 def on_repeat(owner: str, library: list[dict], now: datetime, limit: int = 12) -> dict:
     """The most played Library songs of the last 30 days; Library albums
     (the newest first) while nothing is recorded."""
@@ -915,23 +1112,36 @@ def on_repeat(owner: str, library: list[dict], now: datetime, limit: int = 12) -
 # ── Finish your collection ──────────────────────────────────────────────────
 
 
+def _expected_songs(places: dict[int, set[int]], totals: dict[int, int]) -> int:
+    """How many songs an album has: the highest track number of each disc. A
+    single-disc album may also miss its last songs, which only the count its
+    tags give says; with several discs that count may be the disc's or the
+    album's, so it is not used."""
+    highest = sum(max(numbers) for numbers in places.values())
+    return max(highest, totals.get(1, 0)) if set(places) == {1} else highest
+
+
 def incomplete_albums(library: list[dict]) -> list[dict]:
-    """Albums whose track numbers leave gaps: fewer songs than the highest
-    track number on a disc."""
+    """Albums with fewer songs than their track numbers, or their tags' song
+    count, say they have."""
     discs: dict[str, dict[int, set[int]]] = {}
+    totals: dict[str, dict[int, int]] = {}
     cards: dict[str, dict] = {}
     for s in library:
         if not (s.get("album") or "").strip() or not s.get("track"):
             continue
         key = album_key(s)
-        discs.setdefault(key, {}).setdefault(int(s.get("disc") or 1), set()).add(
-            int(s["track"])
+        disc = int(s.get("disc") or 1)
+        discs.setdefault(key, {}).setdefault(disc, set()).add(int(s["track"]))
+        by_disc_total = totals.setdefault(key, {})
+        by_disc_total[disc] = max(
+            by_disc_total.get(disc, 0), int(s.get("track_total") or 0)
         )
         cards.setdefault(key, _album_card(s))
     out = []
     for key, by_disc in discs.items():
         present = sum(len(t) for t in by_disc.values())
-        expected = sum(max(t) for t in by_disc.values())
+        expected = _expected_songs(by_disc, totals[key])
         if present >= 2 and expected > present:
             out.append({**cards[key], "present": present, "expected": expected})
     out.sort(key=lambda a: (a["expected"] - a["present"], a["title"].lower()))
@@ -1324,12 +1534,13 @@ def home(
     session: str = "",
     fetch: FetchJson | None = None,
     recommend: bool = True,
+    roots: list[Path] | None = None,
 ) -> dict:
     """Every section Home shows, in the person's order, with the layout.
     `recommend=False` leaves out the one section that asks the network."""
     now = now or datetime.now()
     layout = load_layout(owner)
-    library = library_songs()
+    library = library_songs(roots)
     day = now.date().isoformat()
     shows = {s: layout_shows(layout, s) for s in SECTIONS}
     sections: dict[str, Any] = {}
@@ -1345,16 +1556,33 @@ def home(
         plays = play_counts(owner, now, 90)
         past = play_counts(owner, now, 275, before_days=90)
         sections["mixes"] = build_mixes(library, plays, past, now)
-    if shows["recentlyPlayed"]:
+    if shows["recentlyPlayed"] or shows["shortcuts"]:
         sections["recentlyPlayed"] = recently_played(owner, library, now)
+    if shows["shortcuts"]:
+        sections["shortcuts"] = shortcuts(load_pins(owner), sections["recentlyPlayed"])
+    if not shows["recentlyPlayed"]:
+        sections.pop("recentlyPlayed", None)
     if shows["onRepeat"]:
         sections["onRepeat"] = on_repeat(owner, library, now)
     if shows["unfinished"]:
         sections["unfinished"] = unfinished(owner, library)
     if shows["recommended"] and recommend:
         sections["recommended"] = recommended(owner, library, now, fetch=fetch)
+    # The podcasts' new episodes, only with podcasts turned on (core/spoken.py).
+    from . import spoken
+
+    spoken_state = spoken.load(owner)
+    if not spoken_state["enabled"]:
+        shows["newEpisodes"] = False
+    elif shows["newEpisodes"]:
+        sections["newEpisodes"] = spoken.new_episodes(
+            spoken_state, int(now.timestamp() * 1000)
+        )
+    view = layout_view(layout)
+    if not spoken_state["enabled"]:
+        view = [s for s in view if s["id"] != "newEpisodes"]
     return {
-        "layout": layout_view(layout),
+        "layout": view,
         "order": [s for s in layout_sections(layout) if shows[s]],
         "pins": load_pins(owner) if shows["pins"] else [],
         "sections": sections,

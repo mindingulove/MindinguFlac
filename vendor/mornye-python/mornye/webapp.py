@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -54,6 +55,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+from .api_mixins import bulk_lyrics
 from .app import MornyeAPI
 
 logger = logging.getLogger(__name__)
@@ -104,6 +106,25 @@ def _token_matches(candidate: str | None, expected: str) -> bool:
     return secrets.compare_digest(candidate, expected)
 
 
+def link_connect_owner(account: str | None, warned: set[str]) -> str | None:
+    """Choose Link's account in multi-user mode and warn once on fallback."""
+    from .core.web_users import list_users
+
+    users = list_users()
+    if account:
+        if any(user["username"] == account for user in users):
+            return account
+        if account not in warned:
+            warned.add(account)
+            logger.warning(
+                "MORNYE_LINK_ACCOUNT=%s is not an account here; "
+                "Mornye Link uses the first admin's.",
+                account,
+            )
+    admins = [user["username"] for user in users if user.get("role") == "admin"]
+    return admins[0] if admins else None
+
+
 #: Seconds a Connect device outlives its tab's last /ws socket.
 CONNECT_GRACE_S = 10.0
 
@@ -115,6 +136,22 @@ CONNECT_GRACE_S = 10.0
 # set_download_dir / browse-folder below).
 ALLOWED_METHODS: set[str] = {
     "get_version",
+    # Resume, setup, list vs library, upkeep and one-key settings saves.
+    # Scoped to the caller; patch_settings has save_settings's access.
+    "save_resume_state",
+    "get_resume_state",
+    "get_setup_state",
+    "get_library_presence",
+    "finish_setup",
+    "match_list_library",
+    "apply_csv_choices",
+    "get_upkeep_summary",
+    "start_upkeep_check",
+    "cancel_upkeep_check",
+    "get_upkeep_files",
+    "search_library_lyrics",
+    "patch_settings",
+    "get_locked_settings",
     "get_latest_version",
     "get_pypi_version",
     "get_network_shares",
@@ -152,6 +189,8 @@ ALLOWED_METHODS: set[str] = {
     # (core/extension_home_feed.py). Read-only.
     "get_home_feed_sources",
     "get_extension_home_feed",
+    # Qobuz/TIDAL quality of one listed track (core/track_quality.py).
+    "check_track_quality",
     "search_provider",
     "search_provider_async",
     "get_metadata_sources",
@@ -179,20 +218,40 @@ ALLOWED_METHODS: set[str] = {
     "fetch_metadata",
     "download_tracks",
     "stop_all_downloads",
+    "get_download_queue",
+    # The caller's own queued downloads only (api_mixins/queue_history.py).
+    # Accounts of --web-multiuser have no queue for their page's downloads, so
+    # only staged items move there.
+    "pause_downloads",
+    "resume_downloads",
+    "move_downloads_first",
+    "drop_download_tracks",
+    "get_update_info",
+    "start_update",
     "finish_current_downloads",
     "run_health_check",
     "scan_local",
     "apply_local_tags",
+    "restore_censored_lyrics",
     "get_convert_formats",
     "convert_local_files",
     "read_file_tags",
     "fetch_file_lyrics",
+    "delete_phone_song",
     "save_file_tags",
+    # save_file_tags for many songs, lyrics only (api_mixins/bulk_lyrics.py).
+    "start_find_lyrics",
+    "cancel_find_lyrics",
+    # The same fields written into many songs (api_mixins/bulk_tags.py).
+    "start_bulk_tag_edit",
+    "start_bulk_tag_undo",
+    "cancel_bulk_tag_edit",
+    "get_library_edits",
+    "undo_library_edit",
     "analyze_audio_file",
     "probe_audio_quality",
     "get_cli_command",
     "save_density",
-    "save_style",
     "get_reorganize_defaults",
     "plan_library_reorganize",
     "apply_library_reorganize",
@@ -205,6 +264,7 @@ ALLOWED_METHODS: set[str] = {
     "get_track_thumbs",
     "get_artist_photos",
     "get_player_playlists",
+    "get_file_playlists",
     "create_player_playlist",
     "update_player_playlist",
     "delete_player_playlist",
@@ -212,6 +272,16 @@ ALLOWED_METHODS: set[str] = {
     "remove_player_playlist_track",
     "reorder_player_playlist_tracks",
     "export_player_playlist",
+    "get_smart_playlist_options",
+    "preview_smart_playlist",
+    "set_player_playlist_smart",
+    "refresh_smart_playlist",
+    "export_backup",
+    "preview_backup",
+    "restore_backup",
+    "get_auto_backups",
+    "set_auto_backup",
+    "read_auto_backup",
     "fetch_player_playlist_import",
     "fetch_player_playlist_search_import",
     "preview_player_playlist_import",
@@ -220,17 +290,22 @@ ALLOWED_METHODS: set[str] = {
     "sync_player_playlist",
     "set_player_playlist_source",
     "link_player_playlist_tracks",
+    "download_player_playlist_tracks",
+    "get_player_favorites",
+    "set_player_favorite",
     "get_weekly_releases",
     "get_lyrics_ai_config",
     "save_lyrics_ai_config",
     "translate_lyrics",
     "track_share_links",
+    "album_share_links",
     # Listening record, personal Home and profile (api_mixins/personal.py),
     # all scoped to the caller.
     "record_listening",
     "clear_listening_record",
     "get_personal_home",
     "get_home_recommendations",
+    "find_missing_album_songs",
     "save_home_layout",
     "reset_home_layout",
     "pin_to_home",
@@ -238,6 +313,8 @@ ALLOWED_METHODS: set[str] = {
     "move_home_pin",
     "get_home_pin_songs",
     "get_listener_profile",
+    "get_listening_rewind",
+    "get_similar_songs",
     "save_translated_lyrics",
     "get_dedup_status",
     "scan_for_duplicates",
@@ -250,9 +327,8 @@ ALLOWED_METHODS: set[str] = {
     "get_download_services",
     "get_trusted_keys",
     # Subscriptions (see core/subscriptions.py). Read and write, but every
-    # write here only edits a list of URLs to follow — the same category of
-    # operation as add_registry, and unlike add_trusted_key it grants no new
-    # ability to whoever can reach the port.
+    # write here only edits a list of URLs to follow, and unlike
+    # add_trusted_key it grants no new ability to whoever can reach the port.
     "get_subscriptions",
     "add_subscription",
     "remove_subscription",
@@ -261,10 +337,20 @@ ALLOWED_METHODS: set[str] = {
     "reset_subscription",
     "refresh_subscription_details",
     "check_subscriptions",
+    "redownload_subscriptions",
+    "get_local_autofix",
+    "set_local_autofix",
     # Extension health (read-only, plus a counter reset), and each
     # extension's own manifest `serviceHealth` checks (read-only GETs to the
     # URLs the installed manifests declare).
     "get_extension_health",
+    # Flacora extensions (api_mixins/flacora.py); every change is
+    # admin-only in multi-user mode (FLACORA_ADMIN_METHODS).
+    "get_flacora_extensions",
+    "check_flacora_extension_updates",
+    "install_flacora_extension",
+    "remove_flacora_extension",
+    "set_flacora_option",
     "check_extension_health",
     "reset_extension_health",
     # Signed sessions (core/signed_session_status.py). The listing never
@@ -300,13 +386,63 @@ ALLOWED_METHODS: set[str] = {
     "link_begin_pairing",
     "link_end_pairing",
     "link_revoke_device",
+    "link_set_permissions",
     "link_answer_pair_request",
     "link_set_trust_network",
+    "link_set_accept_downloads",
+    "link_set_send_format",
+    "link_set_direct_source",
+    "link_check_direct_source",
+    "link_set_direct_serve",
+    "link_direct_serve_secret",
     "link_connect_computer",
+    "link_agree_computer",
     "link_computers",
     "link_find_computers",
     "link_pair_computer",
     "link_remove_computer",
+    "link_sync_status",
+    "link_set_sync",
+    "link_set_profile",
+    "link_set_synced_setting",
+    "link_send_tracks",
+    "link_save_phone_songs",
+    "link_transfer_cancel",
+    "link_transfer_retry",
+    "link_transfers_clear",
+    "link_transfer_status",
+    "link_library_jobs",
+    # The Radio tab (api_mixins/spoken.py): live radio, podcasts and
+    # audiobooks, kept per account. Feed addresses reach only the internet
+    # in multi-user mode; audiobook folders follow _is_approved_path.
+    "spoken_status",
+    "spoken_set_enabled",
+    "radio_top",
+    "radio_search",
+    "radio_countries",
+    "radio_set_country",
+    "radio_click",
+    "radio_save",
+    "radio_remove",
+    "podcast_search",
+    "podcast_follow",
+    "podcast_unfollow",
+    "podcast_show",
+    "podcast_refresh",
+    "podcast_chapters",
+    "podcast_transcript",
+    "podcast_downloads_status",
+    "podcast_set_auto_download",
+    "podcast_set_download_limits",
+    "podcast_download_now",
+    "spoken_save_progress",
+    "spoken_mark_played",
+    "audiobook_set_folders",
+    "audiobook_scan",
+    "audiobook_book",
+    "audiobook_bookmark_add",
+    "audiobook_bookmark_remove",
+    "audiobook_default_folder",
     # Mornye Connect (api_mixins/connect.py): this account's playing devices.
     # Each account has its own hub, so a page sees and steers only the
     # devices of whoever is signed in.
@@ -319,8 +455,10 @@ ALLOWED_METHODS: set[str] = {
     "connect_command",
     "connect_transfer",
     "connect_resolve",
+    "connect_song_info",
     "connect_speaker_status",
     "connect_speaker_set",
+    "connect_web_players_set",
     # Settings › Storage (api_mixins/storage.py). Clearing and compacting are
     # admin-only in multi-user mode (STORAGE_ADMIN_METHODS).
     "storage_usage",
@@ -329,6 +467,7 @@ ALLOWED_METHODS: set[str] = {
     "get_extension_settings",
     # Extensions that supply lyrics (core/extension_lyrics.py): read-only.
     "get_lyrics_extensions",
+    "get_metadata_extensions",
     "save_extension_settings",
     "reset_extension_settings",
     "run_extension_setting_action",
@@ -338,6 +477,15 @@ ALLOWED_METHODS: set[str] = {
     # Probes the self-hosted endpoint typed in (or saved) for tidal-web /
     # qobuz-web: an outbound request to a user-chosen URL, so admin-only.
     "test_custom_endpoint",
+}
+
+#: A registry decides which extensions get installed on the server, for every
+#: account: the admin's call in multi-user mode. Listing them stays open.
+REGISTRY_ADMIN_METHODS = {
+    "add_registry",
+    "remove_registry",
+    "add_registry_directory",
+    "remove_registry_directory",
 }
 
 NETWORK_DESTINATION_ADMIN_METHODS = {
@@ -351,24 +499,63 @@ LINK_ADMIN_METHODS = {
     "link_begin_pairing",
     "link_end_pairing",
     "link_revoke_device",
+    "link_set_permissions",
     "link_answer_pair_request",
     "link_set_trust_network",
+    "link_set_accept_downloads",
+    "link_set_send_format",
+    "link_set_direct_source",
+    "link_check_direct_source",
+    "link_set_direct_serve",
+    "link_direct_serve_secret",
     "link_connect_computer",
+    "link_agree_computer",
     "link_computers",
     "link_find_computers",
     "link_pair_computer",
     "link_remove_computer",
+    "link_sync_status",
+    "link_set_sync",
+    "link_set_profile",
+    "link_set_synced_setting",
+    "link_send_tracks",
+    "link_save_phone_songs",
+    "link_transfer_cancel",
+    "link_transfer_retry",
+    "link_transfers_clear",
+    "link_transfer_status",
+    "link_library_jobs",
 }
 
 #: The server speaker plays out loud where the server stands, from any file
 #: it can read (core/connect/speaker.py): turning it on is the admin's call.
 CONNECT_ADMIN_METHODS = {
     "connect_speaker_set",
+    "connect_web_players_set",
+}
+
+#: A backup carries the server's settings along with the caller's own, and
+#: restoring one rewrites them: the admin's call in multi-user mode.
+BACKUP_ADMIN_METHODS = {
+    "export_backup",
+    "preview_backup",
+    "restore_backup",
+    "get_auto_backups",
+    "set_auto_backup",
+    "read_auto_backup",
 }
 
 STORAGE_ADMIN_METHODS = {
     "storage_clear",
     "storage_compact",
+}
+
+#: Installing a Flacora extension puts a program on the server that Mornye
+#: then runs: only an admin may add, remove or configure one.
+FLACORA_ADMIN_METHODS = {
+    "install_flacora_extension",
+    "remove_flacora_extension",
+    "set_flacora_option",
 }
 
 EXTENSION_SETTINGS_ADMIN_METHODS = {
@@ -417,9 +604,26 @@ EXTENSION_SETTINGS_ADMIN_METHODS = {
 #       Mornye Connect's server speaker (core/connect/speaker.py): off until
 #       an admin turns it on, and offered to admin accounts only.
 #
+#   save_text_file
+#       Opens the native Save dialog and writes the file on the machine
+#       running Mornye. Over --web that would write wherever a remote caller
+#       says; the browser downloads the file itself (saveTextFile in app.js).
+#
+#   get_device_copy / choose_device_folder / start_device_copy /
+#   cancel_device_copy (api_mixins/device_copy.py)
+#       Copy songs to a disk of the machine running Mornye. Over --web the
+#       player is plugged into the listener's computer, and these would let a
+#       remote caller write files wherever the server can.
+#
+#   read_clipboard
+#       Backs the desktop window's right-click Paste (js/menus.js). Over
+#       --web it would read the clipboard of the machine running Mornye; a
+#       browser has its own right-click menu, so the shim never needs it.
+#
 #   set_now_playing / get_discord_presence / save_discord_presence /
 #   get_lastfm / save_lastfm / connect_lastfm / disconnect_lastfm /
-#   retry_lastfm
+#   retry_lastfm, and the same for librefm; get_listenbrainz /
+#   save_listenbrainz / disconnect_listenbrainz / retry_listenbrainz
 #       (api_mixins/integrations.py) Discord Rich Presence talks to the
 #       Discord client of the machine running Mornye, and Last.fm signs in
 #       one account per install. Over --web both would be the server's,
@@ -551,10 +755,12 @@ class ApiRegistry:
     notion of "multi-user" that webapp.py's own docstring warned people off
     using it for anyone they wouldn't hand a shell to.
 
-    Each account now gets its own instance, its own search results and its
-    own download folder underneath the shared root. What is still shared is
+    Each account now gets its own instance, its own search results, its own
+    download folder underneath the shared root and its own settings, profiles
+    and recent links (core/account_files.py). What is still shared is
     everything that is genuinely machine-wide: installed extensions, the
-    registry configuration, the trust store, the HTTP connection pool.
+    registry configuration, the trust store, the HTTP connection pool and
+    the server's settings.
     """
 
     def __init__(self, manager: ConnectionManager, base_download_dir: str) -> None:
@@ -566,6 +772,31 @@ class ApiRegistry:
         #: this registry). Scheduled subscription downloads go through it so
         #: they are quota-checked and persisted like any other download.
         self.download_queue: Any = None
+        #: The operator's shared folders, worked out for the first account.
+        self._shared: list[str] | None = None
+
+    def _shared_folders(self) -> list[str]:
+        """The folders every account may use besides its own: the ones in the
+        MORNYE_LIBRARY_SCAN_DIRS environment variable. Not the setting of the
+        same name, which any account can edit."""
+        if self._shared is None:
+            base = Path(self._base).resolve()
+            self._shared = []
+            extra = env_value("MORNYE_LIBRARY_SCAN_DIRS", "") or ""
+            for folder in filter(None, (p.strip() for p in extra.split(","))):
+                shared = Path(folder).expanduser().resolve()
+                # samefile too: another letter case, on a disk that ignores it.
+                if base.is_relative_to(shared) or any(
+                    _same_file(shared, p) for p in (base, *base.parents)
+                ):
+                    logger.warning(
+                        "%s is not shared between accounts: it contains the "
+                        "download folder, so every account's own folder",
+                        folder,
+                    )
+                else:
+                    self._shared.append(folder)
+        return self._shared
 
     def get(self, username: str | None) -> MornyeAPI:
         key = username or ""
@@ -595,12 +826,27 @@ class ApiRegistry:
             api.download_dir = os.path.join(self._base, _safe_username(username))
             with contextlib.suppress(OSError):
                 os.makedirs(api.download_dir, exist_ok=True)
+            # Both as written and resolved: library rows keep the path as it
+            # was scanned, possibly through a symlink.
+            forms = (
+                form(os.path.expanduser(folder))
+                for folder in (api.download_dir, *self._shared_folders())
+                for form in (os.path.abspath, os.path.realpath)
+            )
+            api.account_roots = [Path(p) for p in dict.fromkeys(forms)]
         setattr(api, "_subscription_download_queue", self.download_queue)
         return api
 
     def known(self) -> list[str]:
         with self._lock:
             return [k for k in self._apis if k]
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _safe_username(username: str) -> str:
@@ -1038,9 +1284,12 @@ def _register_method_dispatch(
         if multiuser and method_name in (
             NETWORK_DESTINATION_ADMIN_METHODS
             | EXTENSION_SETTINGS_ADMIN_METHODS
+            | FLACORA_ADMIN_METHODS
             | LINK_ADMIN_METHODS
             | STORAGE_ADMIN_METHODS
             | CONNECT_ADMIN_METHODS
+            | BACKUP_ADMIN_METHODS
+            | REGISTRY_ADMIN_METHODS
         ):
             from .core.web_users import is_admin
 
@@ -1114,22 +1363,29 @@ def _register_file_routes(
     @app.get("/api/browse-folder")
     def browse_folder(request: Request, path: str | None = None) -> JSONResponse:
         target_api = api_for(request)
-        # In multi-user mode the only approved root is the caller's own
-        # download folder, and it is also where browsing starts — landing
+        # In multi-user mode the approved roots are the caller's account_roots,
+        # and browsing starts in its own download folder — landing
         # someone in $HOME would show them the other accounts by name.
         root = str(Path.home()) if not multiuser else target_api.download_dir
         try:
             # Resolve the requested path to a canonical, absolute form and
-            # confirm it sits under an approved root *before* it is ever used
-            # to touch the filesystem. Everything downstream operates on the
-            # sanitized `safe_root` string, never on the raw `path` input.
-            base = (Path(path).expanduser() if path else Path(root)).resolve()
-            approved_roots = [Path(target_api.download_dir).resolve()]
+            # confirm it is an approved root or inside one *before* it is
+            # listed. Only `base`, set by this check, is used from here on.
+            requested = os.path.realpath(os.path.expanduser(path or root))
+            approved_roots = [
+                os.path.realpath(r)
+                for r in target_api.account_roots or [Path(target_api.download_dir)]
+            ]
             if not multiuser:
-                approved_roots.append(Path.home().resolve())
-            if not any(
-                base.is_relative_to(approved_root) for approved_root in approved_roots
-            ):
+                approved_roots.append(os.path.realpath(Path.home()))
+            for approved_root in approved_roots:
+                if requested == approved_root:
+                    base = Path(approved_root)
+                    break
+                if requested.startswith(approved_root.rstrip(os.sep) + os.sep):
+                    base = Path(requested)
+                    break
+            else:
                 return JSONResponse(
                     {"error": "Access denied: path is outside approved directories"},
                     status_code=403,
@@ -1176,7 +1432,7 @@ def _register_file_routes(
     def media(request: Request, path: str):
         """Streams an audio file (or a player copy of it) with Range support,
         so the in-page player can seek. Same approved roots as the folder
-        browser: in multi-user mode only the caller's own download folder."""
+        browser: in multi-user mode only the caller's account_roots."""
         from .core.media_server import content_type_for
         from .core.paths import cache_path
 
@@ -1184,7 +1440,10 @@ def _register_file_routes(
         if not path or "\x00" in path:
             return PlainTextResponse("Bad path", status_code=400)
         roots = [
-            os.path.realpath(target_api.download_dir),
+            *(
+                os.path.realpath(r)
+                for r in target_api.account_roots or [Path(target_api.download_dir)]
+            ),
             os.path.realpath(cache_path("playback")),
         ]
         if not multiuser:
@@ -1510,21 +1769,35 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
     # events go to every connected browser (owner=None), exactly as before.
     api = MornyeAPI()
     setattr(api, "_ws_broadcast", manager.broadcast)
+    if not multiuser:
+        api._restore_download_dir()
 
     registry = ApiRegistry(manager, api.download_dir)
 
     if multiuser:
+        from .core.web_users import has_admin
+
+        if not has_admin():
+            logger.warning(
+                "No account is an admin: nobody can change the server-wide "
+                "settings, and the settings, profiles and links saved before "
+                "accounts had their own are waiting for one. Make an account "
+                "admin with: mornye --web-user-role USERNAME admin"
+            )
+
         # Mornye Link is one per process, and a paired phone sees the whole
-        # library: its Connect devices are an admin's (the first one's).
+        # library: its Connect devices are MORNYE_LINK_ACCOUNT's, else the
+        # first admin's.
+        from .core.link_env import link_env
         from .link_server import get_link_server
 
-        def link_connect_owner() -> str | None:
-            from .core.web_users import list_users
+        link_account = link_env().account
+        warned: set[str] = set()
 
-            admins = [u["username"] for u in list_users() if u.get("role") == "admin"]
-            return admins[0] if admins else None
+        def link_owner() -> str | None:
+            return link_connect_owner(link_account, warned)
 
-        get_link_server().connect_owner = link_connect_owner
+        get_link_server().connect_owner = link_owner
 
     def api_for(request: Request) -> MornyeAPI:
         """The Api instance a request should act on.
@@ -1582,19 +1855,34 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
                     payload.get("config", {}),
                     payload.get("list_id"),
                 )
+            elif not (payload.get("config") or {}).get("output_dir"):
+                # The account's saved Settings, as a download from its page
+                # would run: queued_url_config() carried only the folder
+                # layout and quality, so services, conversion, lyrics and
+                # Hi-Res verification were silently the defaults.
+                owner_api.download_link_with_settings(
+                    payload["url"], payload.get("config") or {}
+                )
             else:
+                # A job naming its own folder (one queued before the route
+                # began dropping output_dir in multi-user mode): only this
+                # path can write anywhere but the account's download folder.
                 from .core.config import DownloadRequest
 
                 config = queued_url_config(
                     payload.get("config") or {},
                     owner_api.download_dir,
-                    owner_api.load_settings(),
+                    owner_api.account_config(owner_api.load_settings()),
                 )
                 request = DownloadRequest(
                     sources=[payload["url"]],
                     config=config,
                 )
-                asyncio.run(application_download_service.download(request))
+                from .core.progress import batch_tag
+
+                # So the link lands in this account's own history.
+                with batch_tag(payload.get("owner") or "", None, None):
+                    asyncio.run(application_download_service.download(request))
             return {"status": "dispatched"}
 
         job_queue = JobQueue(
@@ -1692,15 +1980,37 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
         # subscription is checked, and downloaded, by its own account's Api
         # instance — into that account's folder.
         # Mornye Link (link_server.py): back on if it was left on.
+        from .link_server import get_link_server
+
+        link_server = get_link_server()
+        link_server.connect.configure_download_queue(
+            job_queue if multiuser else download_queue,
+            lambda owner: registry.get(owner) if multiuser else api,
+        )
         api._link_autostart()
         scheduler = api._start_subscription_scheduler(
             (lambda owner: registry.get(owner or None)) if multiuser else None
         )
+        # Fix Local Files' scheduled check of the download folder. One folder
+        # per instance: multi-user accounts each have their own, so there it
+        # runs only from a scan the account starts itself.
+        autofix_stop = None if multiuser else api._start_local_autofix_scheduler()
+        # Automatic backups hold one operator's data: not with accounts.
+        backup_stop = None if multiuser else api._start_auto_backup_scheduler()
         yield
         # Everything else here is process-lifetime state (threads, in-memory
         # sessions/queue) that dies with the process anyway; the scheduler is
         # stopped so an app torn down in-process stops checking.
         await run_in_threadpool(scheduler.stop)
+        # A transfer waiting on a phone would hold the process open.
+        await run_in_threadpool(link_server.connect.close)
+        if autofix_stop is not None:
+            autofix_stop.set()
+        if backup_stop is not None:
+            backup_stop.set()
+        # uvicorn raises a SIGTERM again once it has shut down, which would end
+        # the process in the middle of a lyrics write.
+        await run_in_threadpool(bulk_lyrics.stop_all)
 
     app = FastAPI(title="Mornye Web", lifespan=_lifespan)
     app.state.shared_api = app_state_api
@@ -1760,13 +2070,13 @@ def create_app(token: str | None = None, multiuser: bool = False) -> FastAPI:
         multiuser=multiuser,
         job_queue=job_queue,
     )
-    _register_subsonic(app, api)
+    _register_subsonic(app, api, multiuser=multiuser)
     _register_frontend(app)
 
     return app
 
 
-def _register_subsonic(app: FastAPI, api: MornyeAPI) -> None:
+def _register_subsonic(app: FastAPI, api: MornyeAPI, multiuser: bool) -> None:
     """The Subsonic API under /rest (webapi/subsonic.py). Answers only once
     MORNYE_SUBSONIC_PASSWORD or MORNYE_SUBSONIC_API_KEY is set; a scan syncs
     the download folder and the existing library folders."""
@@ -1780,7 +2090,63 @@ def _register_subsonic(app: FastAPI, api: MornyeAPI) -> None:
 
     # Registered before the frontend: its StaticFiles mount at "/" would
     # otherwise answer /rest/... with a 404.
-    app.include_router(build_subsonic_router(roots))
+    on_demand = _subsonic_on_demand(app, api, roots, multiuser)
+    app.include_router(build_subsonic_router(roots, on_demand=on_demand))
+
+
+def _subsonic_on_demand(app: FastAPI, api: MornyeAPI, roots, multiuser: bool):
+    """Spotify tracks in Subsonic searches, downloaded when played
+    (webapi/subsonic_on_demand.py). None unless MORNYE_SUBSONIC_ON_DEMAND
+    is on."""
+    from .webapi import subsonic_on_demand
+
+    if not subsonic_on_demand.enabled():
+        return None
+
+    from .api_mixins.search import search_metadata_async
+    from .core import subsonic as sub
+    from .core.config import DownloadRequest
+
+    async def download(spotify_id: str) -> str | None:
+        # The download a POST /api/v1/downloads of the track's link runs:
+        # into the download folder, with the saved folder layout and
+        # filename format, through the installed extensions.
+        # Subsonic has no accounts of its own: the first admin's settings.
+        def saved_config():
+            owner = link_connect_owner(None, set()) if multiuser else None
+            account = app.state.api_registry.get(owner) if owner else api
+            return queued_url_config(
+                {},
+                api.download_dir,
+                account.account_config(account.load_settings()),
+            )
+
+        config = await asyncio.to_thread(saved_config)
+        request = DownloadRequest(
+            sources=[f"https://open.spotify.com/track/{spotify_id}"],
+            config=config,
+        )
+        service = app.state.application_download_service
+        # Its own loop on a worker thread, like the queued REST downloads:
+        # the engine blocks in places, and /rest keeps answering meanwhile.
+        report = await asyncio.to_thread(asyncio.run, service.download(request))
+        found = [r.file_path for r in report.succeeded if r.file_path] + [
+            s.file_path for s in report.skipped if s.file_path
+        ]
+        if not found:
+            reasons = "; ".join(f.reason for f in report.failed if f.reason)
+            logger.warning(
+                "[subsonic] on-demand download of %s failed: %s",
+                spotify_id,
+                reasons or "no provider matched",
+            )
+            return None
+        # The next library listing has it as an ordinary song.
+        sub.start_scan(roots())
+        return found[0]
+
+    logger.info("[subsonic] on-demand Spotify tracks are on")
+    return subsonic_on_demand.OnDemand(search_metadata_async, download)
 
 
 def _warn_if_exposed(host: str, token: str | None) -> None:
@@ -1804,6 +2170,23 @@ def _warn_if_exposed(host: str, token: str | None) -> None:
             "it behind your own authentication) if you do.",
             host,
         )
+
+
+def _web_server(config: Any) -> Any:
+    """uvicorn's server, ending what waits on a phone as soon as it is told to
+    stop: it lets open requests finish before the app's shutdown, and playing
+    a phone's song holds one for minutes."""
+    import uvicorn
+
+    from .link_server import close_link_transfers
+
+    class Server(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            # Not in the signal handler: closing takes locks.
+            threading.Thread(target=close_link_transfers, daemon=True).start()
+            super().handle_exit(sig, frame)
+
+    return Server(config)
 
 
 async def run_async(
@@ -1837,8 +2220,7 @@ async def run_async(
         port=port,
         log_level="info",
     )
-    server = uvicorn.Server(config)
-    await server.serve()
+    await _web_server(config).serve()
 
 
 def run(
@@ -1858,12 +2240,17 @@ def run(
 
     configure_console_logging(saved_log_level())
     _warn_if_exposed(host, token)
-    uvicorn.run(
+    config = uvicorn.Config(
         create_app(token=token, multiuser=multiuser),
         host=host,
         port=port,
         log_level="info",
     )
+    server = _web_server(config)
+    with contextlib.suppress(KeyboardInterrupt):
+        server.run()
+    if not server.started:
+        sys.exit(3)  # as uvicorn.run: a failed start is no clean exit
 
 
 if __name__ == "__main__":

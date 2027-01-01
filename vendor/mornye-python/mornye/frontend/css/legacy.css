@@ -1,8 +1,8 @@
-/* frontend/css/legacy.css — the old shared control classes in the console
-   look (redesign Fase 3). app.js and index.html use .act-btn, .page-btn and
-   .explicit-badge in every view; until each view is rebuilt on the new
-   components (components.css: .btn, .qd…) their structure comes first
-   (moved out of styles.css in voce 22) and the console look restates each
+/* frontend/css/legacy.css — the old shared control classes, the base the
+   look builds on (redesign Fase 3). app.js and index.html use .act-btn, .page-btn and
+   .explicit-badge in every view (the shared look of them is in
+   css/components/, see docs/styleguide.html); their structure comes first
+   (moved out of styles.css in voce 22) and the base styling restates each
    property it changes. Semantic tokens only. */
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -120,21 +120,6 @@
   }
 }
 
-#queue-search {
-  flex: 1; min-width: 0;
-  padding: 7px 11px 7px 30px;
-  background: var(--raised); border: 1px solid var(--rule);
-  border-radius: var(--radius-1); color: var(--text);
-  font-family: var(--font); font-size: var(--text-md);
-  outline: none; transition: border-color var(--motion) var(--ease);
-  user-select: text;
-}
-#queue-search:focus { border-color: var(--signal); }
-#queue-search::placeholder { color: var(--text-muted); }
-.queue-no-match {
-  padding: var(--space-8) var(--space-4);
-  text-align: center; color: var(--text-muted); font-size: var(--text-md);
-}
 .s-header { padding: var(--space-5) var(--space-4) var(--space-3); flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
 .s-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .s-body { flex: 1; overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); min-height: 0; }
@@ -211,8 +196,6 @@
   .page-row .pr-actions { grid-column: 3; grid-row: 1 / span 2; }
   .tb-search { width: 100%; }
 }
-.live-search { margin-left: auto; width: 240px; height: 34px; }
-.live-search #queue-search { border: none; background: transparent; padding: 0; height: 100%; width: 100%; box-shadow: none; }
 
 @media (max-width: 700px) {
   .live-search { margin-left: 0; width: 100%; }
@@ -243,15 +226,25 @@
    anyway — there is nothing in them to break. */
 .s-label { min-width: 0; }
 
-select, input[type="text"], input[type="password"], input[type="number"] {
+/* The one field of the app: every text field and select, in every view,
+   on the control scale (md). The views used to restate this box each with
+   its own height and font; they no longer do. */
+select, input[type="text"], input[type="password"], input[type="number"], input[type="search"], input[type="url"] {
   /* background-color, not the `background` shorthand: the select below
      paints its chevron as a background-image, and a shorthand here (or
      in the dark-theme override) would quietly erase it. */
-  background-color: var(--surface); color: var(--text);
-  border: 1.5px solid var(--rule);
-  padding: 7px 11px; outline: none;
-  font-family: var(--font); font-size: 12.5px; cursor: pointer;
+  height: var(--control-md);
+  background-color: var(--raised); color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-1);
+  padding: 0 var(--space-3); outline: none;
+  font-family: var(--font); font-size: var(--text-sm); cursor: pointer;
   transition: border-color var(--motion) var(--ease), box-shadow var(--motion) var(--ease), background-color var(--motion) var(--ease);
+}
+textarea {
+  background-color: var(--raised); color: var(--text);
+  border: 1px solid var(--control-border); border-radius: var(--radius-1);
+  font-family: var(--font); font-size: var(--text-sm);
 }
 /* A native select renders in the OS's own font and chrome — the one
    control in the window that was still being drawn by something other
@@ -271,9 +264,10 @@ select:hover,
 input[type="text"]:hover, input[type="password"]:hover, input[type="number"]:hover {
   border-color: var(--rule-strong);
 }
-select:focus, input:focus {
-  border-color: var(--signal);
-  box-shadow: 0 0 0 3px var(--signal-strong);
+select:focus, input:focus, textarea:focus {
+  border-color: var(--signal-strong);
+  box-shadow: none;
+  outline: none;
 }
 input[type="number"] { width: 70px; text-align: center; }
 input[type="text"].full { width: 100%; }
@@ -322,32 +316,6 @@ input[type="checkbox"], input[type="radio"], progress {
   pointer-events: none;
 }
 
-/* =========================================
-   RESPONSIVITY ADJUSTMENTS
-   ========================================= */
-
-/* Track table column collapse: see the note in views/home.css. */
-/* Container query thresholds: see the note in views/home.css. */
-@container tracktable (max-width: 798px) {
-  /* Nascondi Playcount e Duration in modo forzato sia nell'header che nelle righe */
-  .track-table-header > div:nth-child(4), .track-row > div:nth-child(4) {
-    display: none !important;
-  }
-
-  /* Layout updated per le 4 colonne rimanenti (Checkbox, #, Titolo, Azioni) */
-  .track-table-header, .track-row {
-    grid-template-columns: 24px 30px 1fr 140px !important;
-  }
-}
-
-@container tracktable (max-width: 498px) {
-  /* Also hide the index (#) on smartphones */
-  .track-table-header > div:nth-child(2),
-  .track-row > div:nth-child(2) {
-    display: none !important;
-  }
-}
-
 /* Phone layout: see the note in layout.css. */
 
 /* Touch ergonomics: see the note in layout.css. */
@@ -365,7 +333,7 @@ input[type="checkbox"], input[type="radio"], progress {
   button, a, label, .track-row, [onclick] {
     -webkit-tap-highlight-color: transparent;
   }
-  .s-body, .queue-list {
+  .s-body {
     overscroll-behavior: contain;
   }
 }
@@ -404,17 +372,13 @@ input[type="checkbox"], input[type="radio"], progress {
     flex: 1 1 100%;
     min-width: 0;
     max-width: none;
-    min-height: 44px;
   }
-  .page-btn { min-height: 40px; }
 }
-
-/* Track row action column: see the note in views/home.css. */
-@container tracktable (max-width: 498px) {
-  .track-table-header, .track-row {
-    grid-template-columns: 24px 1fr !important;
-    row-gap: var(--space-2);
-  }
+/* The control scale under a finger: the 40–44px hit targets both
+   platforms' guidance asks for, one step up for every size, so a phone
+   keeps the same sm/md/lg relations as the desktop, whatever the density. */
+@media (max-width: 700px) {
+  :root, :root[data-density] { --control-sm: 32px; --control-md: 40px; --control-lg: 44px; }
 }
 
 .act-btn, .page-btn, .s-actions .act-btn {
@@ -428,22 +392,11 @@ input[type="checkbox"], input[type="radio"], progress {
   box-shadow: none;
 }
 
-select,
-input[type="text"],
-input[type="password"],
-input[type="number"],
-input[type="search"],
-textarea {
-  border-radius: 10px;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .act-btn:hover {
     transform: none;
   }
 }
-.s-actions .act-btn.primary[data-dirty="true"] { border-color: var(--error); }
-.s-actions .act-btn.primary[data-dirty="false"] { border-color: var(--signal-strong); }
 
 /* The focus ring (layout.css) loads before this sheet now: restated at its
    specificity for the controls above that draw their own radius or
@@ -453,8 +406,8 @@ textarea {
 }
 
 .act-btn {
-  min-height: var(--row);
-  height: var(--row);
+  min-height: var(--control-md);
+  height: var(--control-md);
   gap: var(--space-2);
   padding: 0 var(--space-3);
   border: 1px solid var(--control-border);
@@ -476,15 +429,13 @@ textarea {
 .act-btn.primary:hover { background: var(--signal); border-color: var(--signal-strong); transform: none; box-shadow: none; }
 .act-btn.secondary { background: var(--raised); color: var(--text); }
 .act-btn.secondary:hover { background: var(--raised); border-color: var(--text-2); color: var(--text); transform: none; }
-.act-btn.ghost { background: transparent; border-color: transparent; color: var(--text-2); }
-.act-btn.ghost:hover { border-color: var(--rule-strong); color: var(--text); }
 .act-btn.danger { background: var(--raised); border-color: var(--control-border); color: var(--error); }
 .act-btn.danger:hover { background: var(--raised); border-color: var(--error); color: var(--error); }
 .act-btn:disabled { opacity: .45; }
 .act-btn:focus-visible { outline: 1px solid var(--signal-strong); outline-offset: 2px; }
 
 .page-btn {
-  height: var(--row);
+  height: var(--control-md);
   padding: 0 var(--space-3);
   border: 1px solid var(--control-border);
   border-radius: var(--radius-1);
@@ -505,7 +456,7 @@ textarea {
   font-weight: var(--weight-medium);
 }
 
-/* ── Page parts shared by Queue, History, Following, Settings ───────────
+/* ── Page parts shared by Downloads, Following, Settings ───────────
    View header, segmented tabs, toolbar fields, list rows, state words. */
 .s-header h1 {
   font-family: var(--font);
@@ -595,13 +546,13 @@ textarea {
 
 /* The structure above restates the controls under .s-actions (view headers) and in a
    late rebrand layer with a 12px radius; answered at the same specificity.
-   The phone keeps its 44px height from the phone rules (max-width: 700px). */
+   On a phone the control scale itself grows (see the 700px block above). */
 .act-btn, .page-btn, .mode-btn, .s-actions .act-btn {
   border-radius: var(--radius-1);
   font-family: var(--font);
 }
 .s-actions .act-btn {
-  min-height: var(--row);
+  min-height: var(--control-md);
   padding: 0 var(--space-3);
   font-size: var(--text-sm);
 }
@@ -609,7 +560,6 @@ textarea {
 .s-actions .act-btn.secondary:hover { background: var(--raised); color: var(--text); border-color: var(--text-2); }
 .s-actions .act-btn.primary { background: var(--signal); color: var(--signal-ink); border-color: var(--signal); }
 .s-actions .act-btn.primary:hover { background: var(--signal); border-color: var(--signal-strong); }
-@media (max-width: 700px) { .s-actions .act-btn { min-height: 44px; } }
 
 /* A list row whose cover is missing shows the panel, not the logo's petrol;
    a failed row carries the error rule on its left edge, like a track row. */

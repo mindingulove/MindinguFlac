@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mornye"
-version = "2.2.5"
+version = "2.5.0"
 description = "A Python module for metadata and user-configured music-provider extensions."
 readme = "README.md"
 # 3.11 is the floor because Pillow 13+ now requires it. This aligns the
 # package metadata, the formatter/mypy target, and the CI matrix with the
 # currently supported interpreter range.
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = "MIT"
 authors = [
     { name = "Mornye" }
 ]
@@ -40,6 +40,9 @@ dependencies = [
     "Pillow>=13.0.0",
     "pydantic>=2.7.0",
     "cryptography>=50.0.0",
+    # Mornye Link pairing (core/link_exchange.py): the exchange the phone app
+    # runs with its Rust crate of the same name. Pure Python.
+    "spake2>=0.9",
     "pycryptodome>=3.20.0",
     "packaging>=23.0",
     "yt-dlp>=2026.7.4",
@@ -54,6 +57,7 @@ dependencies = [
     # native bindings — pyobjc on macOS, GTK/Qt on Linux.
     "textual>=1.0",
     "aiofiles>=23.2.1",
+    "watchdog>=4.0.0",
     "tenacity>=8.3.0",
     "python-dotenv>=1.2.2",
     "requests>=2.33.0",
@@ -91,6 +95,12 @@ dependencies = [
     # macOS, the distro's libmpv on Linux — see the Player section of the
     # guide). Without libmpv the window's own engine plays.
     "python-mpv>=1.0.8",
+    # Dolby Atmos on Windows (core/windows_media_player.py): Windows' own
+    # media engine through the WinRT projection, which keeps Atmos.
+    "winrt-runtime; sys_platform == 'win32'",
+    "winrt-Windows.Foundation; sys_platform == 'win32'",
+    "winrt-Windows.Media.Core; sys_platform == 'win32'",
+    "winrt-Windows.Media.Playback; sys_platform == 'win32'",
     # Base, not an extra: Mornye Link (link_server.py) advertises this
     # computer as `_mornye._tcp` so the phone app finds it on the Wi-Fi.
     # Without it pairing still works, but only by typing the address.
@@ -120,6 +130,7 @@ include-package-data = true
     "extensions/*.js",
     "extensions/**/*.js",
     "frontend/*",
+    "frontend/js/*",
     "frontend/assets/icons/*",
     "frontend/assets/fonts/*",
     "frontend/css/*",
@@ -231,6 +242,10 @@ exclude = ["build/", "dist/"]
 # run, and every finding here would be in numpy rather than in this codebase.
 module = ["numpy.*", "soundfile.*"]
 follow_imports = "skip"
+# Without this, "skip" leaves .pyi stubs alone and numpy's are still read:
+# numpy >= 2.3 writes them with PEP 695 `type` statements, which do not
+# parse under python_version 3.11 and stop the whole run.
+follow_imports_for_stubs = true
 
 [tool.coverage.run]
 source = ["mornye"]

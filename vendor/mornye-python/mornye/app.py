@@ -16,20 +16,30 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, cast
 
 import webview
 
+from .api_mixins.backup import BackupMixin
+from .api_mixins import bulk_lyrics
+from .api_mixins.bulk_lyrics import BulkLyricsMixin
+from .api_mixins.bulk_tags import BulkTagsMixin
 from .api_mixins.covers_lyrics import CoversLyricsMixin
 from .api_mixins.csv_import import CsvImportMixin
+from .api_mixins.device_copy import DeviceCopyMixin
 from .api_mixins.dedup import DedupMixin
 from .api_mixins.queue_history import QueueHistoryMixin
+from .api_mixins.setup import SetupMixin
+from .api_mixins.upkeep import UpkeepMixin
 from .api_mixins.discovery import DiscoveryMixin
 from .api_mixins.extension_health import ExtensionHealthMixin
 from .api_mixins.extension_settings import ExtensionSettingsMixin
+from .api_mixins.flacora import FlacoraMixin
 from .api_mixins.failed_tracks import FailedTracksMixin
+from .api_mixins.file_playlists import FilePlaylistsMixin
 from .api_mixins.integrations import IntegrationsMixin
 from .api_mixins.library_tools import LibraryToolsMixin
 from .api_mixins.link import LinkMixin
@@ -42,10 +52,17 @@ from .api_mixins.cast import CastMixin
 from .api_mixins.connect import ConnectMixin
 from .api_mixins.storage import StorageMixin
 from .api_mixins.search import SearchMixin
+from .api_mixins.spoken import SpokenMixin
 from .api_mixins.signed_sessions import SignedSessionsMixin
 from .api_mixins.stats import StatsMixin
 from .api_mixins.subscriptions import SubscriptionsMixin
 from .api_mixins.trust import TrustMixin
+from .core.account_files import (
+    HIDDEN_SETTINGS,
+    SERVER_SETTINGS,
+    account_file,
+    split_settings,
+)
 from .core.atomic_io import write_json_atomic
 from .core.http import AsyncHttpClient
 from .core.loop_runner import run_sync
@@ -54,6 +71,7 @@ from .core.paths import (
     cache_dir,
     cache_path,
     default_download_dir,
+    inside_roots,
 )
 from .core.url_utils import url_host_matches
 
@@ -132,13 +150,34 @@ _VERBOSE_CONSOLE_LOG_FORMAT = "%(levelname)s:%(name)s: %(message)s"
 _SETTINGS_LOCK = threading.RLock()
 
 
-def _settings_file() -> Path:
+def _settings_file(owner: str = "") -> Path:
+    if owner:
+        return account_file(owner, "gui-settings.json")
     return cache_path("gui-settings.json")
 
 
-def _read_settings_file() -> dict:
-    """gui-settings.json as stored ({} if absent). Raises if it is unreadable."""
-    path = _settings_file()
+def _read_settings_file(owner: str = "") -> dict:
+    """The settings as stored ({} if absent). Raises if they are unreadable.
+
+    For an account, its own file with the server's settings from the shared
+    one (see core/account_files.py).
+    """
+    own = _read_one_settings_file(_settings_file(owner))
+    if not owner:
+        return own
+    return {**split_settings(own)[1], **_shared_server_settings()}
+
+
+def _shared_server_settings() -> dict:
+    """The server's settings saved in the shared file."""
+    try:
+        shared = _read_one_settings_file(_settings_file())
+    except (ValueError, OSError):
+        return {}
+    return split_settings(shared)[0]
+
+
+def _read_one_settings_file(path: Path) -> dict:
     if not path.exists():
         return {}
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -231,6 +270,17 @@ class UILogHandler(CallbackLogHandler):
         super().__init__(api.log)
         self.api = api
 
+    def emit(self, record: logging.LogRecord) -> None:
+        # The loggers are the whole process's. An account hears only what its
+        # own batch logs: a line of no known owner may name anyone's files.
+        owner = getattr(self.api, "owner", "")
+        if owner:
+            from .core.progress import batch_owner
+
+            if batch_owner() != owner:
+                return
+        super().emit(record)
+
 
 # F6: failures that used to vanish behind `except Exception: pass`. Debug
 # level: none of them is the user's to act on, but a --log-level DEBUG run
@@ -238,6 +288,20 @@ class UILogHandler(CallbackLogHandler):
 # the GUI: a failing push would log about itself through the push that fails.
 _quiet_log = logging.getLogger("mornye_gui.app")
 _push_guard = threading.local()
+
+
+def _only_not_found(report) -> bool:
+    """Whether every failure of a run is a song the provider does not have."""
+    failed = getattr(report, "failed", None) or []
+    return bool(failed) and all(
+        _NOT_FOUND_RE.search(str(getattr(f, "reason", "") or "")) for f in failed
+    )
+
+
+_NOT_FOUND_RE = re.compile(
+    r"track not found|not found|TRACK_NOT_FOUND|\b404\b|not available|no match",
+    re.IGNORECASE,
+)
 
 
 def _covers_whole_list(indices: list[int], listed: list) -> bool:
@@ -262,11 +326,19 @@ def _covers_whole_list(indices: list[int], listed: list) -> bool:
     return chosen == {identity(i) for i in range(len(listed))}
 
 
+def _ended_without_running(job: Any) -> bool:
+    """A job over while it waited (or was paused): its handler reports nothing."""
+    status = job.status.value
+    emptied = status == "done" and "_emptied" in job.payload
+    return job.started_at is None and (status in ("failed", "cancelled") or emptied)
+
+
 class MornyeAPI(
     SearchMixin,
     LocalTaggingMixin,
     LibraryToolsMixin,
     PlayerPlaylistsMixin,
+    FilePlaylistsMixin,
     MusicExtrasMixin,
     CoversLyricsMixin,
     DiscoveryMixin,
@@ -287,6 +359,14 @@ class MornyeAPI(
     ConnectMixin,
     StorageMixin,
     IntegrationsMixin,
+    SpokenMixin,
+    BackupMixin,
+    FlacoraMixin,
+    SetupMixin,
+    UpkeepMixin,
+    BulkLyricsMixin,
+    BulkTagsMixin,
+    DeviceCopyMixin,
 ):
     """pywebview/`--web` bridge — every method here (plus the two mixins
     above) becomes a callable the frontend invokes as `pywebview.api.<name>`
@@ -322,9 +402,12 @@ class MornyeAPI(
         # Set by webapp.py in --web mode: a persisted JobQueue that
         # download_tracks() writes each batch into instead of starting a bare
         # thread, so a restart resumes it (see run_download_job). None
-        # everywhere else, the desktop window included — nothing should start
-        # downloading by itself because the app was opened.
+        # everywhere else. The desktop window gets an in-memory one in
+        # run_gui(): nothing should start downloading by itself because the
+        # app was opened.
         self._download_queue = None
+        # The window's icon progress (desktop_icon.py), set by run_gui().
+        self._desktop_progress: Any = None
         # Tells this process's own download jobs from ones a queue restored
         # from an earlier process — see run_download_job().
         self._session_id = uuid.uuid4().hex
@@ -333,16 +416,27 @@ class MornyeAPI(
         with contextlib.suppress(Exception):
             from .core import staged_queue
 
-            staged_queue.recover_interrupted()
+            staged_queue.recover_at_startup()
         # Optional callable set by webapp.py in web mode: fn(event_name, args_list).
         # Desktop (pywebview) mode never sets this and is completely unaffected.
         self._ws_broadcast = None
+        # The batches accepted and not yet ended, and how the latest ones
+        # ended: what a page that lost the socket asks for again.
+        self._open_batches: set[str] = set()
+        self._recent_batches: dict[str, dict] = {}
+        # The batch downloading now, for _push_new_results().
+        self._live_batch: dict[str, Any] | None = None
         self.download_dir = DEFAULT_DOWNLOAD_DIR
         # Which account this instance belongs to, set by webapp.py's
         # ApiRegistry in multi-user mode and left blank everywhere else. It
         # is what the download log is written under, which is what per-account
         # quotas count and what the dashboard reads back.
         self.owner = ""
+        # The only folders a `--web-multiuser` account may use (webapp.py's
+        # ApiRegistry). None means no limit: desktop and single-user web.
+        self.account_roots: list[Path] | None = None
+        self._update_lock = threading.Lock()
+        self._update_running = False
         self.current_tracks = []
         self.current_url = ""
         # The fetched collection's name when it is a playlist, else "": what
@@ -446,6 +540,17 @@ class MornyeAPI(
             self._start_subscription_scheduler()
         except Exception as e:
             self.log(f"Could not start the subscription scheduler: {e}", "warn")
+        try:
+            # Fix Local Files' scheduled check of the download folder
+            # (core/local_autofix.py); idle unless it is switched on.
+            self._start_local_autofix_scheduler()
+        except Exception as e:
+            self.log(f"Could not start the auto-fix scheduler: {e}", "warn")
+        try:
+            # Automatic backups; idle unless they are switched on.
+            self._start_auto_backup_scheduler()
+        except Exception as e:
+            self.log(f"Could not start the backup scheduler: {e}", "warn")
         # Mornye Link (api_mixins/link.py): back on if it was left on.
         self._link_autostart()
         app_version = self.app_version
@@ -456,15 +561,17 @@ class MornyeAPI(
         """The CLI command equivalent to downloading `url` with the GUI's
         current settings (N2): what the TUI's Command panel shows."""
         from .core.cli_preview import gui_command
-        from .core.env_settings import gui_env_defaults
+        from .core.env_settings import merge_gui_settings
 
         url = str(url or "").strip()
         if not url:
             return {"status": "error", "error": "No link to turn into a command."}
         try:
-            # Same layering as a GUI download (_queue_download_batch): the
-            # MORNYE_<SETTING> defaults, then what the page sends.
-            merged = {**gui_env_defaults(), **dict(config or {})}
+            # Same layering as a GUI download: what the page sends, then the
+            # MORNYE_<SETTING> values over it.
+            merged = merge_gui_settings(dict(config or {}))
+            if self._is_limited_account():
+                merged.update((k, "") for k in HIDDEN_SETTINGS & merged.keys())
             command = gui_command(url, merged, str(self.download_dir))
         except Exception as e:
             return {"status": "error", "error": str(e)}
@@ -526,6 +633,140 @@ class MornyeAPI(
                 return {"version": ""}
 
         return run_sync(_inner())
+
+    # ── Self-update ─────────────────────────────────────────────────────
+    # The update follows the way this copy was installed (core/self_update.py):
+    # the .dmg swaps the app, the installer reinstalls, pip/pipx/uv upgrade the
+    # package, a single-file build replaces itself.
+
+    def get_update_info(self) -> dict:
+        """The latest release, whether it is newer, and how this copy updates."""
+        from .core import self_update
+
+        info = self_update.current_install()
+        self_update.cleanup_leftovers(info)
+        current = str(self.app_version or "")
+        out: dict[str, object] = {
+            "current": current,
+            "latest": "",
+            "available": False,
+            "mode": info.mode,
+            "label": info.label,
+            "auto": info.auto and not getattr(self, "owner", ""),
+            "hint": info.hint,
+            "release_url": self_update.RELEASES_PAGE,
+            # A web page cannot bring the server back once it has quit.
+            "can_restart": self._window is not None,
+        }
+        if getattr(self, "owner", ""):
+            out["hint"] = "Only the server's administrator can update Mornye."
+        try:
+            release = self_update.latest_release()
+        except Exception as exc:
+            out["error"] = f"Could not reach GitHub: {exc}"
+            return out
+        out["latest"] = release.version
+        out["available"] = self_update.is_newer(release.version, current)
+        return out
+
+    def start_update(self) -> dict:
+        """Starts the update in the background; progress arrives as
+        app_update_progress(…) pushes and the outcome as app_update_finished."""
+        if getattr(self, "owner", ""):
+            return {"status": "error", "error": "Only the administrator can update."}
+        with self._update_lock:
+            if self._update_running:
+                return {"status": "error", "error": "An update is already running."}
+            self._update_running = True
+        threading.Thread(target=self._run_update, daemon=True).start()
+        return {"status": "ok"}
+
+    def _run_update(self) -> None:
+        from .core import self_update
+
+        def progress(stage: str, percent: int, message: str) -> None:
+            self._push(
+                "app_update_progress",
+                {"stage": stage, "percent": percent, "message": message},
+            )
+
+        try:
+            info = self_update.current_install()
+            progress("check", -1, "Looking for the new version…")
+            try:
+                release = self_update.latest_release()
+            except Exception as exc:
+                result = self_update.UpdateResult(
+                    False, f"Could not reach GitHub: {exc}"
+                )
+            else:
+                result = self_update.apply_update(
+                    info, release, progress, relaunch=self._window is not None
+                )
+            self.log(result.message, "ok" if result.ok else "error")
+            if result.output:
+                self.log(result.output.strip()[-4000:], "debug")
+            self._push(
+                "app_update_finished",
+                {
+                    "ok": result.ok,
+                    "message": result.message,
+                    "restart": result.restart,
+                    "quit": result.quit_now,
+                    "reload": result.reload_when_back,
+                },
+            )
+            if result.quit_now:
+                # Long enough for the page to show the message; the helper
+                # or installer waiting on this process takes over after.
+                threading.Timer(1.5, self.Quit).start()
+        finally:
+            with self._update_lock:
+                self._update_running = False
+
+    def restart_after_update(self) -> dict:
+        """Starts Mornye again, the updated one, and quits this one."""
+        if self._window is None:
+            return {"status": "error", "error": "Restart the Mornye server by hand."}
+        from .core import self_update
+
+        if getattr(sys, "frozen", False):
+            command = [sys.executable, *sys.argv[1:]]
+        else:
+            command = [sys.executable, "-m", "mornye", *sys.argv[1:]]
+        if sys.platform.startswith("linux"):
+            threading.Timer(0.5, self._restart_in_place, (command,)).start()
+            return {"status": "ok"}
+        try:
+            self_update.spawn_detached(command)
+        except OSError as exc:
+            return {"status": "error", "error": str(exc)}
+        threading.Timer(0.5, self.Quit).start()
+        return {"status": "ok"}
+
+    def _restart_in_place(self, command: list[str]) -> None:
+        """Becomes `command`, keeping the PID.
+
+        Whatever started Mornye and waits for it (a kiosk session, systemd)
+        would take a new process for Mornye closing, and lose track of it.
+        """
+        from .core import self_update
+        from .extensions import flacora
+
+        with contextlib.suppress(Exception):
+            self._close_native_player()
+        # With the same PID, kill_leftovers() would not take them for leftovers.
+        with contextlib.suppress(Exception):
+            flacora.kill_running()
+        try:
+            os.execv(command[0], command)
+        except OSError:
+            try:
+                self_update.spawn_detached(command)
+            except OSError as exc:
+                self.log(f"Could not restart Mornye: {exc}", "error")
+                return
+            self.Quit()
 
     def _check_ffmpeg_startup(self) -> None:
         try:
@@ -635,9 +876,7 @@ class MornyeAPI(
         artists_data=None,
         artist_concerts=None,
         artist_avatar="",
-        artist_logo="",
         artist_video="",
-        artist_bg_color="",
         artist_text_color="",
     ) -> None:
         payload = {
@@ -672,14 +911,10 @@ class MornyeAPI(
             payload["artist_concerts"] = artist_concerts
         if artist_avatar:
             payload["artist_avatar"] = artist_avatar
-        # Apple Music's artist header: wordmark PNG, motion video and the
-        # colours its preview frame was graded in (hex, no "#").
-        if artist_logo:
-            payload["artist_logo"] = artist_logo
+        # Apple Music's artist header: motion video and the text colour its
+        # preview frame was graded for (hex, no "#").
         if artist_video:
             payload["artist_video"] = artist_video
-        if artist_bg_color:
-            payload["artist_bg_color"] = artist_bg_color
         if artist_text_color:
             payload["artist_text_color"] = artist_text_color
         if release_date:
@@ -824,10 +1059,34 @@ class MornyeAPI(
 
     # ── Profile & History API ─────────────────────────────────────────────────
 
+    def _is_limited_account(self) -> bool:
+        """Whether this is an account that may not touch the server's settings."""
+        owner = getattr(self, "owner", "") or ""
+        if not owner:
+            return False
+        from .core.web_users import is_admin
+
+        return not is_admin(owner)
+
+    def _server_settings(self) -> dict:
+        """The server's settings as an account's downloads and lookups use them."""
+        from .core.env_settings import merge_gui_settings
+
+        with _SETTINGS_LOCK:
+            shared = _shared_server_settings()
+        return split_settings(merge_gui_settings(shared))[0]
+
     def save_settings(self, cfg: dict) -> None:
+        owner = getattr(self, "owner", "") or ""
         try:
             with _SETTINGS_LOCK:
-                write_json_atomic(_settings_file(), cfg)
+                if not owner:
+                    write_json_atomic(_settings_file(), cfg)
+                    return
+                server, own = split_settings(cfg)
+                write_json_atomic(_settings_file(owner), own)
+                if server and not self._is_limited_account():
+                    self._merge_settings_file(_settings_file(), server)
         except Exception as e:
             self.log(f"Failed to save settings: {e}", "error")
 
@@ -844,22 +1103,150 @@ class MornyeAPI(
         overwritten: the old read-modify-write turned any failed read into
         `{}` and then wrote back only the one changed key, wiping every
         other setting.
+
+        For an account, the server's settings go into the shared file (from an
+        admin only, else they are dropped) and the rest into its own.
         """
+        owner = getattr(self, "owner", "") or ""
         with _SETTINGS_LOCK:
-            try:
-                cfg = _read_settings_file()
-            except (ValueError, OSError) as e:
-                path = _settings_file()
-                backup = path.with_name(path.name + ".corrupt")
-                with contextlib.suppress(OSError):
-                    shutil.copy2(path, backup)
-                self.log(
-                    f"gui-settings.json was unreadable ({e}); kept a copy at {backup}",
-                    "error",
-                )
-                cfg = {}
-            cfg.update(changes)
-            write_json_atomic(_settings_file(), cfg)
+            if not owner:
+                self._merge_settings_file(_settings_file(), changes)
+                return
+            server, own = split_settings(changes)
+            if server and not self._is_limited_account():
+                self._merge_settings_file(_settings_file(), server)
+            if own:
+                self._merge_settings_file(_settings_file(owner), own)
+
+    def _merge_settings_file(self, path: Path, changes: dict) -> None:
+        try:
+            cfg = _read_one_settings_file(path)
+        except (ValueError, OSError) as e:
+            backup = path.with_name(path.name + ".corrupt")
+            with contextlib.suppress(OSError):
+                shutil.copy2(path, backup)
+            self.log(
+                f"gui-settings.json was unreadable ({e}); kept a copy at {backup}",
+                "error",
+            )
+            cfg = {}
+        cfg.update(changes)
+        write_json_atomic(path, cfg)
+
+    def _read_saved_settings(self) -> dict:
+        """The settings as stored, {} when absent or unreadable."""
+        try:
+            with _SETTINGS_LOCK:
+                return _read_settings_file(getattr(self, "owner", "") or "")
+        except (ValueError, OSError):
+            return {}
+
+    def get_locked_settings(self) -> dict:
+        """The settings this caller cannot change: those a MORNYE_* variable
+        fixes (load_settings() would override any saved value) and, in
+        `admin_only` too, the server's for an account that is not an admin."""
+        from .core.env_settings import gui_env_defaults
+
+        fixed = set(gui_env_defaults())
+        admin_only = SERVER_SETTINGS - fixed if self._is_limited_account() else set()
+        return {
+            "status": "ok",
+            "locked": sorted(fixed | admin_only),
+            "admin_only": sorted(admin_only),
+        }
+
+    @staticmethod
+    def _pair_settings(saved: dict, stored: dict, locked: dict, fields: dict) -> None:
+        """Keeps together the settings the page writes together."""
+        from .extensions.catalog import canonical_service_name
+
+        preferred = saved.get("preferred_service")
+        if "services" in saved and "preferred_service" not in saved:
+            # As buildConfig() derives it.
+            saved["preferred_service"] = saved["services"][0]
+        elif preferred is not None:
+            services = stored.get("services") or []
+            if services and canonical_service_name(preferred) not in [
+                canonical_service_name(str(s)) for s in services
+            ]:
+                fields["preferred_service"] = "Not one of the enabled services."
+        sounds = ("sound_enabled", "notification_sound")
+        given = {saved[key] for key in sounds if key in saved}
+        if len(given) > 1:
+            fields["notification_sound"] = "Must match sound_enabled."
+        elif given:
+            saved.update(dict.fromkeys(sounds, given.pop()))
+
+    def patch_settings(self, changes: dict, confirm: list | None = None) -> dict:
+        """Saves only the given settings, all of them or none.
+
+        A change that would newly make originals be deleted is saved only when
+        `confirm` lists its setting; otherwise the answer is "confirm".
+        """
+        from .core.env_settings import env_name, gui_env_defaults, GUI_KEYS
+        from .core.settings_schema import newly_deleting, schema
+
+        if not isinstance(changes, dict) or not changes:
+            return {"status": "error", "error": "Nothing to save.", "fields": {}}
+        validators = schema(self.ACCENTS, self.DENSITIES)
+        locked = gui_env_defaults()
+        variables = {gui: name for name, gui in GUI_KEYS.items()}
+        saved: dict = {}
+        fields: dict[str, str] = {}
+        admin_only = SERVER_SETTINGS if self._is_limited_account() else frozenset()
+        for key, value in changes.items():
+            if key not in validators:
+                fields[str(key)] = "Unknown setting."
+            elif key in locked:
+                name = env_name(variables.get(key, key))
+                fields[key] = f"Set by {name}; change it there."
+            elif key in admin_only:
+                fields[key] = "Only an admin can change this setting."
+            else:
+                try:
+                    saved[key] = validators[key](value)
+                except ValueError as e:
+                    fields[key] = str(e)
+        try:
+            # Held across the check and the write (the lock is re-entrant).
+            with _SETTINGS_LOCK:
+                before = {**self._read_saved_settings(), **locked}
+                stored = {**before, **saved}
+                self._pair_settings(saved, stored, locked, fields)
+                for kind in ("metadata", "provider"):
+                    low_key, high_key = f"{kind}_delay_min_s", f"{kind}_delay_max_s"
+                    if low_key not in saved and high_key not in saved:
+                        continue
+                    low = float(stored.get(low_key) or 0)
+                    high = float(stored.get(high_key) or 0)
+                    # A maximum of 0 means a fixed delay of the minimum.
+                    if high and high < low:
+                        key = high_key if high_key in saved else low_key
+                        fields[key] = "The maximum delay is below the minimum."
+                if fields:
+                    return {
+                        "status": "error",
+                        "error": " ".join(f"{k}: {v}" for k, v in fields.items()),
+                        "fields": fields,
+                    }
+                confirmed = confirm if isinstance(confirm, list) else []
+                asking = {
+                    key: values
+                    for key, values in newly_deleting(before, stored).items()
+                    if key not in confirmed
+                }
+                if asking:
+                    return {
+                        "status": "confirm",
+                        "confirm": list(asking),
+                        "values": {k: v for d in asking.values() for k, v in d.items()},
+                    }
+                extra = {"brand": self.BRAND_VERSION} if "accent" in saved else {}
+                self._update_settings({**saved, **extra})
+        except Exception as e:
+            self.log(f"Failed to save settings: {e}", "error")
+            return {"status": "error", "error": str(e), "fields": {}}
+        return {"status": "ok", "saved": saved}
 
     def save_theme(self, mode: str) -> dict:
         """Persists just the colour mode, without touching anything else.
@@ -958,27 +1345,10 @@ class MornyeAPI(
             self.log(f"Failed to save density: {e}", "error")
             return {"ok": False, "error": str(e)}
 
-    #: The look of the GUI: "console" is the monospace console look,
-    #: "music" the music-app look (frontend/css/music-tokens.css and
-    #: music.css, keyed off data-style="music" on <html> and <body>).
-    STYLES = ("music", "console")
-
-    def save_style(self, style: str) -> dict:
-        """Persists the interface style, same reasoning as save_theme()."""
-        style = str(style or self.STYLES[0])
-        if style not in self.STYLES:
-            return {"ok": False, "error": f"unknown style: {style}"}
-        try:
-            self._update_settings({"style": style})
-            return {"ok": True, "style": style}
-        except Exception as e:
-            self.log(f"Failed to save style: {e}", "error")
-            return {"ok": False, "error": str(e)}
-
     def load_settings(self) -> dict:
         try:
             with _SETTINGS_LOCK:
-                settings = _read_settings_file()
+                settings = _read_settings_file(getattr(self, "owner", "") or "")
             if isinstance(settings, dict):
                 from .core.animated_artwork import (
                     artwork_api_url,
@@ -992,13 +1362,15 @@ class MornyeAPI(
                 settings.setdefault("animated_artwork_api_url", artwork_api_url())
                 settings.setdefault("sound_enabled", True)
                 settings.setdefault("notification_sound", True)
-                # MORNYE_<SETTING> environment variables (core/env_settings):
-                # the page shows them until something is saved from it.
-                from .core.env_settings import gui_env_defaults
+                # Container environment settings are authoritative over this
+                # persisted file; operators configure the running service
+                # through Compose, not a stale GUI settings volume.
+                from .core.env_settings import merge_gui_settings
 
-                for key, value in gui_env_defaults().items():
-                    settings.setdefault(key, value)
-                return settings
+                merged = merge_gui_settings(settings)
+                if self._is_limited_account():
+                    merged.update((k, "") for k in HIDDEN_SETTINGS & merged.keys())
+                return merged
         except Exception as e:
             self.log(f"Failed to load settings: {e}", "error")
         return {}
@@ -1133,7 +1505,9 @@ class MornyeAPI(
         try:
             from .core.session_memory import get_url_history_async
 
-            return run_sync(get_url_history_async())
+            return run_sync(
+                get_url_history_async(owner=getattr(self, "owner", "") or "")
+            )
         except Exception:
             return []
 
@@ -1141,7 +1515,7 @@ class MornyeAPI(
         try:
             from .core.profiles import list_profiles_async
 
-            return run_sync(list_profiles_async())
+            return run_sync(list_profiles_async(owner=getattr(self, "owner", "") or ""))
         except Exception:
             return []
 
@@ -1149,7 +1523,8 @@ class MornyeAPI(
         try:
             from .core.profiles import get_profile_async
 
-            return run_sync(get_profile_async(name)) or {}
+            owner = getattr(self, "owner", "") or ""
+            return run_sync(get_profile_async(name, owner=owner)) or {}
         except Exception:
             return {}
 
@@ -1203,7 +1578,8 @@ class MornyeAPI(
         try:
             from .core.session_memory import remove_url_from_history_async
 
-            run_sync(remove_url_from_history_async(url))
+            owner = getattr(self, "owner", "") or ""
+            run_sync(remove_url_from_history_async(url, owner=owner))
         except Exception as exc:
             self.log(f"Could not remove the link from the history: {exc}", "warn")
 
@@ -1211,7 +1587,8 @@ class MornyeAPI(
         try:
             from .core.profiles import save_profile_async
 
-            run_sync(save_profile_async(name, cfg))
+            owner = getattr(self, "owner", "") or ""
+            run_sync(save_profile_async(name, cfg, owner=owner))
             self.log(f"Profile '{name}' saved successfully.", "ok")
             return True
         except Exception as e:
@@ -1222,7 +1599,8 @@ class MornyeAPI(
         try:
             from .core.profiles import delete_profile_async
 
-            deleted = run_sync(delete_profile_async(name))
+            owner = getattr(self, "owner", "") or ""
+            deleted = run_sync(delete_profile_async(name, owner=owner))
             self.log(
                 f"Profile '{name}' deleted: {deleted}.",
                 "ok" if deleted else "warn",
@@ -1262,6 +1640,17 @@ class MornyeAPI(
         return run_sync(_inner())
 
     # ── Window controls ───────────────────────────────────────────────────────
+
+    def window_origin(self) -> dict | None:
+        """The window's top-left corner, in the coordinates move() takes.
+
+        The titlebar drag (config.js) anchors on it: the window follows the
+        cursor's screen delta from where the drag started, so the page zoom
+        never enters the sum.
+        """
+        if not self._window:
+            return None
+        return {"x": self._window.x, "y": self._window.y}
 
     def WindowMinimise(self) -> None:
         if self._window:
@@ -1350,6 +1739,15 @@ class MornyeAPI(
             self._is_maximized = True
 
     def Quit(self) -> None:
+        # os._exit below ends the process at once: not in the middle of a write.
+        bulk_lyrics.stop_all()
+        from .link_server import close_link_transfers
+
+        close_link_transfers()
+        # Before the window goes: Windows' progress is on its taskbar button.
+        progress = getattr(self, "_desktop_progress", None)
+        if progress is not None:
+            progress.close()
         if self._window:
             with contextlib.suppress(Exception):
                 self._window.destroy()
@@ -1378,22 +1776,66 @@ class MornyeAPI(
             )
             if result and len(result) > 0:
                 self.download_dir = result[0]
+                self._remember_download_dir()
                 self.log(f"Download folder changed: {self.download_dir}", "ok")
                 with contextlib.suppress(Exception):
                     self._push("updateFolderLabel", self.download_dir)
+
+    def save_text_file(self, name: str, text: str) -> dict:
+        """Desktop-only: asks where to save `text` with the native Save
+        dialog and writes it there.
+
+        The window's WebKit does not download an `<a download>` blob link: it
+        opened the file in place of the app, with no way back. The web build
+        does not expose this (webapp.py), and downloads in the browser.
+        """
+        if not self._window:
+            return {"status": "unsupported"}
+        dialog_type = getattr(webview, "FileDialog", None)
+        save_type = (
+            dialog_type.SAVE
+            if dialog_type is not None
+            else getattr(webview, "SAVE_DIALOG", None)
+        )
+        if save_type is None:
+            return {"status": "unsupported"}
+        filename = Path(str(name or "")).name or "Mornye.txt"
+        downloads = Path.home() / "Downloads"
+        try:
+            result = self._window.create_file_dialog(
+                save_type,
+                directory=str(downloads if downloads.is_dir() else Path.home()),
+                save_filename=filename,
+            )
+        except Exception as e:
+            return {"status": "error", "error": f"Could not open the Save dialog: {e}"}
+        if not result:
+            return {"status": "cancelled"}
+        target = Path(result if isinstance(result, str) else result[0])
+        try:
+            target.write_text(str(text), encoding="utf-8")
+        except OSError as e:
+            return {"status": "error", "error": f"Could not save {target.name}: {e}"}
+        return {"status": "ok", "path": str(target)}
 
     def get_home_dir(self) -> str:
         """Return the user's home dir for desktop and browser folder pickers."""
         return str(Path.home())
 
     def get_network_shares(self) -> dict:
-        """Network shares this machine has mounted, for the library pickers."""
-        from .core.network_paths import describe_shares
+        """Network shares for the library pickers: `shares`, the ones this
+        machine has mounted; `direct`, the saved SMB/WebDAV destinations
+        not mounted, which the Player mounts or reads directly
+        (core/share_mount.py, core/network_library.py)."""
+        from .core.network_library import saved_libraries
+        from .core.network_paths import current_mounts, describe_shares
 
         try:
-            return {"ok": True, "shares": describe_shares()}
+            mounts = current_mounts()
+            direct = [] if self.owner else saved_libraries(mounts)
+            return {"ok": True, "shares": describe_shares(mounts), "direct": direct}
         except Exception as e:
-            return {"ok": False, "shares": [], "error": str(e)}
+            return {"ok": False, "shares": [], "direct": [], "error": str(e)}
 
     def browse_folder(self, path: str | None = None) -> dict:
         """List subdirectories and files for a folder, matching the web-mode /api/browse-folder payload."""
@@ -1471,7 +1913,61 @@ class MornyeAPI(
         displayed a path nothing was saved to (issue #254). The page asks
         for the real one at start-up.
         """
+        self._warn_unavailable_dir()
         return {"download_dir": self.download_dir}
+
+    def account_config(self, config: dict) -> dict:
+        """A copy of a download config without the folders this account may
+        not use, and with the server's settings as the server has them.
+        `config` itself for an account with no limit."""
+        roots = getattr(self, "account_roots", None)
+        if roots is None or not isinstance(config, dict):
+            return config
+        from .core.env_settings import gui_env_defaults
+        from .core.models import leaves_folder
+        from .core.playlist_sync import library_scan_dirs_from
+
+        cleaned = dict(config)
+        # The page sends its whole config: none of the server's settings come
+        # from it.
+        server = self._server_settings()
+        for key in SERVER_SETTINGS:
+            cleaned.pop(key, None)
+        cleaned.update(server)
+        dropped = []
+        operator = gui_env_defaults()
+        listed = library_scan_dirs_from(cleaned.get("library_scan_dirs"))
+        if listed:
+            kept = [d for d in listed if inside_roots(d, roots)]
+            cleaned["library_scan_dirs"] = kept
+            # The operator's own list is no news: the server log has said so.
+            if kept != listed and listed != operator.get("library_scan_dirs"):
+                dropped.append("library_scan_dirs")
+        for key in ("output_path", "lrc_library_dir", "canvas_library_dir"):
+            value = cleaned.get(key)
+            if not value:
+                continue
+            path = str(value)
+            if key != "output_path":
+                # The operator's own lyrics and Canvas folders stay.
+                if value == operator.get(key):
+                    continue
+                # These two are expanded downstream, output_path is not.
+                path = os.path.expanduser(path)
+            if not isinstance(value, str) or not inside_roots(path, roots):
+                del cleaned[key]
+                dropped.append(key)
+        fmt = cleaned.get("filename_format")
+        if fmt and (not isinstance(fmt, str) or leaves_folder(fmt)):
+            cleaned["filename_format"] = "{title} - {artist}"
+            dropped.append("filename_format")
+        if dropped:
+            self.log(
+                "Not using what points outside this account's folders: "
+                + ", ".join(dropped),
+                "warn",
+            )
+        return cleaned
 
     def set_download_dir(self, path: str) -> dict:
         """Web-mode equivalent of choose_folder(): sets the download
@@ -1480,9 +1976,17 @@ class MornyeAPI(
         exists and is a directory on the server before accepting it.
         """
         p = Path(path).expanduser()
+        # Before is_dir: the answer must not say whether an outside path exists.
+        roots = getattr(self, "account_roots", None)
+        if roots is not None and not inside_roots(p, roots):
+            return {
+                "ok": False,
+                "error": "Access denied: path is outside approved directories",
+            }
         if not p.is_dir():
             return {"ok": False, "error": f"Not a directory: {path}"}
         self.download_dir = str(p)
+        self._remember_download_dir()
         self.log(f"Download folder changed: {self.download_dir}", "ok")
         with contextlib.suppress(Exception):
             self._push("updateFolderLabel", self.download_dir)
@@ -1503,23 +2007,33 @@ class MornyeAPI(
             self.log(f"Failed opening config folder: {e}", "error")
 
     def reveal_in_folder(self, path) -> dict:
-        """Shows a music file selected in the system file manager (Finder,
-        Explorer; on Linux its folder opens).
+        """Shows a music file or a folder selected in the system file manager
+        (Finder, Explorer; on Linux the folder itself, or the file's, opens).
 
         Desktop window only: it is left out of the web interface's allowed
         methods (webapp.py), where it would open a window on the server.
-        Only an existing audio file is accepted, and it is shown, never
-        opened, so nothing the path names can run.
+        Only an existing audio file or folder is accepted, and it is shown,
+        never opened, so nothing the path names can run.
         """
+        from .core.cue_play import source_of
         from .core.playlist_sync import AUDIO_EXTENSIONS
 
         try:
-            p = Path(str(path or "")).expanduser()
-            if not p.is_absolute() or not p.is_file():
+            # A track of a .cue sheet is shown as the album file it is in.
+            p = source_of(path) or Path(str(path or "")).expanduser()
+            if not p.is_absolute() or not (p.is_file() or p.is_dir()):
                 return {
                     "ok": False,
                     "error": "That file is not on this computer any more.",
                 }
+            if p.is_dir():
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", str(p)])
+                elif sys.platform == "win32":
+                    subprocess.Popen(["explorer", f"/select,{p}"])
+                else:
+                    subprocess.Popen(["xdg-open", str(p)])
+                return {"ok": True}
             if p.suffix.lower() not in AUDIO_EXTENSIONS:
                 return {"ok": False, "error": "Only music files can be shown."}
             if sys.platform == "darwin":
@@ -1532,6 +2046,45 @@ class MornyeAPI(
         except Exception as e:
             self.log(f"Failed showing {path}: {e}", "error")
             return {"ok": False, "error": str(e)}
+
+    def read_clipboard(self) -> dict[str, Any]:
+        """The system clipboard's text, for the text fields' right-click Paste.
+
+        pywebview takes the web view's own context menu away outside debug
+        mode, on every platform, so the window has no native Paste on a
+        right click; the frontend draws its own (js/menus.js, openTextFieldMenu) and asks
+        here, because the page's navigator.clipboard.readText() is either
+        refused or, in WKWebView, puts up a second "Paste" bubble.
+        Desktop only: not in webapp.ALLOWED_METHODS, as over --web it would
+        read the server's clipboard.
+        """
+        try:
+            if sys.platform == "darwin":
+                cmd = ["pbpaste"]
+            elif sys.platform == "win32":
+                cmd = [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-Clipboard -Raw",
+                ]
+            elif shutil.which("wl-paste"):
+                cmd = ["wl-paste", "--no-newline"]
+            else:
+                cmd = ["xclip", "-selection", "clipboard", "-o"]
+            kwargs: dict[str, Any] = {}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            out = subprocess.run(
+                cmd, capture_output=True, timeout=5, check=False, **kwargs
+            )
+            text = out.stdout.decode("utf-8", errors="replace")
+            if sys.platform == "win32" and text.endswith("\r\n"):
+                text = text[:-2]
+            return {"ok": out.returncode == 0, "text": text}
+        except Exception as e:
+            return {"ok": False, "text": "", "error": str(e)}
 
     def open_url(self, url) -> None:
         """Opens an http(s) URL in the user's browser.
@@ -1693,7 +2246,10 @@ class MornyeAPI(
             if not tracks:
                 if playcount_task is not None:
                     playcount_task.cancel()
-                self.log("No tracks found at this URL.", "error")
+                # -quiet: the error card on Home says it (app_handle_fetch_error).
+                self.log("No tracks found at this URL.", "error-quiet")
+                self.set_progress("")
+                self._push_fetch_error("No tracks found at this URL.", url)
                 return
 
             self.current_tracks = tracks
@@ -1869,9 +2425,7 @@ class MornyeAPI(
                     artist_biography=collection_meta.get("biography", ""),
                     artist_concerts=collection_meta.get("concerts"),
                     artist_avatar=collection_meta.get("avatar") or cover,
-                    artist_logo=collection_meta.get("logo", ""),
                     artist_video=collection_meta.get("header_video", ""),
-                    artist_bg_color=collection_meta.get("bg_color", ""),
                     artist_text_color=collection_meta.get("text_color", ""),
                 )
             else:
@@ -1943,6 +2497,7 @@ class MornyeAPI(
                     track_count=len(tracks),
                     url_type=_url_type,
                     artist=_artist,
+                    owner=getattr(self, "owner", "") or "",
                 )
             except Exception:
                 _quiet_log.debug(
@@ -1956,8 +2511,17 @@ class MornyeAPI(
                 self._start_isrc_playcounts(track_data, list_id)
 
         except Exception as e:
-            self.log(f"Error fetching metadata: {e!s}", "error")
-            self.set_progress("Error.")
+            self.log(f"Error fetching metadata: {e!s}", "error-quiet")
+            self.set_progress("")
+            self._push_fetch_error(str(e), url)
+
+    def _push_fetch_error(self, message: str, url: str) -> None:
+        """Tells Home a link fetch failed: without it the loader stayed up,
+        Fetch stayed disabled and the feed stayed hidden, with no way back."""
+        try:
+            self._push("app_handle_fetch_error", {"message": message, "url": url})
+        except Exception:
+            _quiet_log.debug("could not push app_handle_fetch_error", exc_info=True)
 
     # ── Phase 2: Download ─────────────────────────────────────────────────────
 
@@ -1978,6 +2542,8 @@ class MornyeAPI(
         wrong tracks into the wrong playlist (issue #277). Without it the
         current list is meant, as before.
         """
+        if isinstance(config, dict) and config.get("batch_id"):
+            self._open_batches.add(str(config["batch_id"]))
         context = None
         if list_id is not None:
             try:
@@ -1991,6 +2557,7 @@ class MornyeAPI(
                     "error",
                 )
                 self._push_safe("app_download_finished", False)
+                self._batch_refused(config)
                 return
         payload = self._download_job_payload(selected_indices, config, context)
         if payload is not None:
@@ -2005,6 +2572,7 @@ class MornyeAPI(
         if context is not None and context[0] is not self.current_tracks:
             self.log("Could not queue these tracks.", "error")
             self._push_safe("app_download_finished", False)
+            self._batch_refused(config)
             return
         threading.Thread(
             target=self._download_task,
@@ -2053,6 +2621,8 @@ class MornyeAPI(
         playlist leaves its M3U too (issue #280). `quiet` keeps a scheduled
         check's success out of the toasts.
         """
+        if getattr(self, "account_roots", None) is not None:
+            config = self.account_config(config)
         fmt = str(config.get("m3u_format") or "m3u8").lower()
         if fmt == "none":
             return {
@@ -2126,7 +2696,7 @@ class MornyeAPI(
             tracks = [listed[i].model_dump(mode="json") for i in indices]
         except (AttributeError, IndexError, TypeError, ValueError):
             return None
-        return {
+        payload = {
             "indices": indices,
             "tracks": tracks,
             "source_url": url,
@@ -2140,6 +2710,29 @@ class MornyeAPI(
             "config": dict(config or {}),
             "session": self._session_id,
         }
+        # "Download only the missing ones" of a playlist: keep its folder, and
+        # rewrite its M3U from the whole listing. Never for a whole playlist,
+        # which the downloader already puts in its folder.
+        if (
+            payload["config"].get("keep_playlist_folder") is True
+            and playlist_name
+            and not payload["whole"]
+        ):
+            from .core.models import TrackMetadata
+
+            payload["playlist_name"] = playlist_name
+            if payload["config"].get("network_destination_id"):
+                # Only the new files are staged: an M3U made of them would
+                # replace the complete one at the destination.
+                payload["config"]["m3u_format"] = "none"
+            else:
+                full = [t for t in listed if isinstance(t, TrackMetadata)]
+                picked = {listed[i].id for i in indices}
+                payload["playlist_tracks"] = [t.model_dump(mode="json") for t in full]
+                payload["m3u_owned"] = self._owned_paths(
+                    [t for t in full if t.id not in picked]
+                )
+        return payload
 
     def _start_download_job(self, payload: dict) -> None:
         """Runs a self-contained download job: queued in --web mode, else now."""
@@ -2157,6 +2750,7 @@ class MornyeAPI(
             queue = self._download_queue
             if queue is None:
                 return
+            self._follow_download_jobs()
             payload = dict(payload)
             with self._active_download_events_lock:
                 payload.setdefault("_stop_generation", self._stop_generation)
@@ -2167,6 +2761,137 @@ class MornyeAPI(
                 "try again once some have finished.",
                 "error",
             )
+            self._batch_refused(payload.get("config"))
+
+    # ── What the page is told about a batch ──────────────────────────
+    #
+    # A row of the page is downloaded only when its own track is reported
+    # here as done or skipped. `rest` says what became of the others:
+    # "dropped" (never started, or stopped), "paused" or "failed".
+
+    def _end_batch(
+        self,
+        batch: object,
+        job: str | None,
+        results: dict[str, str],
+        rest: str,
+        *,
+        stopped: bool = False,
+        retry_keys: list | None = None,
+    ) -> None:
+        event: dict = {"batch": batch, "job": job, "results": results, "rest": rest}
+        if stopped:
+            event["stopped"] = True
+        if retry_keys:
+            event["retry_keys"] = [str(key) for key in retry_keys]
+        key = str(batch or job or "")
+        recent = getattr(self, "_recent_batches", None)
+        if key and recent is not None:
+            self._open_batches.discard(str(batch))
+            recent.pop(key, None)
+            recent[key] = event
+            while len(recent) > 100:
+                recent.pop(next(iter(recent)), None)
+        self._push_safe("app_download_batch_ended", event)
+
+    def _batch_refused(self, config: object) -> None:
+        if isinstance(config, dict) and config.get("batch_id"):
+            self._end_batch(config["batch_id"], None, {}, "failed")
+
+    def _finish_batch_report(
+        self, report: dict, config: object, retry_keys: list | None = None
+    ) -> str:
+        """Push the end of the batch run on this thread; returns `rest`."""
+        from .core.job_queue import current_job
+
+        job = current_job()
+        queue = self._download_queue
+        rest = "dropped" if report["stopped"] else "failed"
+        if job is not None:
+            again = getattr(queue, "will_run_again", None)
+            if callable(again) and again(job.job_id):
+                rest = "paused"
+        batch = config.get("batch_id") if isinstance(config, dict) else None
+        job_id = job.job_id if job else None
+        self._end_batch(
+            batch,
+            job_id,
+            report["results"],
+            rest,
+            stopped=bool(report.get("halted")),
+            retry_keys=retry_keys,
+        )
+        return rest
+
+    def _push_new_results(self) -> None:
+        """Tells the page which tracks of the running batch are finished."""
+        live = getattr(self, "_live_batch", None)
+        if live is None:
+            return
+        fresh = {
+            key: state
+            for key, state in dict(live["results"]).items()
+            if live["sent"].get(key) != state
+        }
+        if fresh:
+            live["sent"].update(fresh)
+            self._push_safe(
+                "app_download_batch_ended",
+                {
+                    "batch": live["batch"],
+                    "job": live["job"],
+                    "results": fresh,
+                    "rest": "running",
+                },
+            )
+
+    def _follow_download_jobs(self) -> None:
+        """Tell the page when the persisted queue changes: a job cancelled,
+        paused or resumed from anywhere (the phone included) shows at once."""
+        listen = getattr(self._download_queue, "add_change_listener", None)
+        if callable(listen) and not getattr(self, "_following_jobs", False):
+            self._following_jobs = True
+            # Ended before anyone listened: old news, not to be announced.
+            self._ended_jobs: set[str] = {
+                j.id
+                for j in self._download_queue.list_for(getattr(self, "owner", "") or "")
+                if _ended_without_running(j)
+            }
+            listen(self._on_download_job)
+
+    def _on_download_job(self, owner: str) -> None:
+        if owner != (getattr(self, "owner", "") or ""):
+            return
+        for job in self._download_queue.list_for(owner):
+            if job.id in self._ended_jobs and job.status.value in (
+                "queued",
+                "running",
+                "paused",
+            ):
+                # Brought back (a drop undone, a retry): its batch is open
+                # again and its next end is news.
+                self._ended_jobs.discard(job.id)
+                batch = (job.payload.get("config") or {}).get("batch_id")
+                if batch:
+                    self._open_batches.add(str(batch))
+                    self._recent_batches.pop(str(batch), None)
+            # Cancelled while it waited: its handler never runs, so nothing
+            # else would report it.
+            if _ended_without_running(job) and job.id not in self._ended_jobs:
+                self._ended_jobs.add(job.id)
+                config = job.payload.get("config") or {}
+                self._end_batch(
+                    config.get("batch_id"),
+                    job.id,
+                    dict.fromkeys(
+                        self._download_queue.dropped_results(job.id)[0], "dropped"
+                    ),
+                    "dropped",
+                    # A Stop's cancel_pending, not one job's Cancel.
+                    stopped=job.status.value == "failed",
+                    retry_keys=job.payload.get("retry_keys"),
+                )
+        self._push_safe("app_download_jobs_changed", {})
 
     def run_download_job(self, payload: dict) -> dict:
         """Runs one download job to the end, in the calling thread.
@@ -2179,15 +2904,65 @@ class MornyeAPI(
         dispatched it (see app_background_download_finished in app.js).
         """
         retry_keys = payload.get("retry_keys")
+        report: dict = {"results": {}, "stopped": False}
         try:
-            return self._run_download_job(payload)
+            return self._run_download_job(payload, report)
         finally:
             if retry_keys:
                 self._retries_in_flight().difference_update(retry_keys)
+            from .core.job_queue import current_job
 
-    def _run_download_job(self, payload: dict) -> dict:
+            job = current_job()
+            gone, unsure = job.dropped_results() if job else (set(), set())
+            for key in gone:
+                report["results"].setdefault(key, "dropped")
+            if unsure:
+                self.log(
+                    f"{len(unsure)} dropped song(s) could not be matched with "
+                    "what the link returned; they may have been downloaded.",
+                    "warn",
+                )
+            over = job is not None and job.paused_too_late()
+            rest = self._finish_batch_report(report, payload.get("config"), retry_keys)
+            if rest == "dropped" and payload.get("staged_id") and not over:
+                self._keep_unstarted(payload, report["results"])
+
+    def download_link_with_settings(
+        self, url: str, overrides: dict | None = None
+    ) -> dict:
+        """Downloads a whole link the way the page would, in the calling thread.
+
+        For downloads that arrive without the page (a queued REST job, an
+        Apple Shortcut): they used to run with MornyeConfig() plus the folder
+        layout, so quality, services, conversion, lyrics, metadata and Hi-Res
+        verification all fell back to their defaults whatever the Settings
+        page showed. Here the saved Settings are the config, as if the page
+        had sent them, and `overrides` (what the request itself asked for:
+        quality, services, network destination) go on top.
+        """
+        tracks = self._release_tracks(url)
+        if not tracks:
+            raise ValueError(f"Nothing to download at {url}")
+        config = dict(self.load_settings() or {})
+        config.update({k: v for k, v in (overrides or {}).items() if v is not None})
+        if (overrides or {}).get("services"):
+            # The page sends the first service as the preferred one; a saved
+            # preference from another order would put it back in front.
+            config["preferred_service"] = config["services"][0]
+        return self.run_download_job(
+            {
+                "indices": list(range(len(tracks))),
+                "tracks": [t.model_dump(mode="json") for t in tracks],
+                "source_url": url,
+                "whole": True,
+                "config": config,
+            }
+        )
+
+    def _run_download_job(self, payload: dict, report: dict | None = None) -> dict:
         from .core.models import TrackMetadata
 
+        report = {"results": {}, "stopped": False} if report is None else report
         indices = [int(i) for i in payload.get("indices") or []]
         raw_tracks = payload.get("tracks") or []
         if len(raw_tracks) != len(indices):
@@ -2208,6 +2983,7 @@ class MornyeAPI(
             listed = failed_tracks.listed_keys(getattr(self, "owner", "") or "")
             kept = [n for n, key in enumerate(retry_keys) if str(key) in listed]
             if not kept:
+                report["stopped"] = True
                 return {"tracks": 0}
             raw_tracks = [raw_tracks[n] for n in kept]
             indices = list(range(len(kept)))
@@ -2215,6 +2991,7 @@ class MornyeAPI(
             "_stop_generation", self._current_stop_generation()
         )
         if expected_generation != self._current_stop_generation():
+            report["stopped"] = report["halted"] = True
             raise RuntimeError("Cancelled before starting.")
         tracks = {
             i: TrackMetadata.model_validate(t)
@@ -2232,10 +3009,13 @@ class MornyeAPI(
             whole=bool(payload.get("whole")),
             playlist_name=str(payload.get("playlist_name") or ""),
             playlist_tracks=playlist_tracks,
+            m3u_owned=payload.get("m3u_owned"),
             collection_name=str(payload.get("collection_name") or ""),
             announce=payload.get("session") == self._session_id,
             is_retry=retry_keys is not None,
             expected_generation=expected_generation,
+            described=bool(payload.get("described")),
+            report=report,
         )
         return {"tracks": len(indices)}
 
@@ -2275,6 +3055,7 @@ class MornyeAPI(
         config,
         *,
         expected_generation: int | None = None,
+        report: dict | None = None,
         **batch,
     ) -> None:
         """Runs one batch start to finish, never overlapping another one.
@@ -2285,17 +3066,59 @@ class MornyeAPI(
         that would not build — would otherwise leave it held, and every
         later download in the process would wait on it forever.
         """
+        # Run straight from download_tracks, this reports the batch itself.
+        own = report is None
+        if report is None:
+            report = {"results": {}, "stopped": False}
+        results = report["results"]
         with self._active_download_events_lock:
-            if (
+            stale = (
                 expected_generation is not None
                 and expected_generation != self._stop_generation
-            ):
-                self.log("Download stopped before it started.", "warning")
-                return
+            )
+        if stale:
+            report["stopped"] = report["halted"] = True
+            self.log("Download stopped before it started.", "warning")
+            if own:
+                self._finish_batch_report(report, config)
+            return
+        with self._active_download_events_lock:
+            generation = self._stop_generation
+            if expected_generation is not None:
+                generation = expected_generation
             stop_event = threading.Event()
             finish_event = threading.Event()
             self._active_download_events.add(stop_event)
             self._active_finish_events.add(finish_event)
+        from .core.job_queue import current_job, track_names
+
+        # The page knows each track by the job's name for it, not by the id
+        # the downloader may have looked up (a player playlist sends none).
+        names = track_names(
+            [
+                {"id": t.id, "external_url": t.external_url}
+                for t in (batch.get("tracks_by_index") or {}).values()
+            ]
+        )
+
+        def outcomes(result: Any, metadata: Any) -> None:
+            if result.skipped:
+                state = "skipped"
+            elif result.success:
+                state = "done"
+            elif stop_event.is_set():
+                return  # cut off, not a failure of the track
+            else:
+                state = "failed"
+            key = names.get(metadata.id) or names.get(metadata.external_url)
+            results[key or metadata.id or metadata.external_url] = state
+
+        job = current_job()
+        if job is not None:
+            # A queued job (run_download_job, in the queue's worker): its own
+            # Cancel stops this batch, its Pause lets it finish what is in
+            # flight (core/job_queue.py, JobControl).
+            job.bind(stop=stop_event.set, finish=finish_event.set)
         lock_acquired = False
         try:
             self._await_download_slot(selected_indices)
@@ -2303,26 +3126,108 @@ class MornyeAPI(
             if stop_event.is_set() or finish_event.is_set():
                 self.log("Download stopped before it started.", "warning")
                 return
-            # Settings the page does not send (timeout_s, save_lrc, …) come
-            # from MORNYE_<SETTING> when the container sets them; whatever
-            # the page did send wins (core/env_settings.py).
+            # Environment values remain authoritative even when a page sends
+            # stale settings it loaded before the container was reconfigured.
             if isinstance(config, dict):
-                from .core.env_settings import gui_env_defaults
+                from .core.env_settings import merge_gui_settings
 
-                config = {**gui_env_defaults(), **config}
-            self._run_download_batch(
-                selected_indices,
-                config,
-                stop_event=stop_event,
-                finish_event=finish_event,
-                **batch,
-            )
+                config = merge_gui_settings(config)
+                if getattr(self, "account_roots", None) is not None:
+                    config = self.account_config(config)
+            from .core.progress import batch_tag
+
+            batch_id = config.get("batch_id") if isinstance(config, dict) else None
+            job_id = job.job_id if job else None
+            self._live_batch = {
+                "batch": batch_id,
+                "job": job_id,
+                "results": results,
+                "sent": {},
+            }
+            with batch_tag(getattr(self, "owner", "") or "", batch_id, job_id):
+                self._run_download_batch(
+                    selected_indices,
+                    config,
+                    stop_event=stop_event,
+                    finish_event=finish_event,
+                    outcomes=outcomes,
+                    **batch,
+                )
         finally:
+            report["stopped"] = stop_event.is_set() or finish_event.is_set()
+            report["halted"] = generation != self._current_stop_generation()
             if lock_acquired:
+                self._live_batch = None
                 self._download_lock.release()
             with self._active_download_events_lock:
                 self._active_download_events.discard(stop_event)
                 self._active_finish_events.discard(finish_event)
+            if own:
+                self._finish_batch_report(report, config)
+
+    def get_download_queue(self) -> dict:
+        """The downloads still waiting or running in the persisted queue.
+
+        A page reloaded in --web mode starts with an empty Queue while the
+        backend keeps working through these (issue #309); the page rebuilds
+        its rows from this. Only what a row shows goes out: the payload also
+        holds the download config, which the page has no use for here.
+        """
+        # Read first: a batch ending meanwhile is then in both, not in neither.
+        state: dict[str, Any] = {
+            key: value
+            for key, value in (
+                ("open", list(getattr(self, "_open_batches", ()))),
+                ("ended", list(getattr(self, "_recent_batches", {}).values())),
+            )
+            if value
+        }
+        queue = self._download_queue
+        # Whether pause, order and drop work on these downloads.
+        state["controls"] = callable(getattr(queue, "drop_tracks", None))
+        if queue is None:
+            return {"jobs": [], **state}
+        self._follow_download_jobs()
+        jobs = []
+        listed = getattr(queue, "in_run_order", queue.list_for)
+        pause_requested = getattr(queue, "pause_requested", None)
+        for job in listed(getattr(self, "owner", "") or ""):
+            if job.status.value not in ("queued", "running", "paused"):
+                continue
+            # Dropped or already over: neither is waiting.
+            left_out = set(job.payload.get("_dropped") or ())
+            left_out.update(job.payload.get("_finished") or ())
+            tracks = []
+            for n, raw in enumerate(job.payload.get("tracks") or []):
+                if not isinstance(raw, dict):
+                    continue
+                if str(raw.get("id") or raw.get("external_url")) in left_out:
+                    continue
+                artists = raw.get("artists") or raw.get("artist") or ""
+                if isinstance(artists, list):
+                    artists = ", ".join(str(a) for a in artists)
+                tracks.append(
+                    {
+                        "id": str(raw.get("id") or raw.get("external_url") or ""),
+                        "title": str(raw.get("title") or ""),
+                        "artist": str(artists),
+                        "album": str(raw.get("album") or ""),
+                        # Its place in the job, the ones left out included.
+                        "n": n,
+                    }
+                )
+            jobs.append(
+                {
+                    "id": job.id,
+                    "status": job.status.value,
+                    "pausing": job.status.value == "running"
+                    and callable(pause_requested)
+                    and pause_requested(job.id),
+                    "batch": (job.payload.get("config") or {}).get("batch_id"),
+                    "tracks": tracks,
+                }
+            )
+        return {"jobs": jobs, **state}
 
     def stop_all_downloads(self) -> dict[str, int | bool]:
         """Stop current batches and cancel this account's queued downloads."""
@@ -2337,6 +3242,8 @@ class MornyeAPI(
                 if callable(getattr(queue, "cancel_pending", None))
                 else 0
             )
+            if callable(getattr(queue, "mark_stopped", None)):
+                queue.mark_stopped(getattr(self, "owner", "") or "")
         self.log(
             f"Stopping {len(active)} active download(s); cancelled "
             f"{cancelled_pending} queued download(s).",
@@ -2369,6 +3276,8 @@ class MornyeAPI(
                 if callable(getattr(queue, "cancel_pending", None))
                 else 0
             )
+            if callable(getattr(queue, "mark_stopped", None)):
+                queue.mark_stopped(getattr(self, "owner", "") or "")
         self.log(
             f"Finishing the tracks in progress in {len(active)} download(s); "
             f"nothing else will start. Cancelled {cancelled_pending} queued "
@@ -2434,11 +3343,14 @@ class MornyeAPI(
         whole: bool | None = None,
         playlist_name: str = "",
         playlist_tracks: list | None = None,
+        m3u_owned: dict | None = None,
         collection_name: str | None = None,
         announce: bool = True,
         is_retry: bool = False,
+        described: bool = False,
         stop_event: threading.Event | None = None,
         finish_event: threading.Event | None = None,
+        outcomes: Any = None,
     ) -> None:
         """One batch, start to finish.
 
@@ -2449,6 +3361,11 @@ class MornyeAPI(
         app_background_download_finished instead of app_download_finished.
         `is_retry` keeps the failure list from growing back: a retry only
         updates the rows still listed (core/failed_tracks.py).
+        `described` marks tracks that arrived fully described (title,
+        artists, album, ISRC, the service they came from), the songs a
+        paired phone sends over Mornye Link: they are downloaded from that
+        metadata instead of being looked up again through a link, which a
+        track known only by another service's id does not have.
         """
         self._download_active.set()
         from .client import _CleanConsoleFormatter
@@ -2500,6 +3417,8 @@ class MornyeAPI(
         staging_dir = None
         download_output_dir = self.download_dir
 
+        # Set when a network delivery has downloads still to account for.
+        undelivered: Callable[[str], None] | None = None
         try:
             if destination_id:
                 from .core.network_destinations import (
@@ -2646,6 +3565,7 @@ class MornyeAPI(
             # anything else, missing included, leaves it off.
             redownload_fake_hires = config.get("redownload_fake_hires") is True
             verify_hires = config.get("verify_hires") is True or redownload_fake_hires
+            check_clean_edits = config.get("check_clean_edits") is True
             track_max_retries = int(config.get("track_max_retries", 0))
             # The GUI had no equivalent of --max-concurrent, so every
             # download ran at client.Mornye's default of 2 no matter what
@@ -2686,11 +3606,24 @@ class MornyeAPI(
             loop_val = config.get("loop", None)
             loop_minutes = int(loop_val) if loop_val else None
 
+            source = self.current_url if source_url is None else source_url
+            # A song found through the YouTube search downloads through
+            # YouTube only: no other service, preference or fallback. Its
+            # audio is lossy whatever is asked for, so a strict Lossless
+            # setting would turn down the only file it can give.
+            from .core.source_services import services_for_source
+
+            forced_services = services_for_source(source)
+            if forced_services is not None:
+                services = forced_services
+                preferred_service = forced_services[0]
+                fallback_services = False
+                allow_fallback = True
+
             if not services:
                 self.log("Error: select at least one service.", "error")
                 return
 
-            source = self.current_url if source_url is None else source_url
             collection_url = (source or "").strip()
             # A track list loaded from a CSV has no collection URL to stand
             # for it (see api_mixins/csv_import.py), so the whole-collection
@@ -2712,6 +3645,10 @@ class MornyeAPI(
                     [int(i) for i in selected_indices], self.current_tracks
                 )
             )
+            from .core.job_queue import current_job
+
+            queued_job = current_job()
+            left_out = 0
             if from_a_link and whole_list:
                 urls_to_download = [collection_url]
                 self.log("Downloading entire album/playlist…", "debug")
@@ -2723,7 +3660,7 @@ class MornyeAPI(
                 # whole URL and minted `music.apple.com/track/{id}`, a path
                 # Apple Music does not have and the parser rejects.
                 from .core.models import TrackMetadata
-                from .core.tracklist import track_url
+                from .core.tracklist import described_track_key, track_url
 
                 for i in selected_indices:
                     t = (
@@ -2731,8 +3668,24 @@ class MornyeAPI(
                         if tracks_by_index is not None
                         else self.current_tracks[i]
                     )
+                    # Dropped before the batch got here: not looked up at all.
+                    if queued_job is not None and queued_job.leave_out(
+                        str(getattr(t, "id", "") or ""),
+                        str(getattr(t, "external_url", "") or ""),
+                    ):
+                        left_out += 1
+                        continue
                     t_url = track_url(t, source)
-                    if t_url:
+                    if described and isinstance(t, TrackMetadata):
+                        # Its own link, or none: track_url() would read an
+                        # id from another service (an Amazon ASIN) as a
+                        # Spotify one and mint a link that does not exist.
+                        # Nothing is looked up again either way: the
+                        # metadata it came with is what is downloaded.
+                        t_url = t.external_url or described_track_key(t, i)
+                        urls_to_download.append(t_url)
+                        prefetched[t_url] = t
+                    elif t_url:
                         urls_to_download.append(t_url)
                         if from_a_link and isinstance(t, TrackMetadata):
                             prefetched[t_url] = t
@@ -2752,6 +3705,18 @@ class MornyeAPI(
                         "link — see the Logs view for which.",
                         "warn",
                     )
+
+            if not urls_to_download and left_out and not unresolved:
+                # Every song dropped: over, with nothing wrong.
+                if staging_dir is not None:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                if announce:
+                    self._push("app_download_finished", True, list(selected_indices))
+                else:
+                    self._push(
+                        "app_background_download_finished", True, len(selected_indices)
+                    )
+                return
 
             if not urls_to_download:
                 self.log("No valid URLs to download.", "error")
@@ -2810,7 +3775,27 @@ class MornyeAPI(
                 only_existing=is_retry,
             )
             deferred_download_hooks: list[tuple[Any, Any]] = []
-            post_delivery_hooks = [log_hook, failed_hook]
+
+            def unless_cut_off(hook: Any) -> Any:
+                # A track a Stop cut off, or never let start, did not fail:
+                # it is simply not downloaded.
+                def run(result: Any, metadata: Any) -> Any:
+                    if result.success or not (stop_event and stop_event.is_set()):
+                        return hook(result, metadata)
+                    return None
+
+                return run
+
+            post_delivery_hooks = [
+                unless_cut_off(log_hook),
+                unless_cut_off(failed_hook),
+            ]
+            if outcomes is not None:
+                post_delivery_hooks.append(outcomes)
+            if queued_job is not None:
+                # "7 of 12" for the queued job this batch is (Mornye Link's
+                # downloads.jobs reads it).
+                post_delivery_hooks.append(queued_job.track_finished)
             # Notifications configured by the environment (MORNYE_NOTIFY and
             # friends): a GUI or --web download has no --notify flag, and a
             # container is exactly where nobody watches the run (issue #254).
@@ -2828,6 +3813,19 @@ class MornyeAPI(
                     deferred_download_hooks.append((result, metadata))
 
                 download_hooks = [defer_download_hook]
+
+                def undelivered(error: str) -> None:
+                    from .core.hooks import run_hooks
+
+                    async def run() -> None:
+                        for result, metadata in deferred_download_hooks:
+                            if result.success and not result.skipped:
+                                result.success, result.file_path = False, None
+                                result.error = f"Network delivery failed: {error}"
+                            await run_hooks(post_delivery_hooks, result, metadata)
+
+                    run_sync(run())
+
             else:
                 download_hooks = cast(Any, post_delivery_hooks)
 
@@ -2859,6 +3857,7 @@ class MornyeAPI(
                 create_playlist_subfolders=create_playlist_subfolders,
                 m3u_format=str(config.get("m3u_format") or "m3u8"),
                 m3u_playlist_tracks=playlist_tracks or None,
+                m3u_owned_paths=m3u_owned,
                 library_dir=library_dir,
                 library_scan_dirs=library_scan_dirs_from(
                     config.get("library_scan_dirs")
@@ -2895,9 +3894,12 @@ class MornyeAPI(
                 max_concurrent_downloads=max_concurrent,
                 verify_hires=verify_hires,
                 redownload_fake_hires=redownload_fake_hires,
+                check_clean_edits=check_clean_edits,
                 timeout_s=timeout_s,
                 stop_event=stop_event,
                 finish_event=finish_event,
+                claim_track=queued_job.claim_track if queued_job else None,
+                leave_out=queued_job.leave_out if queued_job else None,
                 metadata_delay_min_s=metadata_delay[0],
                 metadata_delay_max_s=metadata_delay[1],
                 provider_delay_min_s=provider_delay[0],
@@ -2983,6 +3985,7 @@ class MornyeAPI(
                     for result, metadata in deferred_download_hooks:
                         await run_hooks(post_delivery_hooks, result, metadata)
 
+                undelivered = None
                 run_sync(run_deferred_download_hooks())
                 if post_download_action != "none":
                     from .application.batch_finalizer import BatchFinalizer
@@ -3022,7 +4025,11 @@ class MornyeAPI(
             nothing_saved = (
                 report is not None
                 and report.success_count == 0
-                and (report.failed or report.total == 0)
+                and (
+                    report.failed
+                    # Nothing tried because every song was dropped is not it.
+                    or (report.total == 0 and not (queued_job and queued_job.dropped()))
+                )
             )
             if nothing_saved:
                 # Say so: "All tracks saved" after zero downloads read as
@@ -3033,11 +4040,22 @@ class MornyeAPI(
                     else "no provider returned the track"
                 )
                 self.set_progress("Nothing downloaded.")
-                self.log(f"Nothing was downloaded — {reason}", "error")
+                # Songs the provider simply does not have are a warning: the
+                # batch did what it could, nothing broke.
+                self.log(
+                    f"Nothing was downloaded — {reason}",
+                    "warn" if _only_not_found(report) else "error",
+                )
                 with contextlib.suppress(Exception):
                     if announce:
                         self._push(
                             "app_download_finished", False, list(selected_indices)
+                        )
+                    else:
+                        self._push(
+                            "app_background_download_finished",
+                            _only_not_found(report),
+                            len(selected_indices),
                         )
                 return
             self.set_progress("Complete!")
@@ -3055,7 +4073,12 @@ class MornyeAPI(
                 )
 
         except Exception as e:
-            self.log(f"Download error: {e!s}", "error")
+            from .core.errors import NOT_FOUND_KINDS, MornyeError
+
+            not_found = isinstance(e, MornyeError) and e.kind in NOT_FOUND_KINDS
+            if undelivered is not None:
+                undelivered(str(e))
+            self.log(f"Download error: {e!s}", "warn" if not_found else "error")
             if staging_dir is not None and staging_dir.exists():
                 self.log(
                     "Local staged files were retained for retry. "
@@ -3067,8 +4090,12 @@ class MornyeAPI(
             if announce:
                 self._push("app_download_finished", False, list(selected_indices))
             else:
+                # A song not found already said so as a warning; "Background
+                # download failed" on top would read as a broken run.
                 self._push(
-                    "app_background_download_finished", False, len(selected_indices)
+                    "app_background_download_finished",
+                    not_found,
+                    len(selected_indices),
                 )
             if destination_id and self._download_queue is not None:
                 raise
@@ -3104,11 +4131,8 @@ class MornyeAPI(
 
     def _download_stats_monitor(self, stop_event) -> None:
         try:
-            from .core.progress import DownloadManager
-
-            manager = DownloadManager()
             while not stop_event.wait(0.25):
-                self._push_download_stats(manager.get_stats_sync())
+                self._push_download_stats()
         except Exception:
             _quiet_log.debug(
                 "Download stats monitor stopped on an error", exc_info=True
@@ -3121,8 +4145,10 @@ class MornyeAPI(
             if stats is None:
                 from .core.progress import DownloadManager
 
-                stats = DownloadManager().get_stats_sync()
+                owner = getattr(self, "owner", "") or ""
+                stats = DownloadManager().get_stats_sync(owner)
             self._push("app_update_download_stats", stats)
+            self._push_new_results()
         except Exception:
             _quiet_log.debug("Could not push the download stats", exc_info=True)
 
@@ -3144,10 +4170,12 @@ class MornyeAPI(
                 }
                 for r in results
             ]
-            ok_providers = [r.provider for r in results if r.ok]
+            # Only the lyrics servers' share of the check: as a toast it gave
+            # a count ("6/8") that the System tab's total, which also waits
+            # for the extensions, then contradicted. The Logs keep it.
             self.log(
-                f"Health check — {len([r for r in results if r.ok])}/{len(results)} endpoints OK.",
-                "ok" if ok_providers else "error",
+                f"Health check — {len([r for r in results if r.ok])}/{len(results)} lyrics endpoints OK.",
+                "debug",
             )
             self._push("updateHealthResults", data)
         except ImportError:
@@ -3175,6 +4203,11 @@ def _pick_gui_port() -> int | None:
 
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            # As the server itself does: without it, a port left in TIME_WAIT
+            # by a window closed under a minute ago looks busy. On Windows the
+            # option would also accept a port another program is using.
+            if sys.platform != "win32":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("127.0.0.1", GUI_HTTP_PORT))
     except OSError:
         return None
@@ -3282,6 +4315,19 @@ def _activate_macos_app() -> None:
         AppHelper.callAfter(_activate)
 
 
+def _attach_desktop_queue(api: MornyeAPI) -> None:
+    """The window's download queue: in memory, so closing the window still
+    loses what was waiting, and one batch at a time, as _download_lock has it.
+    It gives Pause, Cancel and order the same path as --web. Not handed to the
+    phone link, which offers its download ops only on --web."""
+    from .core.job_queue import JobQueue
+
+    api._download_queue = JobQueue(
+        handler=api.run_download_job, workers=1, max_pending_per_owner=None
+    )
+    api._download_queue_in_memory = True
+
+
 def run_gui() -> None:
     configure_console_logging(saved_log_level())
     _enable_macos_first_click()
@@ -3293,6 +4339,8 @@ def run_gui() -> None:
     window_icon = apply_desktop_branding()
     _purge_webview_http_cache()
     api = MornyeAPI()
+    api._restore_download_dir()
+    _attach_desktop_queue(api)
 
     # Try several candidate locations for the frontend files to be robust
     candidates = []
@@ -3349,6 +4397,16 @@ def run_gui() -> None:
         msg = f"index.html not found. Tried: {candidates}"
         raise FileNotFoundError(msg)
 
+    if sys.platform == "darwin":
+        # pywebview's own titlebar drag puts the window at
+        # screenX/Y - clientX/Y. clientX/Y are CSS pixels and screenX/Y are
+        # screen points, which only agree at pageZoom 1: under the 'large'
+        # density (1.15) the window jumped down and right on the first move,
+        # by the cursor's offset into the window times the zoom minus one.
+        # config.js drags the window itself from screen deltas, so the
+        # built-in handler is pointed at a selector nothing carries.
+        webview.settings["DRAG_REGION_SELECTOR"] = ".mornye-pywebview-drag-unused"
+
     window = webview.create_window(
         "Mornye",
         url=html_path,
@@ -3361,6 +4419,11 @@ def run_gui() -> None:
         background_color="#0d0d0d",  # v2 ground, dark: no flash before CSS
     )
     api.set_window(window)
+    from .desktop_icon import start_desktop_progress
+
+    api._desktop_progress = start_desktop_progress(
+        api._download_queue, window, owner=api.owner
+    )
     if window is not None:
         window.events.loaded += api._on_loaded
         window.events.shown += _activate_macos_app
@@ -3394,16 +4457,33 @@ def run_gui() -> None:
     with contextlib.suppress(Exception):
         Path(storage_path).mkdir(parents=True, exist_ok=True)
 
+    # A stable origin also means the web view's HTTP cache outlives an
+    # update: the window kept running the previous version's frontend.
+    # The server now sends it as never cached, and a cache filled before
+    # the frontend changed is dropped here (gui_http.py).
+    from . import __version__
+    from .gui_http import NoStoreBottleServer, clear_stale_webview_cache
+
+    with contextlib.suppress(Exception):
+        if clear_stale_webview_cache(storage_path, html_path, __version__):
+            _quiet_log.info("frontend changed: cleared the window's HTTP cache")
+
     try:
         webview.start(
             http_server=True,
             http_port=_pick_gui_port(),
+            server=NoStoreBottleServer,
             private_mode=False,
             storage_path=storage_path,
             icon=window_icon,
         )
     finally:
+        if api._desktop_progress is not None:
+            api._desktop_progress.close()
         api._close_native_player()
+        from .link_server import close_link_transfers
+
+        close_link_transfers()
 
 
 if __name__ == "__main__":
