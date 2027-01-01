@@ -272,6 +272,7 @@ function renderAndroidEngineNotes() {
 
 function updateEngineControls(engine, currentService, currentQuality) {
   updateYoutubeSignInVisibility(engine);
+  $("monochromePlayerRow")?.classList.toggle("hidden", engine !== "monochrome");
   $("torrentPlaybackCandidatesRow")?.classList.toggle("hidden", engine !== "torrent");
   $("torrentPrefetchCandidatesRow")?.classList.toggle("hidden", engine !== "torrent");
   $("torrentMetadataTimeoutRow")?.classList.toggle("hidden", engine !== "torrent");
@@ -3634,7 +3635,7 @@ function isActiveJobStreamUrl(url) {
 }
 
 function isMonochromeDirectStreamUrl(url) {
-  return typeof url === "string" && /^https:\/\/tracks\.monochrome\.st\/track\/\d+/.test(url);
+  return typeof url === "string" && /^https:\/\/(?:apiv2\.monochrome\.st\/default|tracks\.monochrome\.st)\/track\/[0-9]+(?:[?#].*)?$/.test(url);
 }
 
 // WebView and native playback share one buffered fetch. Sync reads this
@@ -7819,6 +7820,12 @@ async function renderSettings() {
     }
     $("downloadService").disabled = false;
     renderAndroidEngineNotes();
+  }
+  if (IS_ANDROID && window.MindinguflacAndroid?.openExternal && $("monochromePlayerLink")) {
+    $("monochromePlayerLink").onclick = event => {
+      event.preventDefault();
+      window.MindinguflacAndroid.openExternal("https://monochrome.st/");
+    };
   }
   $("downloadEngine").value = engine;
   $("torrentPlaybackCandidates").value = state.settings.torrent_playback_candidates ?? 3;

@@ -6,18 +6,36 @@ import threading
 import time
 import unicodedata
 import urllib.parse
-import uuid
 from pathlib import Path
 
 
-# The older .tf / .wtf instance list is stale. The live monochrome.st client
-# currently falls back to this working catalog API; its current instance-list
-# URL array is empty, so there are no verified official API mirrors to rotate
-# through. Keep the retry loop generic for when the project publishes a live
-# list again, but never guess at stale mirror hosts.
-_INSTANCES = (("https://tracks.monochrome.st", "https://monochrome.st"),)
-_USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
-               "(KHTML, like Gecko) Version/27.0 Safari/605.1.15")
+_CATALOG_BASE = "https://apiv2.monochrome.st/catalog"
+_STREAM_BASE = "https://apiv2.monochrome.st/default"
+_INSTANCES = ((_CATALOG_BASE, _STREAM_BASE),)
+_SITE = "https://monochrome.st"
+_USER_AGENT = "Mindinguflac"
+
+
+class CatalogUnavailable(RuntimeError):
+    """The response applies to the catalog as a whole."""
+
+
+def canonical_stream_url(value: str) -> str:
+    """Translate persisted v1 URLs and discard client-side cache-busting queries."""
+    try:
+        parts = urllib.parse.urlsplit(str(value or ""))
+    except ValueError:
+        return ""
+    if parts.scheme != "https":
+        return ""
+    if parts.netloc == "tracks.monochrome.st":
+        match = re.fullmatch(r"/track/([0-9]+)", parts.path)
+    elif parts.netloc == "apiv2.monochrome.st":
+        match = re.fullmatch(r"/default/track/([0-9]+)", parts.path)
+    else:
+        return ""
+    return f"{_STREAM_BASE}/track/{match[1]}" if match else ""
+
 
 # Monochrome answers abusive-looking clients with 429 and escalates to 403.
 # Retrying immediately only extends the block, so a rejected stream pauses the
@@ -72,45 +90,8 @@ def stream_block_reason() -> str:
     return f"Monochrome refused streams (HTTP {label}); retrying it in {minutes} min"
 
 
-def stream_request_headers(site_origin: str = _INSTANCES[0][1]) -> dict[str, str]:
-    """Headers Safari's <audio> element sends for a Monochrome track.
-
-    Mirrors a captured healthy 206 response from the web player: audio
-    destination, no Referer, and a per-playback session id. Connection is
-    omitted because it is illegal in HTTP/2.
-    """
-    return {
-        "Accept": "*/*",
-        "Accept-Encoding": "identity",
-        "Accept-Language": "en-GB,en;q=0.9",
-        "Origin": site_origin,
-        "Sec-Fetch-Dest": "audio",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-site",
-        "User-Agent": _USER_AGENT,
-        "X-Playback-Session-Id": str(uuid.uuid4()).upper(),
-    }
-
-
-def _headers(site_origin: str, *, audio: bool = False) -> dict[str, str]:
-    headers = {
-        "Accept": "*/*" if audio else "application/json",
-        "Origin": site_origin,
-        "User-Agent": _USER_AGENT,
-        "Accept-Language": "en-GB,en;q=0.9",
-        "Sec-Fetch-Dest": "audio" if audio else "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-site",
-    }
-    if audio:
-        headers.update({
-            "Accept-Encoding": "identity",
-            "Connection": "Keep-Alive",
-            "Sec-Fetch-Dest": "audio",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-site",
-        })
-    return headers
+def stream_request_headers() -> dict[str, str]:
+    return {"Accept": "audio/flac, application/octet-stream", "Accept-Encoding": "identity", "User-Agent": _USER_AGENT}
 
 
 def _decode_error(path: Path) -> str:
@@ -154,13 +135,13 @@ def _artists(item: dict) -> list[str]:
     names = []
     for value in values:
         if isinstance(value, dict):
-            value = value.get("name")
+            value = value.get("name") or value.get("displayName")
         if value:
             names.append(str(value))
     for key in ("artist", "performer"):
         value = item.get(key)
         if isinstance(value, dict):
-            value = value.get("name")
+            value = value.get("name") or value.get("displayName")
         if value:
             names.append(str(value))
     return names
@@ -518,19 +499,20 @@ def _resolve_version(items: list[dict], match: dict | None, title: str, artist: 
     return None, "the requested version (per MusicBrainz) is not on Monochrome"
 
 
-def _search_items(requests_module, query: str, limit: int = 50, *, api_base: str | None = None,
-                  site_origin: str | None = None) -> list[dict]:
-    api_base = api_base or _INSTANCES[0][0]
-    site_origin = site_origin or _INSTANCES[0][1]
-    response = requests_module.get(
-        f"{api_base}/search/tracks",
-        params={"q": query, "limit": max(1, min(int(limit), 100))},
-        headers=_headers(site_origin),
-        # Healthy browser searches have taken over 30 s, and upstream responses
-        # can take over a minute. Match the browser's patience instead of
-        # aborting valid catalog lookups after 20 s.
-        timeout=(10, 120),
-    )
+def _search_items(requests_module, query: str, limit: int = 50, *, api_base: str = _CATALOG_BASE) -> list[dict]:
+    import requests
+
+    try:
+        response = requests_module.get(
+            f"{api_base}/search/tracks",
+            params={"q": query, "limit": max(1, min(int(limit), 100))},
+            headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
+            timeout=(5, 12),
+        )
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        raise CatalogUnavailable("Monochrome catalog did not respond. Try again later.") from exc
+    if response.status_code in (401, 403, 410, 429) or response.status_code >= 500:
+        raise CatalogUnavailable(f"Monochrome catalog unavailable (HTTP {response.status_code}). Open monochrome.st or try again later.")
     response.raise_for_status()
     payload = response.json()
     tracks = payload.get("tracks", []) if isinstance(payload, dict) else []
@@ -602,12 +584,8 @@ def run(output_dir: Path, job: dict, manager) -> None:
 
     # Only reuse a source already matched and retained by the job manager.
     # A known playback URL needs no second catalog lookup.
-    parsed = urllib.parse.urlparse(str(job.get("resolved_url") or ""))
-    allowed = {urllib.parse.urlparse(base).netloc for base, _ in _INSTANCES}
-    if (job.get("mode") == "download" and job.get("source_recording")
-            and parsed.scheme == "https" and parsed.netloc in allowed
-            and re.fullmatch(r"/track/[0-9]+", parsed.path)):
-        url = f"https://{parsed.netloc}{parsed.path}"
+    url = canonical_stream_url(job.get("resolved_url", ""))
+    if job.get("mode") == "download" and job.get("source_recording") and url:
         path = _save_resolved_stream(output_dir, job, manager, url)
         _finish_saved_stream(job, manager, url, path)
         return
@@ -641,14 +619,14 @@ def run(output_dir: Path, job: dict, manager) -> None:
     failures = []
     stream_url = ""
     selected = None
-    for api_base, site_origin in _INSTANCES:
+    for api_base, stream_base in _INSTANCES:
         try:
             items = []
             match = None
             search_errors = []
             for query in queries:
                 try:
-                    found = _search_items(requests, query, api_base=api_base, site_origin=site_origin)
+                    found = _search_items(requests, query, api_base=api_base)
                     items.extend(found)
                     match = _select_matching_item(items, title, artist, isrc, duration_ms)
                     # Stop early only on a definitive ISRC hit; otherwise run
@@ -656,6 +634,8 @@ def run(output_dir: Path, job: dict, manager) -> None:
                     # version check below must see.
                     if match is not None and (not isrc or _norm(match.get("isrc")) == _norm(isrc)):
                         break
+                except CatalogUnavailable:
+                    raise
                 except Exception as exc:
                     search_errors.append(f"query {query!r}: {exc}")
             normalized_query = f"{_norm(title)} {_norm(artist)}".strip()
@@ -664,8 +644,10 @@ def run(output_dir: Path, job: dict, manager) -> None:
                 # ellipses, quotes and punctuation. Retry a token-only query;
                 # selection still requires the same recording identity.
                 try:
-                    items.extend(_search_items(requests, normalized_query, api_base=api_base, site_origin=site_origin))
+                    items.extend(_search_items(requests, normalized_query, api_base=api_base))
                     match = _select_matching_item(items, title, artist, isrc, duration_ms)
+                except CatalogUnavailable:
+                    raise
                 except Exception as exc:
                     search_errors.append(f"normalized query: {exc}")
             refused = ""
@@ -688,7 +670,7 @@ def run(output_dir: Path, job: dict, manager) -> None:
             if not track_id.isdigit():
                 failures.append(f"{api_base}: invalid track ID")
                 continue
-            candidate_url = f"{api_base}/track/{urllib.parse.quote(track_id, safe='')}"
+            candidate_url = f"{stream_base}/track/{urllib.parse.quote(track_id, safe='')}"
             with manager._lock:
                 job["source_recording"] = {
                     "title": str(match.get("title") or title), "artist": " / ".join(_artists(match)) or artist,
@@ -715,11 +697,11 @@ def run(output_dir: Path, job: dict, manager) -> None:
                 manager._append_cache_event(job, "provider", f"{message} (ISRC {resolved_isrc})")
             if job.get("mode", "stream") == "stream":
                 manager._append_cache_event(job, "provider",
-                    f"Monochrome matched {match.get('title')} — {' / '.join(_artists(match))} at {site_origin}; streaming directly")
+                    f"Monochrome matched {match.get('title')} — {' / '.join(_artists(match))} at {_SITE}; streaming directly")
                 with manager._lock:
                     job["resolved_url"] = candidate_url
                     job["direct_stream"] = True
-                    job["active_stream_origin"] = site_origin
+                    job["active_stream_origin"] = _SITE
                     job["progress"] = 100
                     job["status"] = "finished"
                     job["last_status"] = "Streaming directly from Monochrome"
@@ -735,6 +717,8 @@ def run(output_dir: Path, job: dict, manager) -> None:
                     raise
                 failures.append(f"{api_base}: download failed ({exc})")
 
+        except CatalogUnavailable:
+            raise
         except Exception as exc:
             if str(exc) == "Download cancelled":
                 raise

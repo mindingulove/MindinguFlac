@@ -450,12 +450,7 @@ class _AndroidHttpSession:
 class _MonochromeFetch:
     """Download one Monochrome track once, into a temp file all decoders share.
 
-    ffmpeg's HTTP client is HTTP/1.1-only, and Monochrome's storage proxy
-    answers those requests with HTTP 400 (IncompleteBody) or tarpits them.
-    curl_cffi speaks HTTP/2 with Safari's TLS fingerprint, like the web
-    player. Seeks and decoder restarts re-read this file instead of opening a
-    new connection, which keeps each track to a single request against
-    Monochrome's tight per-IP rate limit.
+    Seeks and decoder restarts reuse the same buffered HTTP/2 transfer.
     """
 
     def __init__(self, url: str) -> None:
@@ -478,25 +473,13 @@ class _MonochromeFetch:
 
     def _session(self):
         if _on_android():
-            # No curl_cffi on the phone, and httpx's Python TLS handshake gets
-            # 403 from Monochrome; ExoPlayer's OkHttp client is accepted.
             return _AndroidHttpSession()
-        try:
-            from curl_cffi import requests as curl_requests
-            # Session.stream also exists in curl_cffi. It must inherit an
-            # explicit timeout: otherwise this branch silently uses its 30 s
-            # default while the get() branch below used a different timeout.
-            return curl_requests.Session(impersonate="safari", timeout=(20, 180))
-        except Exception:
-            import httpx  # HTTP/2 fallback when curl_cffi is unavailable
-            return httpx.Client(http2=True, follow_redirects=True, timeout=httpx.Timeout(20.0, read=180.0))
+        import httpx
+        return httpx.Client(http2=True, follow_redirects=True, timeout=httpx.Timeout(20.0, read=180.0))
 
     def _headers(self, offset: int) -> dict:
-        try:
-            import backend_monochrome
-            headers = backend_monochrome.stream_request_headers()
-        except Exception:
-            headers = {"Origin": "https://monochrome.st", "Referer": "https://monochrome.st/"}
+        from backend_monochrome import stream_request_headers
+        headers = stream_request_headers()
         headers["Range"] = f"bytes={offset}-"
         return headers
 
@@ -1050,7 +1033,9 @@ class NativeAudioManager:
         """
         if sys.platform not in ("darwin", "win32") and not _on_android():
             return {"ok": False, "error": "Direct native streaming is only available on macOS, Windows and Android"}
-        if not url or not url.startswith("https://tracks.monochrome.st/track/"):
+        from backend_monochrome import canonical_stream_url
+        url = canonical_stream_url(url)
+        if not url:
             return {"ok": False, "error": "Unsupported native stream URL"}
         try:
             import backend_monochrome

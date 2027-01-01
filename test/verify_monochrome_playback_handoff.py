@@ -7,6 +7,8 @@ SOURCE = (ROOT / "static/app.js").read_text()
 start = SOURCE.index("function tryStartAudio(")
 end = SOURCE.index("// ---------------------------------------------------------------------------\n// Search & Suggestions", start)
 try_start_audio = SOURCE[start:end]
+url_check = SOURCE[SOURCE.index("function isMonochromeDirectStreamUrl("):SOURCE.index("function browserAudioStreamUrl(")]
+audio_clock = SOURCE[SOURCE.index("async function prepareBrowserAudioClock("):SOURCE.index("function browserOutputLatencySeconds(")]
 
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
@@ -15,7 +17,7 @@ with sync_playwright() as p:
       Object.defineProperty(navigator, "userAgent", {value: "Macintosh AppleWebKit"});
       const IS_ANDROID = false;
       const state = {
-        currentStreamUrl: "https://tracks.monochrome.st/track/154140565313687552",
+        currentStreamUrl: "https://apiv2.monochrome.st/default/track/123",
         playbackRequestId: 7,
         directStreamNativeFallbackAttempted: false,
         directStreamPosition: 0,
@@ -30,13 +32,12 @@ with sync_playwright() as p:
         play: () => Promise.reject(new DOMException("autoplay denied", "NotAllowedError")),
         pause() {}, removeAttribute() {}, load() {},
       };
-      const isMonochromeDirectStreamUrl = url => String(url).includes("tracks.monochrome.st/track/");
       const logMonochromePlaybackActivity = () => {};
       const syncPlayPauseButton = () => {};
       const setPlayerStatusIcon = () => {};
       const setPlayerStatus = () => {};
       const startNativeAudio = (...args) => { nativeStartArgs = args; return Promise.resolve({ok: true}); };
-    ''' + try_start_audio)
+    ''' + url_check + audio_clock + try_start_audio)
     page.evaluate('tryStartAudio(audio, track, state.playbackRequestId, null)')
     page.wait_for_function("nativeStartArgs !== null")
     assert page.evaluate("nativeStartArgs[0] === ''")

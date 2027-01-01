@@ -471,9 +471,9 @@ class TestAndroidNativePlayback(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         _, source, headers, device_id, name, volume, position = self.player.calls[0]
         self.assertEqual((device_id, name, position), (7, "EDIFIER S351DB", 3.0))
-        self.assertEqual(source, "http://127.0.0.1:45678/api/monochrome/stream?url=https%3A%2F%2Ftracks.monochrome.st%2Ftrack%2F1")
+        self.assertEqual(source, "http://127.0.0.1:45678/api/monochrome/stream?url=https%3A%2F%2Fapiv2.monochrome.st%2Fdefault%2Ftrack%2F1")
         self.assertEqual(json.loads(headers), {"X-Mindinguflac-Token": "test-session"})
-        self.assertEqual(manager._stream_url, "https://tracks.monochrome.st/track/1")
+        self.assertEqual(manager._stream_url, "https://apiv2.monochrome.st/default/track/1")
         self.assertEqual(result["stream_phase"], "playing")
         self.assertEqual(result["position"], 12.5)
         self.assertEqual(result["device_uid"], "android:7")
@@ -564,7 +564,7 @@ class TestMonochromeFetch(unittest.TestCase):
             self.assertIn("429", backend_monochrome.stream_block_reason())
         self.assertEqual(fetch.http_status, 429)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["Sec-Fetch-Dest"], "audio")
+        self.assertEqual(calls[0]["Range"], "bytes=0-")
 
     def test_download_is_shared_by_readers_and_seeks(self):
         fetch, calls = self._fetch([_FakeResponse(206, chunks=[b"abc", b"def"])])

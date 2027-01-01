@@ -93,7 +93,7 @@ class MonochromeBackendTests(unittest.TestCase):
     def test_save_resolved_playback_uses_existing_bytes_without_search(self):
         import native_audio
         flac = b"fLaC" + bytes(range(256)) * 500
-        url = "https://tracks.monochrome.st/track/123"
+        url = "https://apiv2.monochrome.st/default/track/123"
         session, patchers = _patched_fetch([_Response(chunks=[flac], status_code=206,
             headers={"Content-Range": f"bytes 0-{len(flac)-1}/{len(flac)}"})])
         job = {"id": "save", "title": "Song", "artist": "Artist", "mode": "download",
@@ -189,7 +189,7 @@ class MonochromeBackendTests(unittest.TestCase):
         import native_audio
         session, patchers = _patched_fetch(responses)
         with patchers[0], patchers[1]:
-            fetch = native_audio._monochrome_fetch("https://tracks.monochrome.st/track/resume-test")
+            fetch = native_audio._monochrome_fetch("https://apiv2.monochrome.st/default/track/resume-test")
             fetch.thread.join(timeout=5)
         return fetch, session
 
@@ -277,7 +277,7 @@ class MonochromeBackendTests(unittest.TestCase):
         native_audio._monochrome_fetches.clear()
         with patch.dict(sys.modules, {"java": SimpleNamespace(jclass=lambda name: MonochromeHttp)}), \
              patch.object(native_audio, "_on_android", return_value=True):
-            fetch = native_audio._monochrome_fetch("https://tracks.monochrome.st/track/android-test")
+            fetch = native_audio._monochrome_fetch("https://apiv2.monochrome.st/default/track/android-test")
             fetch.thread.join(timeout=5)
         self.assertTrue(fetch.done, fetch.error)
         self.assertEqual(fetch.path.read_bytes(), body)
@@ -423,9 +423,20 @@ class MonochromeBackendTests(unittest.TestCase):
 
         self.assertEqual(rows[0]["title"], "Time")
         args, kwargs = get.call_args
-        self.assertEqual(args[0], "https://tracks.monochrome.st/search/tracks")
+        self.assertEqual(args[0], "https://apiv2.monochrome.st/catalog/search/tracks")
         self.assertEqual(kwargs["params"], {"q": "Pink Floyd Time", "limit": 50})
-        self.assertEqual(kwargs["headers"]["Origin"], "https://monochrome.st")
+        self.assertEqual(kwargs["headers"]["Accept"], "application/json")
+
+    def test_provider_refusals_stop_before_alternate_queries_or_audio(self):
+        job = {"id": "fixture", "title": "Fixture!", "artist": "Artist", "isrc": "TEST", "mode": "download"}
+        for status in (401, 403, 410, 429, 503):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp, \
+                    patch("requests.get", return_value=_Response(status_code=status)) as get, \
+                    patch.object(backend_monochrome, "_save_resolved_stream") as save:
+                with self.assertRaisesRegex(backend_monochrome.CatalogUnavailable, f"HTTP {status}"):
+                    backend_monochrome.run(Path(tmp), job, _Manager())
+                get.assert_called_once()
+                save.assert_not_called()
 
     def test_matching_requires_exact_artist_and_title(self):
         rows = [
@@ -532,7 +543,6 @@ class MonochromeBackendTests(unittest.TestCase):
         job = {"id": "job", "title": "Time", "artist": "Pink Floyd", "mode": "download", "quality": "LOSSLESS"}
 
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(backend_monochrome, "_INSTANCES", (("https://tracks.monochrome.st", "https://monochrome.st"),)), \
                 patch("requests.get", side_effect=[api_response]) as get, \
                 patch("service_downloader.is_valid_audio_file", return_value=True), \
                 patch.object(backend_monochrome, "_decode_error", return_value=""), \
@@ -546,13 +556,13 @@ class MonochromeBackendTests(unittest.TestCase):
             self.assertEqual(job["active_audio_size"], len(flac))
             self.assertTrue(job["resolved_url"].endswith("/track/154140608489852928"))
 
-        self.assertEqual(get.call_args_list[0].args[0], "https://tracks.monochrome.st/search/tracks")
+        self.assertEqual(get.call_args_list[0].args[0], "https://apiv2.monochrome.st/catalog/search/tracks")
         self.assertEqual(get.call_args_list[0].kwargs["params"]["q"], "Time Pink Floyd")
         url, headers = session.calls[0]
-        self.assertEqual(url, "https://tracks.monochrome.st/track/154140608489852928")
+        self.assertEqual(url, "https://apiv2.monochrome.st/default/track/154140608489852928")
         self.assertEqual(headers["Range"], "bytes=0-")
-        self.assertEqual(headers["Sec-Fetch-Dest"], "audio")
-        self.assertTrue(headers["X-Playback-Session-Id"])
+        self.assertIn("audio/flac", headers["Accept"])
+        self.assertEqual(headers["Accept-Encoding"], "identity")
         self.assertEqual(len(session.calls), 1)
 
     def test_run_resumes_interrupted_monochrome_download_with_range(self):
@@ -573,7 +583,6 @@ class MonochromeBackendTests(unittest.TestCase):
         job = {"id": "job", "title": "Time", "artist": "Pink Floyd", "mode": "download"}
 
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(backend_monochrome, "_INSTANCES", (("https://tracks.monochrome.st", "https://monochrome.st"),)), \
                 patch("requests.get", side_effect=[_Response({"tracks": [selected]})]), \
                 patch("service_downloader.is_valid_audio_file", return_value=True), \
                 patch.object(backend_monochrome, "_decode_error", return_value=""), \
@@ -594,8 +603,8 @@ class MonochromeBackendTests(unittest.TestCase):
                                                       headers={"Content-Length": "20"})])
         manager = _Manager()
         job = {"id": "job", "title": "Time", "artist": "Pink Floyd", "mode": "download"}
-        instances = (("https://primary.example", "https://monochrome.st"),
-                     ("https://backup.example", "https://monochrome.st"))
+        instances = (("https://primary.example", "https://primary.example"),
+                     ("https://backup.example", "https://backup.example"))
 
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(backend_monochrome, "_INSTANCES", instances), \
@@ -617,13 +626,12 @@ class MonochromeBackendTests(unittest.TestCase):
         job = {"id": "job", "title": "Time", "artist": "Pink Floyd", "mode": "stream"}
 
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(backend_monochrome, "_INSTANCES", (("https://tracks.monochrome.st", "https://monochrome.st"),)), \
                 patch("requests.get", return_value=api_response) as get:
             backend_monochrome.run(Path(tmp), job, manager)
 
         self.assertTrue(job["direct_stream"])
         self.assertEqual(job["status"], "finished")
-        self.assertEqual(job["resolved_url"], "https://tracks.monochrome.st/track/154140608489852928")
+        self.assertEqual(job["resolved_url"], "https://apiv2.monochrome.st/default/track/154140608489852928")
         self.assertEqual(get.call_count, 1)
         self.assertIn("streaming directly", manager.events[-1][1])
 
@@ -640,7 +648,6 @@ class MonochromeBackendTests(unittest.TestCase):
         }
 
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(backend_monochrome, "_INSTANCES", (("https://tracks.monochrome.st", "https://monochrome.st"),)), \
                 patch("requests.get", return_value=api_response) as get:
             backend_monochrome.run(Path(tmp), job, manager)
 
@@ -656,9 +663,9 @@ class MonochromeBackendTests(unittest.TestCase):
             backend_monochrome.note_stream_rejected(403)
             self.assertIn("HTTP 403", backend_monochrome.stream_block_reason())
         headers = backend_monochrome.stream_request_headers()
-        self.assertEqual(headers["Origin"], "https://monochrome.st")
-        self.assertEqual(headers["Sec-Fetch-Dest"], "audio")
-        self.assertIn("X-Playback-Session-Id", headers)
+        self.assertEqual(headers["User-Agent"], "Mindinguflac")
+        self.assertIn("audio/flac", headers["Accept"])
+        self.assertNotIn("Origin", headers)
         self.assertNotIn("Connection", headers)
 
     def test_repeated_browser_stream_failures_start_cooldown(self):
@@ -700,11 +707,10 @@ class MonochromeBackendTests(unittest.TestCase):
         flac = b"fLaC" + b"x" * 1000
         session, patchers = _patched_fetch([_Response(chunks=[flac], status_code=206,
                                                       headers={"Content-Range": f"bytes 0-{len(flac) - 1}/{len(flac)}"})])
-        url = "https://tracks.monochrome.st/track/154140608489852928"
+        url = "https://apiv2.monochrome.st/default/track/154140608489852928"
         manager = _Manager()
         job = {"id": "job", "title": "Song", "artist": "Artist", "mode": "download"}
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(backend_monochrome, "_INSTANCES", (("https://tracks.monochrome.st", "https://monochrome.st"),)), \
                 patch("requests.get", side_effect=[_Response({"tracks": [selected]})]), \
                 patch("service_downloader.is_valid_audio_file", return_value=True), \
                 patch.object(backend_monochrome, "_decode_error", return_value=""), \

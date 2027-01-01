@@ -2230,11 +2230,7 @@ def _video_sync_ids(body: dict) -> tuple[int, int] | None:
 def _monochrome_stream_url(value: str) -> str:
     """Only official catalog track URLs can enter the local streaming proxy."""
     import backend_monochrome
-    parsed = urlparse(str(value or ""))
-    allowed = {urlparse(base).netloc for base, _ in backend_monochrome._INSTANCES}
-    if parsed.scheme == "https" and parsed.netloc in allowed and re.fullmatch(r"/track/[0-9]+", parsed.path):
-        return f"https://{parsed.netloc}{parsed.path}"
-    return ""
+    return backend_monochrome.canonical_stream_url(value)
 
 
 def _video_sync_audio_key(body: dict) -> str:
