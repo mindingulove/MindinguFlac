@@ -3,16 +3,8 @@ package com.mindinguflac.android;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.Notification;
-import android.app.NotificationChannel;
 import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.content.Context;
-import android.content.Intent;
-import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -21,10 +13,6 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.view.Gravity;
-import android.view.Window;
-import android.widget.LinearLayout;
-import android.widget.TextView;
 
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
@@ -35,23 +23,21 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Manual signed-session verification in an app-owned dialog. */
+/** Hidden signed-session verification with a visible manual fallback. */
 public final class MornyeVerification {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile WeakReference<Activity> activity = new WeakReference<>(null);
     private static volatile Context appContext;
     private static volatile boolean resumed;
     public static final String ACTION_SHOW = "com.mindinguflac.android.VERIFY_MORNYE";
-    private static final String CHANNEL_ID = "mornye_verification";
     private static final int NOTIFICATION_ID = 4417;
     private static final AtomicReference<String> pendingUrl = new AtomicReference<>();
     private static final AtomicReference<String> expectedState = new AtomicReference<>();
     private static final LinkedBlockingQueue<String> grants = new LinkedBlockingQueue<>();
     // These fields are used only on the UI thread.
-    private static AlertDialog challengeDialog;
     private static WebView challengeView;
-    private static final int SURFACE = Color.rgb(23, 26, 33);
-    private static final int TEXT = Color.rgb(246, 247, 251);
+    private static AlertDialog challengeDialog;
+    private static volatile boolean manual;
 
     // Observe only same-origin responses the challenge page already receives.
     // The grant is passed to the Java bridge, never to the player or a log.
@@ -76,7 +62,7 @@ public final class MornyeVerification {
 
     public static void detach(Activity current) {
         if (activity.get() == current) {
-            closeDialogs();
+            closeView();
             activity = new WeakReference<>(null);
             resumed = false;
         }
@@ -88,19 +74,19 @@ public final class MornyeVerification {
         if (value && pendingUrl.get() != null) showPending(current);
     }
 
-    /** Keep the notification available while the app is in the background. */
+    /** Start in the background; reveal the same WebView if input is needed. */
     public static boolean request(String challengeUrl, String state) {
         Context context = appContext;
-        if (context == null || challengeUrl == null) return false;
+        if (context == null || challengeUrl == null || activity.get() == null) return false;
         Uri uri = Uri.parse(challengeUrl);
         if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null) return false;
         grants.clear();
+        manual = false;
         expectedState.set(state == null ? "" : state);
         pendingUrl.set(challengeUrl);
         MAIN.post(() -> {
-            notifyVerificationNeeded(context);
             Activity current = activity.get();
-            if (resumed && current != null && !current.isFinishing()) showPending(current);
+            if (current != null && !current.isFinishing()) showPending(current);
         });
         return true;
     }
@@ -122,11 +108,14 @@ public final class MornyeVerification {
         return grant == null ? "" : grant;
     }
 
+    public static boolean isManual() { return manual; }
+    public static boolean isPending() { return pendingUrl.get() != null; }
+
     public static void showPending(Activity current) {
         MAIN.post(() -> {
-            if (!resumed || activity.get() != current || pendingUrl.get() == null) return;
-            if (challengeDialog != null && challengeDialog.isShowing()) return;
-            showChallenge(current);
+            if (activity.get() != current || pendingUrl.get() == null) return;
+            if (challengeView == null) showChallenge(current);
+            else if (manual) revealChallenge(current, challengeView);
         });
     }
 
@@ -141,6 +130,9 @@ public final class MornyeVerification {
         challengeView = web;
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
+        web.getSettings().setAllowFileAccess(false);
+        web.getSettings().setAllowContentAccess(false);
+        web.getSettings().setMediaPlaybackRequiresUserGesture(true);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
         web.setWebChromeClient(new WebChromeClient());
@@ -173,84 +165,109 @@ public final class MornyeVerification {
                 }
             }
         });
-        LinearLayout content = dialogContent(current);
-        TextView title = text(current, "Verify Mornye provider", 20, TEXT, true);
-        content.addView(title);
-        int webHeight = (int) (current.getResources().getDisplayMetrics().heightPixels * 0.52f);
-        LinearLayout.LayoutParams webLayout = new LinearLayout.LayoutParams(-1, webHeight);
-        webLayout.setMargins(0, dp(current, 16), 0, dp(current, 16));
-        content.addView(web, webLayout);
-        TextView close = text(current, "Close", 15, TEXT, true);
-        close.setGravity(Gravity.CENTER);
-        close.setBackground(rounded(Color.rgb(42, 48, 59), dp(current, 24), 0));
-        content.addView(close, new LinearLayout.LayoutParams(-1, dp(current, 48)));
-        AlertDialog dialog = new AlertDialog.Builder(current).setView(content).create();
-        close.setOnClickListener(v -> dialog.dismiss());
-        challengeDialog = dialog;
-        dialog.setOnDismissListener(d -> {
-            if (challengeDialog == dialog) challengeDialog = null;
-            if (challengeView == web) challengeView = null;
-            web.stopLoading();
-            web.destroy();
-        });
-        dialog.show();
-        styleWindow(current, dialog);
+        // Keep the first attempt attached and rendering outside the player.
+        web.setAlpha(0f);
+        web.setTranslationX(-10000f);
+        web.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        float density = current.getResources().getDisplayMetrics().density;
+        current.addContentView(web, new android.widget.FrameLayout.LayoutParams(
+                Math.round(720 * density), Math.round(760 * density)));
         web.loadUrl(url);
+        pollCheckbox(web, 0, 0, 0);
     }
 
-    private static int dp(Context context, float value) {
-        return Math.round(value * context.getResources().getDisplayMetrics().density);
+    private static void revealChallenge(Activity current, WebView web) {
+        manual = true;
+        if (!resumed || current.isFinishing() || current.isDestroyed() || challengeDialog != null) return;
+        if (web.getParent() instanceof android.view.ViewGroup)
+            ((android.view.ViewGroup)web.getParent()).removeView(web);
+        web.setAlpha(1f);
+        web.setTranslationX(0f);
+        web.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        AlertDialog dialog = new AlertDialog.Builder(current)
+                .setTitle("Complete provider CAPTCHA")
+                .setView(web)
+                .setNegativeButton("Cancel", (ignored, which) -> finish(false))
+                .create();
+        challengeDialog = dialog;
+        dialog.setOnCancelListener(ignored -> finish(false));
+        dialog.show();
+        if (dialog.getWindow() != null) dialog.getWindow().setLayout(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT);
     }
 
-    private static GradientDrawable rounded(int color, int radius, int stroke) {
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(color);
-        background.setCornerRadius(radius);
-        if (stroke > 0) background.setStroke(stroke, 0x17ffffff);
-        return background;
-    }
+    private static final String POINT_SCRIPT = "(() => {"
+            + "if(Array.from(document.querySelectorAll('[name=\"cf-turnstile-response\"]')).some(e=>e.value))return null;"
+            + "for(const e of document.querySelectorAll('iframe[src*=\"challenges.cloudflare.com\"],.cf-turnstile,[data-sitekey],[name=\"cf-turnstile-response\"]')){"
+            + "const c=e.matches('input,textarea')?e.parentElement:e;if(!c)continue;const r=c.getBoundingClientRect();"
+            + "if(r.width>=60&&r.height>=35&&r.top>=0&&r.left>=0)return {x:r.left+30,y:r.top+Math.min(32,r.height/2)};}return null;})()";
 
-    private static LinearLayout dialogContent(Activity current) {
-        LinearLayout content = new LinearLayout(current);
-        content.setOrientation(LinearLayout.VERTICAL);
-        int padding = dp(current, 24);
-        content.setPadding(padding, padding, padding, padding);
-        content.setBackground(rounded(SURFACE, dp(current, 16), dp(current, 1)));
-        return content;
-    }
-
-    private static TextView text(Activity current, String value, int size, int color, boolean bold) {
-        TextView view = new TextView(current);
-        view.setText(value);
-        view.setTextSize(size);
-        view.setTextColor(color);
-        if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        return view;
-    }
-
-    private static void styleWindow(Activity current, AlertDialog dialog) {
-        Window window = dialog.getWindow();
-        if (window == null) return;
-        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        int screenWidth = current.getResources().getDisplayMetrics().widthPixels;
-        int width = Math.min((int) (screenWidth * 0.90f), dp(current, 520));
-        int height = (int) (current.getResources().getDisplayMetrics().heightPixels * 0.8f);
-        window.setLayout(width, height);
-        window.setDimAmount(0.74f);
+    private static void pollCheckbox(WebView web, int checks, int clicks, long nextClick) {
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (challengeView != web || pendingUrl.get() == null || !grants.isEmpty() || manual) return;
+            if (checks >= 20 || (clicks > 0 && android.os.SystemClock.uptimeMillis() >= nextClick)) {
+                Activity current = activity.get();
+                if (current != null) revealChallenge(current, web);
+                return;
+            }
+            Uri expected = Uri.parse(pendingUrl.get());
+            Uri loaded = Uri.parse(web.getUrl() == null ? "" : web.getUrl());
+            if (!"https".equals(loaded.getScheme()) || !expected.getHost().equals(loaded.getHost())
+                    || expected.getPort() != loaded.getPort()) {
+                pollCheckbox(web, checks + 1, clicks, nextClick);
+                return;
+            }
+            web.evaluateJavascript(POINT_SCRIPT, value -> {
+                int count = clicks;
+                long next = nextClick;
+                try {
+                    org.json.JSONObject point = new org.json.JSONObject(value);
+                    double x = point.optDouble("x", -1), y = point.optDouble("y", -1);
+                    if (clicks < 1 && android.os.SystemClock.uptimeMillis() >= nextClick
+                            && x >= 0 && x < 720 && y >= 0 && y < 760) {
+                        count++;
+                        next = android.os.SystemClock.uptimeMillis() + 3000;
+                        float density = web.getResources().getDisplayMetrics().density;
+                        long now = android.os.SystemClock.uptimeMillis();
+                        for (int action : new int[]{android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP}) {
+                            android.view.MotionEvent event = android.view.MotionEvent.obtain(now, now + (action == 1 ? 50 : 0),
+                                    action, (float)x * density, (float)y * density, 0);
+                            web.dispatchTouchEvent(event);event.recycle();
+                        }
+                    }
+                } catch (Exception ignored) { }
+                pollCheckbox(web, checks + 1, count, next);
+            });
+        }, 500);
     }
 
     public static void finish(boolean verified) {
         Context context = appContext;
+        manual = false;
         pendingUrl.set(null);
         expectedState.set(null);
         MAIN.post(() -> {
-            closeDialogs();
+            closeView();
             if (context != null) cancelNotification(context);
         });
     }
 
-    private static void closeDialogs() {
-        if (challengeDialog != null) challengeDialog.dismiss();
+    private static void closeView() {
+        AlertDialog dialog = challengeDialog;
+        challengeDialog = null;
+        if (dialog != null) {
+            dialog.setOnCancelListener(null);
+            dialog.dismiss();
+        }
+        WebView web = challengeView;
+        challengeView = null;
+        if (web != null) {
+            web.stopLoading();
+            if (web.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup)web.getParent()).removeView(web);
+            web.destroy();
+        }
     }
 
     private static void cancelNotification(Context context) {
@@ -258,28 +275,4 @@ public final class MornyeVerification {
         if (manager != null) manager.cancel(NOTIFICATION_ID);
     }
 
-    private static void notifyVerificationNeeded(Context context) {
-        NotificationManager manager = context.getSystemService(NotificationManager.class);
-        if (manager == null) return;
-        if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-            manager.createNotificationChannel(new NotificationChannel(
-                    CHANNEL_ID, "Provider verification", NotificationManager.IMPORTANCE_HIGH));
-        }
-        Intent open = new Intent(context, MainActivity.class)
-                .setAction(ACTION_SHOW)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent tap = PendingIntent.getActivity(context, NOTIFICATION_ID, open,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification notification = new Notification.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle("Mornye verification needed")
-                .setContentText("Tap to review and complete the provider check in Mindinguflac.")
-                .setContentIntent(tap)
-                .setCategory(Notification.CATEGORY_STATUS)
-                .setPriority(Notification.PRIORITY_HIGH)
-                .setOngoing(true)
-                .setAutoCancel(false)
-                .build();
-        manager.notify(NOTIFICATION_ID, notification);
-    }
 }

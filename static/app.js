@@ -169,11 +169,11 @@ const ENGINE_PROVIDERS = {
   torrent: [
     { value: "all",           label: "All Trackers (Parallel)" },
     { value: "torlock",       label: "TorLock" },
-    { value: "torrentdownloads", label: "TorrentDownloads" },
     { value: "limetorrents",  label: "LimeTorrents" },
     { value: "piratebay",     label: "The Pirate Bay" },
     { value: "1337x",         label: "1337x" },
     { value: "kickass",       label: "KickassTorrents" },
+    { value: "knaben",        label: "Knaben" },
     { value: "yts",           label: "YTS" },
   ],
   spotiflac: [
@@ -272,7 +272,6 @@ function renderAndroidEngineNotes() {
 
 function updateEngineControls(engine, currentService, currentQuality) {
   updateYoutubeSignInVisibility(engine);
-  $("monochromePlayerRow")?.classList.toggle("hidden", engine !== "monochrome");
   $("torrentPlaybackCandidatesRow")?.classList.toggle("hidden", engine !== "torrent");
   $("torrentPrefetchCandidatesRow")?.classList.toggle("hidden", engine !== "torrent");
   $("torrentMetadataTimeoutRow")?.classList.toggle("hidden", engine !== "torrent");
@@ -3635,7 +3634,7 @@ function isActiveJobStreamUrl(url) {
 }
 
 function isMonochromeDirectStreamUrl(url) {
-  return typeof url === "string" && /^https:\/\/(?:apiv2\.monochrome\.st\/default|tracks\.monochrome\.st)\/track\/[0-9]+(?:[?#].*)?$/.test(url);
+  return typeof url === "string" && /^https:\/\/(?:(?:apiv2\.monochrome\.st\/default|tracks\.monochrome\.st)\/track\/[0-9]+|api\.jukebox\.work\/v2\/play\/(?:[0-9]+|(?:newapi|fallback2?|default|pooh|senl|x)(?:%3A|:)[A-Za-z0-9_-]+))(?:[?#].*)?$/i.test(url);
 }
 
 // WebView and native playback share one buffered fetch. Sync reads this
@@ -3937,8 +3936,29 @@ function logMonochromePlaybackActivity(message, track = state.currentTrack, key 
 
 const MAX_MONOCHROME_BROWSER_RECONNECTS = 4;
 
+async function stopMonochromeOnBackendError(audio, requestId, streamUrl) {
+  let status;
+  try {
+    status = await api(`/api/monochrome/stream_status?url=${encodeURIComponent(streamUrl)}`);
+  } catch (_) { return false; }
+  if (requestId !== state.playbackRequestId || streamUrl !== state.currentStreamUrl) return true;
+  if (!status?.error) return false;
+  state.monochromeFailedRequestId = requestId;
+  if (state.directStreamReconnectTimer) clearTimeout(state.directStreamReconnectTimer);
+  state.directStreamReconnectTimer = null;
+  state.directStreamReconnectPending = false;
+  state.audioBuffering = false;
+  state.autoplayWanted = false;
+  audio.pause();
+  setPlayerStatus(status.error, state.currentTrack);
+  logMonochromePlaybackActivity(status.error, state.currentTrack, "backend-stream-error", 0);
+  syncPlayPauseButton();
+  return true;
+}
+
 function reconnectMonochromeAfterBuffer(audio) {
   if (!audio || state.manualPauseRequested || state.directStreamReconnectPending ||
+      state.monochromeFailedRequestId === state.playbackRequestId ||
       !isMonochromeDirectStreamUrl(state.currentStreamUrl)) return;
   const requestId = state.playbackRequestId;
   let resumeAt = Number.isFinite(audio.currentTime) && audio.currentTime > 0
@@ -3982,6 +4002,8 @@ function reconnectMonochromeAfterBuffer(audio) {
       state.directStreamReconnectPending = false;
       return;
     }
+    if (await stopMonochromeOnBackendError(audio, requestId, state.currentStreamUrl)) return;
+    if (requestId !== state.playbackRequestId || state.manualPauseRequested) return;
     // WebKit can leave a stalled range response in a non-paused state forever.
     // Reopen the Monochrome URL at the saved playhead to request a fresh range.
     audio.pause();
@@ -5931,7 +5953,7 @@ function serviceDownloadPayload(track, mode = "stream", prefetch = false) {
   const androidCapability = runtimeEngine(selectedEngine);
   const androidEngine = androidCapability ? selectedEngine : (selectedEngine === "torrent" ? "torrent" : "ytp-dl");
   const androidServices = androidCapability?.services || (androidEngine === "torrent"
-    ? ["all", "torlock", "torrentdownloads", "limetorrents", "1337x", "kickass"]
+    ? ["all", "torlock", "limetorrents", "1337x", "kickass", "knaben"]
     : ["youtube"]);
   const androidQualities = androidCapability?.qualities || (androidEngine === "torrent" ? ["LOSSLESS"] : ["best", "m4a"]);
   const androidQuality = androidQualities.includes(state.settings?.default_quality)
@@ -7821,12 +7843,6 @@ async function renderSettings() {
     $("downloadService").disabled = false;
     renderAndroidEngineNotes();
   }
-  if (IS_ANDROID && window.MindinguflacAndroid?.openExternal && $("monochromePlayerLink")) {
-    $("monochromePlayerLink").onclick = event => {
-      event.preventDefault();
-      window.MindinguflacAndroid.openExternal("https://monochrome.st/");
-    };
-  }
   $("downloadEngine").value = engine;
   $("torrentPlaybackCandidates").value = state.settings.torrent_playback_candidates ?? 3;
   $("torrentPrefetchCandidates").value = state.settings.torrent_prefetch_candidates ?? 2;
@@ -9349,7 +9365,7 @@ function bindPlayer() {
         publishNowPlayingState(1);
     }
   };
-  audio.onerror = () => {
+  audio.onerror = async () => {
     if (state.nativeAudioStarting || state.nativeAudio.active) return;
     const error = audio.error;
     const erroredSrc = audio.currentSrc || audio.src || "";
@@ -9370,6 +9386,10 @@ function bindPlayer() {
     }
     if (state.manualPauseRequested) return;
     if (isMonochromeDirectStreamUrl(state.currentStreamUrl) && error && [2, 3, 4].includes(error.code)) {
+      const failedRequestId = state.playbackRequestId;
+      const failedStreamUrl = state.currentStreamUrl;
+      if (await stopMonochromeOnBackendError(audio, failedRequestId, failedStreamUrl)) return;
+      if (failedRequestId !== state.playbackRequestId || state.manualPauseRequested) return;
       if (error.code === 4 && !state.directStreamNativeFallbackAttempted) {
         state.directStreamNativeFallbackAttempted = true;
         const resumeAt = Number.isFinite(audio.currentTime) && audio.currentTime > 0
@@ -9377,7 +9397,7 @@ function bindPlayer() {
         const streamUrl = state.currentStreamUrl;
         const fallbackRequestId = state.playbackRequestId;
         logMonochromePlaybackActivity(
-          "Browser cannot decode Monochrome FLAC; switching to the 30-second native audio buffer",
+          "Browser playback failed; trying the native audio buffer",
           state.currentTrack,
           "native-fallback",
           0,
@@ -10861,7 +10881,9 @@ async function boot() {
   // Try to restore playback state before showing home page
   await restorePlaybackState(bootRequestId);
   
-  replacePage(renderHomePage);
+  if (!state.viewStack.length || state.viewStack.at(-1).render === renderHomePage) {
+    replacePage(renderHomePage);
+  }
   setInterval(refreshSyncedRecentTracks, 5000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refreshSyncedRecentTracks();

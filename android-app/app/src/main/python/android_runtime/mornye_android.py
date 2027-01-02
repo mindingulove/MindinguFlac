@@ -1,12 +1,12 @@
-"""Android pieces Mornye's JS providers need: Node.js and manual verification.
+"""Android pieces Mornye's JS providers need: Node.js and hidden verification.
 
 Node ships in the APK as ``libmindinguflac_node.so`` because Android only lets
 an app execute files from its native library directory. Mornye looks ``node``
 up on PATH, so a ``node`` symlink to it goes first on PATH.
 
 Mornye's ``core.solver`` drives a desktop Chromium through pydoll and cannot
-import here. The stand-in opens a confirmation and an in-app WebView dialog;
-MornyeVerification receives the grant from the page or its callback link.
+import here. The stand-in uses an attached, hidden Android WebView;
+MornyeVerification receives the issued grant from the page or its callback.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ NODE_LIBRARY = "libmindinguflac_node.so"
 TOOL_LIBRARIES = {"ffmpeg": "libmindinguflac_ffmpeg.so", "ffprobe": "libmindinguflac_ffprobe.so"}
 # vendor/mornye-extensions, packaged by build.gradle.kts.
 BUNDLED_EXTENSIONS = Path(__file__).resolve().parent / "mornye_extensions"
-# Long enough to notice a notification and pass the check, but inside the
+# Long enough to reveal the challenge and allow two minutes of manual input, but inside the
 # 170 s the bridge gives session.signedFetch (_bridge.js), itself inside the
 # provider's 180 s call timeout. Mornye's app waits 180 s.
 _VERIFY_SECONDS = 150
@@ -102,19 +102,24 @@ def solve_with_callback(sitekey: str, siteurl: str, timeout: int = 45, hold_open
     from java import jclass  # type: ignore
 
     verification = jclass("com.mindinguflac.android.MornyeVerification")
-    from mornye_runtime import verification_pending
+    from mornye_runtime import verification_pending, verification_manual
     grant = ""
     verification_pending.set()
     try:
-        print("[Mornye] verification opened")
+        print("[Mornye] background verification started")
         if verification.request(_with_callback(siteurl), _callback_state(siteurl)):
             for _ in range(_VERIFY_SECONDS):
                 if cancel_event is not None and cancel_event.is_set():
+                    break
+                if getattr(verification, 'isManual', lambda: False)():
+                    verification_manual.set()
+                if not getattr(verification, 'isPending', lambda: True)():
                     break
                 grant = str(verification.awaitGrant(1000) or "")
                 if grant:
                     break
     finally:
+        verification_manual.clear()
         verification_pending.clear()
         verification.finish(bool(grant))
         print("[Mornye] verification grant received" if grant else "[Mornye] verification ended without a grant")
@@ -122,7 +127,7 @@ def solve_with_callback(sitekey: str, siteurl: str, timeout: int = 45, hold_open
 
 
 def install_solver() -> None:
-    """Use Android's Custom Tab solver instead of the desktop utility proxy."""
+    """Use the app-owned hidden Android WebView instead of a desktop browser."""
     import mornye.core as core
     module = types.ModuleType("mornye.core.solver")
     module.solve_with_callback = solve_with_callback

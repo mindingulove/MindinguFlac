@@ -45,7 +45,7 @@ def _engines(torrent=True, youtube=True, spotiflac=False):
             "label": "Torrent (Experimental)",
             "available": torrent,
             "reason": "" if torrent else "jlibtorrent native library failed to load",
-            "services": ["all", "torlock", "torrentdownloads", "limetorrents", "1337x", "kickass"],
+            "services": ["all", "torlock", "limetorrents", "1337x", "kickass", "knaben"],
             "qualities": ["LOSSLESS", "MP3"],
             "lossless": True,
         },
@@ -241,6 +241,7 @@ class AndroidWarmRestartAuthTest(unittest.TestCase):
             # check would make it depend on suite ordering it has no control
             # over.
             with patch.object(capabilities, "runtime_report", return_value=_report()), \
+                    patch.object(bootstrap, "start_peer"), \
                     patch.object(bootstrap, "_preflight", lambda *a, **k: None):
                 port_cold = bootstrap.start(files, cache, music, "token-one")
                 try:

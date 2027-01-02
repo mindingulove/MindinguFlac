@@ -7,7 +7,7 @@ from pathlib import Path
 
 from requests.exceptions import Timeout
 
-from mornye_runtime import request, verification_pending
+from mornye_runtime import request, verification_pending, verification_manual
 
 
 class MornyeRateLimited(RuntimeError):
@@ -41,7 +41,7 @@ def run(url: str, output_dir: Path, job: dict, manager):
     providers = request("GET", "/extensions").get("providers", [])
     installed = [row["provider"] for row in providers if row.get("installed")]
     if not installed:
-        raise RuntimeError("Mornye needs an installed provider extension. Monochrome and YouTube remain available independently.")
+        raise RuntimeError("Mornye needs an installed provider extension.")
     selected = str(job.get("service") or "").replace("apple_music", "apple")
     # Explicit installed IDs are more robust than assuming upstream ships
     # providers. Put the user's selected service first, then installed peers.
@@ -122,7 +122,8 @@ def _watch_download(remote_id: str, job: dict, manager) -> None:
         if verification_pending.is_set():
             if verification_start is None:
                 verification_start = now
-            phase = "Waiting for provider verification"
+            phase = ("Complete CAPTCHA in verification window" if verification_manual.is_set()
+                     else "Waiting for provider verification")
             limit = 180
             idle = now - verification_start
         else:

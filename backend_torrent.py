@@ -49,6 +49,8 @@ _HARDCODED_TRACKERS = [
 _SERVICE_ALIASES = {
     "thepiratebay": "piratebay",
     "tpb": "piratebay",
+    "torrentdownloads": "all",
+    "solidtorrents": "all",
 }
 
 _ADULT_CONTENT_TERMS = {
@@ -157,13 +159,10 @@ def _search_all_tracker_providers(
     """Fetch every configured torrent provider concurrently for one query."""
     import torrent_sources
 
-    category = torrent_sources.torrentdownloads_category_from_metadata(metadata)
     calls = {
         "torlock": lambda: torrent_sources.search_torlock(query, timeout=timeout),
-        "torrentdownloads": lambda: torrent_sources.search_torrentdownloads(query, category, timeout=timeout),
         "limetorrents": lambda: torrent_sources.search_limetorrents(query, timeout=timeout),
         "kickass": lambda: torrent_sources.search_kickass(query, timeout=timeout),
-        "solidtorrents": lambda: torrent_sources.search_solid(query, timeout=timeout),
         "knaben": lambda: torrent_sources.search_knaben(query, timeout=timeout),
         "apibay": lambda: torrent_sources.search_apibay(query, timeout=timeout),
         "piratebay": lambda: torrfetch.search_torrents(query, only=["piratebay"]) or [],
@@ -1161,7 +1160,6 @@ def run(output_dir: Path, job: dict, manager) -> None:
                 results = []
                 import torrent_sources
                 try:
-                    torrentdownloads_category = torrent_sources.torrentdownloads_category_from_metadata(metadata)
                     if svc == "all":
                         provider_results = _search_all_tracker_providers(
                             q, metadata, artist=primary_artist, album=search_album,
@@ -1200,8 +1198,6 @@ def run(output_dir: Path, job: dict, manager) -> None:
                                 f"{diagnostic_phase}: provider search '{q}' raw results: {counts}; "
                                 f"fuzzy-ranked={len(results)}{detail}",
                             )
-                    elif svc == "torrentdownloads":
-                        results = torrent_sources.search_torrentdownloads(q, torrentdownloads_category, timeout=4)
                     elif svc == "limetorrents":
                         results = torrent_sources.search_limetorrents(q, timeout=4)
                     elif svc == "torlock":
@@ -1750,8 +1746,8 @@ def run(output_dir: Path, job: dict, manager) -> None:
                         if _normalize_service(job.get("service") or "all") == "all":
                             phase_status(
                                 f"{phase_label}: all tracker providers in parallel: "
-                                "TorLock, TorrentDownloads, LimeTorrents, The Pirate Bay, "
-                                "1337x, KickassTorrents, YTS, SolidTorrents, Knaben, APIBay"
+                                "TorLock, LimeTorrents, The Pirate Bay, "
+                                "1337x, KickassTorrents, YTS, Knaben, APIBay"
                             )
                         search_executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(query_specs)))
                         pending_search_futures = {

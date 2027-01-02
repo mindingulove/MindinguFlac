@@ -368,6 +368,8 @@ def _monochrome_http_error(detail: str) -> tuple[int, str]:
 
     match = re.search(r"Server returned (\d{3})", detail or "")
     status = int(match.group(1)) if match else 0
+    if status == 401:
+        return status, "Monochrome requires its official browser verification; automatic playback is unavailable."
     if status == 403:
         return status, "Monochrome refused the stream (HTTP 403 access denied)"
     if status == 429:
@@ -466,6 +468,7 @@ class _MonochromeFetch:
         self.done = False
         self.error = ""
         self.http_status = 0
+        self._request_headers = {}
         self.cancelled = threading.Event()
         self.condition = threading.Condition()
         self.thread = threading.Thread(target=self._run, daemon=True, name="monochrome-fetch")
@@ -474,12 +477,13 @@ class _MonochromeFetch:
     def _session(self):
         if _on_android():
             return _AndroidHttpSession()
-        import httpx
-        return httpx.Client(http2=True, follow_redirects=True, timeout=httpx.Timeout(20.0, read=180.0))
+        from backend_monochrome import create_http_session
+        return create_http_session()
 
     def _headers(self, offset: int) -> dict:
         from backend_monochrome import stream_request_headers
         headers = stream_request_headers()
+        headers.update(self._request_headers)
         headers["Range"] = f"bytes={offset}-"
         return headers
 
@@ -490,18 +494,27 @@ class _MonochromeFetch:
             self.condition.notify_all()
 
     def _run(self) -> None:
+        from backend_monochrome import resolve_stream_request, StreamUnavailable, create_http_session
         session = None
         try:
             session = self._session()
+            if _on_android():
+                with create_http_session() as api:
+                    request_url = resolve_stream_request(self.url, api)
+                    user_agent = getattr(api, "headers", {}).get("User-Agent")
+                    if user_agent:
+                        self._request_headers["User-Agent"] = user_agent
+            else:
+                request_url = resolve_stream_request(self.url, session)
             failures_without_progress = 0
             resumes = 0
             while not self.cancelled.is_set():
                 offset = self.size
                 try:
-                    if hasattr(session, "stream"):  # httpx
-                        context = session.stream("GET", self.url, headers=self._headers(offset))
+                    if hasattr(session, "stream"):  # curl_cffi / httpx
+                        context = session.stream("GET", request_url, headers=self._headers(offset))
                     else:
-                        context = session.get(self.url, headers=self._headers(offset), stream=True, timeout=(20, 180))
+                        context = session.get(request_url, headers=self._headers(offset), stream=True, timeout=(20, 180))
                     with context as response:
                         status = int(response.status_code)
                         if status not in (200, 206):
@@ -569,6 +582,10 @@ class _MonochromeFetch:
                         return
                     print(f"[Monochrome] resuming at byte {self.size} after: {exc}")
                     time.sleep(1.5 * max(1, failures_without_progress))
+        except StreamUnavailable as exc:
+            from backend_monochrome import note_stream_rejected
+            note_stream_rejected(exc.status)
+            self._fail(str(exc), exc.status)
         except Exception as exc:
             self._fail(f"Monochrome stream download failed: {exc}")
         finally:
@@ -604,6 +621,16 @@ class _MonochromeFetch:
 
 _monochrome_fetch_lock = threading.Lock()
 _monochrome_fetches: dict[str, _MonochromeFetch] = {}
+
+
+def monochrome_stream_status(url: str) -> dict:
+    """Read an existing transfer's failure without creating or retrying it."""
+    with _monochrome_fetch_lock:
+        fetch = _monochrome_fetches.get(url)
+    if fetch is None:
+        return {"error": "", "http_status": 0, "received_bytes": 0}
+    with fetch.condition:
+        return {"error": fetch.error, "http_status": fetch.http_status, "received_bytes": fetch.size}
 
 
 def _monochrome_fetch(url: str, pin: bool = False) -> _MonochromeFetch:

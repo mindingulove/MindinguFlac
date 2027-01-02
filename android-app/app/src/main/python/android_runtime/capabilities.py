@@ -215,7 +215,7 @@ def engine_availability() -> dict:
         "label": "Torrent (Experimental)",
         "available": torrent_ok,
         "reason": torrent_reason,
-        "services": ["all", "torlock", "torrentdownloads", "limetorrents", "1337x", "kickass"],
+        "services": ["all", "torlock", "limetorrents", "1337x", "kickass", "knaben"],
         "qualities": ["LOSSLESS", "MP3"],
         "lossless": True,
         "native": native,

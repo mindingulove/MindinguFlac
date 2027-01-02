@@ -1,40 +1,124 @@
 import unittest
+import json
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import torrent_sources
 
 
-class TorrentDownloadsTests(unittest.TestCase):
-    def test_torrentdownloads_category_from_metadata_uses_genre(self):
-        self.assertEqual(
-            torrent_sources.torrentdownloads_category_from_metadata({"genre": "R&B / Soul"}),
-            "72",
-        )
-        self.assertEqual(
-            torrent_sources.torrentdownloads_category_from_metadata({"genres": ["Pop", "Dance"]}),
-            "70",
-        )
+class ProviderRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        torrent_sources._http_cooldowns.clear()
+        torrent_sources._torlock_feeds.clear()
 
-    def test_torrentdownloads_listing_parser_reads_music_rows(self):
-        page = """
-        <div class="grey_bar3">
-          <p><img src="/icon.png"><a href="/torrent/123/Example-FLAC"
-             title="View torrent info : Example Artist - Example Album [FLAC]">
-             Example Artist - Example Album [FLAC]</a></p>
-          <span class="health"><img src="/health.jpg"></span><span>36</span><span>95</span><span>352.60&nbsp;MB</span>
-        </div>
-        """
+    def tearDown(self):
+        torrent_sources._http_cooldowns.clear()
+        torrent_sources._torlock_feeds.clear()
 
-        rows = torrent_sources._torrentdownloads_parse_listing(page)
+    def test_blocked_host_skipped_until_cooldown_expires_with_diagnostics(self):
+        url = "https://example.invalid/search/one"
+        other = "https://example.invalid/search/two"
+        with patch.object(torrent_sources.time, "monotonic", return_value=100) as clock, \
+                patch.object(torrent_sources.urllib.request, "urlopen", side_effect=HTTPError(
+                    url, 403, "Forbidden", {}, None,
+                )) as request:
+            with self.assertRaises(HTTPError):
+                torrent_sources._http(url)
 
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["title"], "Example Artist - Example Album [FLAC]")
-        self.assertEqual(rows[0]["seeders"], 36)
-        self.assertEqual(rows[0]["leechers"], 95)
-        self.assertEqual(rows[0]["size"], "352.60 MB")
+            def search():
+                try:
+                    torrent_sources._http(other)
+                except HTTPError:
+                    return []
+
+            rows, failures = torrent_sources.search_with_diagnostics(search)
+            self.assertEqual(rows, [])
+            self.assertEqual(failures, ["example.invalid HTTP 403"])
+            self.assertEqual(request.call_count, 1)
+            clock.return_value = 161
+            with self.assertRaises(HTTPError):
+                torrent_sources._http(other)
+            self.assertEqual(request.call_count, 2)
+
+    def test_404_skips_only_same_url_and_does_not_extend_cooldown(self):
+        url = "https://example.invalid/search/one"
+        other = "https://example.invalid/search/two"
+        with patch.object(torrent_sources.time, "monotonic", return_value=100) as clock, \
+                patch.object(torrent_sources.urllib.request, "urlopen", side_effect=HTTPError(
+                    url, 404, "Not Found", {}, None,
+                )) as request:
+            with self.assertRaises(HTTPError):
+                torrent_sources._http(url)
+            clock.return_value = 200
+            with self.assertRaises(HTTPError):
+                torrent_sources._http(url)
+            self.assertEqual(request.call_count, 1)
+            with self.assertRaises(HTTPError):
+                torrent_sources._http(other)
+            self.assertEqual(request.call_count, 2)
+            clock.return_value = 401
+            with self.assertRaises(HTTPError):
+                torrent_sources._http(url)
+            self.assertEqual(request.call_count, 3)
+
+    def test_knaben_uses_canonical_get_api_and_preserves_query(self):
+        payload = {"hits": [{
+            "title": "Example release", "hash": "1" * 40,
+            "seeders": 7, "peers": 2, "bytes": 512,
+            "category": "Audio / Lossless", "cachedOrigin": "Example tracker",
+        }]}
+        with patch.object(torrent_sources, "_http", return_value=json.dumps(payload)) as http:
+            rows = torrent_sources.search_knaben("Example & release", timeout=3)
+
+        args, kwargs = http.call_args
+        url = urlsplit(args[0])
+        self.assertEqual(url.netloc, "api.knaben.org")
+        self.assertEqual(url.path, "/v2/search")
+        self.assertEqual(parse_qs(url.query), {
+            "q": ["Example & release"], "o": ["seeders"], "d": ["desc"], "s": ["50"],
+        })
+        self.assertNotIn("data", kwargs)
+        self.assertEqual(rows[0]["source"], "knaben:Example tracker")
         self.assertEqual(rows[0]["category"], "audio")
-        self.assertIn("/torrent/123/Example-FLAC", rows[0]["detail_url"])
+        self.assertEqual(rows[0]["seeders"], 7)
+
+    def test_retired_provider_options_use_working_api_without_query_flags(self):
+        for provider, search in (
+            ("kickass", torrent_sources.search_kickass),
+        ):
+            with self.subTest(provider=provider):
+                with patch.object(torrent_sources, "search_knaben", return_value=[{
+                    "title": "Example", "source": "knaben:example",
+                }]) as fallback:
+                    rows = search("Example release", timeout=2)
+                fallback.assert_called_once_with("Example release", 2)
+                self.assertEqual(rows[0]["source"], "knaben:example")
+                self.assertEqual(rows[0]["fallback_for"], provider)
+
+
+    def test_torlock_errors_recover_without_using_dead_mirrors(self):
+        for code in (403, 404):
+            with self.subTest(code=code):
+                with patch.object(torrent_sources, "_http", side_effect=HTTPError(
+                    "https://example.invalid", code, "Unavailable", {}, None,
+                )) as http, patch.object(torrent_sources, "search_knaben", return_value=[{
+                    "source": "knaben:example",
+                }]):
+                    rows = torrent_sources.search_torlock(f"Example {code}", timeout=2)
+                self.assertEqual(http.call_count, 1)
+                self.assertEqual(urlsplit(http.call_args.args[0]).path, "/torznab/api")
+                self.assertEqual(rows[0]["fallback_for"], "torlock")
+
+    def test_unavailable_fallback_returns_empty_without_raising(self):
+        with patch.object(torrent_sources, "_http", side_effect=OSError("Offline")):
+            self.assertEqual(torrent_sources.search_torlock("Example", timeout=1), [])
+
+    def test_empty_queries_make_no_requests(self):
+        with patch.object(torrent_sources, "_http") as http:
+            for search in (torrent_sources.search_knaben, torrent_sources.search_torlock):
+                self.assertEqual(search("  "), [])
+            http.assert_not_called()
 
 
 class LimeTorrentsTests(unittest.TestCase):
@@ -135,6 +219,82 @@ class X1337Tests(unittest.TestCase):
 
 
 class TorLockTests(unittest.TestCase):
+    FEED = '''<?xml version="1.0"?>
+    <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+      <item><title>Example &amp; Release</title><size>12345</size>
+        <link>magnet:?xt=urn:btih:1111111111111111111111111111111111111111&amp;dn=Example</link>
+        <torznab:attr name="category" value="3000"/>
+        <torznab:attr name="seeders" value="10"/>
+        <torznab:attr name="peers" value="15"/>
+        <torznab:attr name="leechers" value="5"/>
+      </item>
+    </channel></rss>'''
+
+    def setUp(self):
+        torrent_sources._torlock_feeds.clear()
+
+    def tearDown(self):
+        torrent_sources._torlock_feeds.clear()
+
+    def test_official_feed_parses_results_without_detail_requests(self):
+        with patch.object(torrent_sources, "_http", return_value=self.FEED) as http, \
+                patch.object(torrent_sources, "search_knaben") as fallback:
+            rows = torrent_sources.search_torlock("Example & Release", timeout=2)
+        self.assertEqual(http.call_count, 1)
+        url = urlsplit(http.call_args.args[0])
+        self.assertEqual(url.netloc, "www.torlock.com")
+        self.assertEqual(url.path, "/torznab/api")
+        self.assertEqual(parse_qs(url.query), {
+            "t": ["music-search"], "q": ["Example & Release"], "cat": ["3000"], "limit": ["50"],
+        })
+        self.assertEqual(rows[0]["title"], "Example & Release")
+        self.assertEqual(rows[0]["source"], "torlock")
+        self.assertNotIn("fallback_for", rows[0])
+        self.assertEqual((rows[0]["seeders"], rows[0]["leechers"], rows[0]["size"]), (10, 5, "12345"))
+        self.assertEqual(rows[0]["category"], "audio")
+        fallback.assert_not_called()
+
+    def test_feed_preserves_zero_leechers_and_can_use_infohash(self):
+        feed = self.FEED.replace('<link>', '<comments>').replace('</link>', '</comments>')
+        feed = feed.replace('name="leechers" value="5"', 'name="leechers" value="0"')
+        feed = feed.replace('</item>', '<torznab:attr name="infohash" value="' + '2' * 40 + '"/></item>')
+        rows = torrent_sources._torlock_parse_feed(feed)
+        self.assertEqual(rows[0]["leechers"], 0)
+        self.assertIn('2' * 40, rows[0]["magnet"])
+
+    def test_feed_derives_leechers_from_total_peers(self):
+        rows = torrent_sources._torlock_parse_feed(self.FEED.replace(
+            '<torznab:attr name="leechers" value="5"/>', '',
+        ))
+        self.assertEqual(rows[0]["leechers"], 5)
+
+    def test_valid_empty_feed_does_not_substitute_another_provider(self):
+        with patch.object(torrent_sources, "_http", return_value='<rss><channel/></rss>'), \
+                patch.object(torrent_sources, "search_knaben") as fallback:
+            self.assertEqual(torrent_sources.search_torlock("Example"), [])
+        fallback.assert_not_called()
+
+    def test_malformed_feed_uses_explicit_fallback(self):
+        for index, feed in enumerate(('<html>Challenge</html>', '<error code="100"/>', '<rss>')):
+            with self.subTest(feed=feed):
+                with patch.object(torrent_sources, "_http", return_value=feed), \
+                        patch.object(torrent_sources, "search_knaben", return_value=[{"source": "knaben:example"}]):
+                    rows = torrent_sources.search_torlock(f"Example {index}")
+                self.assertEqual(rows[0]["fallback_for"], "torlock")
+                self.assertEqual(rows[0]["source"], "knaben:example")
+
+    def test_identical_api_requests_cached_for_one_minute(self):
+        with patch.object(torrent_sources.time, "monotonic", return_value=100) as clock, \
+                patch.object(torrent_sources, "_http", return_value=self.FEED) as http:
+            first = torrent_sources.search_torlock("Example")
+            clock.return_value = 130
+            second = torrent_sources.search_torlock("Example")
+            self.assertEqual(first, second)
+            self.assertEqual(http.call_count, 1)
+            clock.return_value = 161
+            self.assertEqual(torrent_sources.search_torlock("Example"), first)
+            self.assertEqual(http.call_count, 2)
+
     def test_torlock_listing_parser_reads_direct_magnets(self):
         page = """
         <table>

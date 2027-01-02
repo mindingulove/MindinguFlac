@@ -215,6 +215,9 @@ class AppConfig:
             metadata_timeout = max(10, min(180, int(value.get("torrent_metadata_timeout_seconds", 60))))
         except (ValueError, TypeError, OverflowError):
             metadata_timeout = 60
+        if (str(value.get("download_engine", "")).lower() == "torrent"
+                and str(value.get("download_service", "")).lower() in {"torrentdownloads", "solidtorrents"}):
+            value = {**value, "download_service": "all"}
         return cls(
             profile_name=str(value.get("profile_name", "") or "").strip()[:40],
             cache_dir=_to_path(cache_dir_str, default_cache_dir),

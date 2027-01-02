@@ -1,14 +1,16 @@
-"""Manual Mornye verification in an app-owned desktop window."""
+"""Mornye verification with a hidden first attempt and visible manual fallback."""
 from __future__ import annotations
 
 import sys
 import threading
 import time
 from urllib.parse import urlparse
+from native_verification import TURNSTILE_POINT_SCRIPT, click_hidden_webview
 
 # Run before page scripts so a grant returned by the page's own verify request
 # can be read by the app. Never send the grant to the player or write it to logs.
 _CAPTURE = r"""(() => {
+  window.open = () => null;
   let grant = '';
   const capture = text => { try { const d = JSON.parse(text); if (d && typeof d.grant === 'string') grant = d.grant; } catch (_) {} };
   Object.defineProperty(window, '__mindinguVerificationGrant', { get: () => grant });
@@ -26,7 +28,7 @@ _CAPTURE = r"""(() => {
 
 
 def make_solver(main_window):
-    """Return the Mornye solver contract, using the user's manual verification."""
+    """Return Mornye's grant contract, revealing stalled checks for manual input."""
     def solve(sitekey, siteurl, timeout=45, hold_open_seconds=0, cancel_event=None, browser_info=None):
         del sitekey, hold_open_seconds, browser_info
         parsed = urlparse(siteurl)
@@ -34,10 +36,10 @@ def make_solver(main_window):
             raise ValueError('Invalid Mornye verification URL')
         import webview
         closed, ready = threading.Event(), threading.Event()
-        result = {'error': None}
+        result = {'error': None, 'manual': False}
         window = webview.create_window('Mornye verification — Mindinguflac',
                                        html='<html><body style="background:#090b10;color:white;font-family:sans-serif">Opening verification…</body></html>',
-                                       width=720, height=760, min_size=(480, 480), on_top=True,
+                                       width=720, height=760, min_size=(480, 480), hidden=True,
                                        background_color='#090b10')
         if window is None:
             raise RuntimeError('Could not open the Mornye verification window')
@@ -62,12 +64,7 @@ def make_solver(main_window):
             finally:
                 ready.set()
 
-        def raise_if_player_active():
-            if not closed.is_set() and webview.active_window() is main_window:
-                window.restore()
-                window.show()
-
-        from mornye_runtime import verification_pending
+        from mornye_runtime import verification_pending, verification_manual
         verification_pending.set()
         deadline = time.monotonic() + max(1, int(timeout))
         try:
@@ -93,38 +90,57 @@ def make_solver(main_window):
             if 'script' in result and not result['script'].Wait(max(0, int((deadline - time.monotonic()) * 1000))):
                 raise TimeoutError('Verification script did not initialize')
             window.load_url(siteurl)
+            automatic_deadline = time.monotonic() + 10
+            clicks, next_click = 0, 0.0
+
+            def reveal():
+                try:
+                    if not closed.is_set():
+                        window.restore()
+                        window.show()
+                        verification_manual.set()
+                except Exception as exc:
+                    result['error'] = exc
+
             while time.monotonic() < deadline and not closed.is_set():
                 if cancel_event and cancel_event.is_set():
                     raise RuntimeError('Verification cancelled')
                 try:
-                    # Bring back a pending challenge when the player regains
-                    # focus. Leave other foreground applications alone.
-                    dispatch(raise_if_player_active)
                     current = urlparse(window.get_current_url() or '')
                     if current.scheme == 'https' and current.hostname == parsed.hostname:
                         grant = window.evaluate_js("window.__mindinguVerificationGrant || ''")
                         if isinstance(grant, str) and grant.strip():
                             return '', grant.strip()
+                        if not result['manual'] and clicks < 1 and time.monotonic() >= next_click:
+                            point = window.evaluate_js(TURNSTILE_POINT_SCRIPT)
+                            if isinstance(point, dict):
+                                click_hidden_webview(window, point, width=720, height=760)
+                                clicks += 1
+                                next_click = time.monotonic() + 3
                 except Exception:
                     pass
+                now = time.monotonic()
+                if not result['manual'] and (now >= automatic_deadline or (clicks and now >= next_click)):
+                    result['manual'] = True
+                    deadline = max(deadline, now + 120)
+                    dispatch(reveal)
+                if result['error']:
+                    raise RuntimeError('Could not display the verification window') from result['error']
                 closed.wait(0.5)
             raise TimeoutError('Verification window closed or timed out')
         finally:
+            verification_manual.clear()
             verification_pending.clear()
             if not closed.is_set():
                 try:
                     window.destroy()
                 except Exception:
                     pass
-            try:
-                main_window.show()
-            except Exception:
-                pass
     return solve
 
 
 def install(main_window):
-    """Install on macOS and Windows after Mornye's utilities extension is configured."""
+    """Install the native solver with a manual fallback after Mornye's utilities are configured."""
     if sys.platform not in ('darwin', 'win32'):
         return False
     from mornye.extensions.utilities import load_module

@@ -90,10 +90,26 @@ def _patched_fetch(responses):
 
 
 class MonochromeBackendTests(unittest.TestCase):
+    def setUp(self):
+        import requests
+        from contextlib import nullcontext
+        # Catalog tests mock requests.get; keep all transport calls behind
+        # that boundary and fail immediately if a fixture misses its mock.
+        transport = patch.object(backend_monochrome, "create_http_session",
+                                 side_effect=lambda: nullcontext(requests))
+        transport.start()
+        self.addCleanup(transport.stop)
+        network = patch("requests.sessions.Session.request", side_effect=AssertionError("Network disabled in unit tests"))
+        network.start()
+        self.addCleanup(network.stop)
+        resolver = patch.object(backend_monochrome, "resolve_stream_request", side_effect=lambda url, client: url)
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
     def test_save_resolved_playback_uses_existing_bytes_without_search(self):
         import native_audio
         flac = b"fLaC" + bytes(range(256)) * 500
-        url = "https://apiv2.monochrome.st/default/track/123"
+        url = "https://api.jukebox.work/v2/play/123"
         session, patchers = _patched_fetch([_Response(chunks=[flac], status_code=206,
             headers={"Content-Range": f"bytes 0-{len(flac)-1}/{len(flac)}"})])
         job = {"id": "save", "title": "Song", "artist": "Artist", "mode": "download",
@@ -189,7 +205,7 @@ class MonochromeBackendTests(unittest.TestCase):
         import native_audio
         session, patchers = _patched_fetch(responses)
         with patchers[0], patchers[1]:
-            fetch = native_audio._monochrome_fetch("https://apiv2.monochrome.st/default/track/resume-test")
+            fetch = native_audio._monochrome_fetch("https://api.jukebox.work/v2/play/3201")
             fetch.thread.join(timeout=5)
         return fetch, session
 
@@ -241,6 +257,7 @@ class MonochromeBackendTests(unittest.TestCase):
     def test_android_downloads_through_the_okhttp_bridge(self):
         import sys
         import native_audio
+        from contextlib import nullcontext
         body = b"fLaC" + b"z" * 150000
         calls = []
 
@@ -276,13 +293,15 @@ class MonochromeBackendTests(unittest.TestCase):
             fetch.cancel()
         native_audio._monochrome_fetches.clear()
         with patch.dict(sys.modules, {"java": SimpleNamespace(jclass=lambda name: MonochromeHttp)}), \
+             patch.object(backend_monochrome, "create_http_session", return_value=nullcontext(SimpleNamespace(headers={"User-Agent": "Android WebView"}))), \
              patch.object(native_audio, "_on_android", return_value=True):
-            fetch = native_audio._monochrome_fetch("https://apiv2.monochrome.st/default/track/android-test")
+            fetch = native_audio._monochrome_fetch("https://api.jukebox.work/v2/play/3202")
             fetch.thread.join(timeout=5)
         self.assertTrue(fetch.done, fetch.error)
         self.assertEqual(fetch.path.read_bytes(), body)
         self.assertEqual(len(calls), 1)
         self.assertIn('"Range": "bytes=0-"', calls[0][1])
+        self.assertIn('"User-Agent": "Android WebView"', calls[0][1])
         self.assertTrue(Response.closed)
         fetch.cancel()
 
@@ -423,7 +442,7 @@ class MonochromeBackendTests(unittest.TestCase):
 
         self.assertEqual(rows[0]["title"], "Time")
         args, kwargs = get.call_args
-        self.assertEqual(args[0], "https://apiv2.monochrome.st/catalog/search/tracks")
+        self.assertEqual(args[0], "https://api.jukebox.work/catalog/search/tracks")
         self.assertEqual(kwargs["params"], {"q": "Pink Floyd Time", "limit": 50})
         self.assertEqual(kwargs["headers"]["Accept"], "application/json")
 
@@ -554,12 +573,12 @@ class MonochromeBackendTests(unittest.TestCase):
             self.assertEqual(job["active_audio_path"], str(output))
             self.assertEqual(job["active_audio_ready_bytes"], len(flac))
             self.assertEqual(job["active_audio_size"], len(flac))
-            self.assertTrue(job["resolved_url"].endswith("/track/154140608489852928"))
+            self.assertTrue(job["resolved_url"].endswith("/v2/play/154140608489852928"))
 
-        self.assertEqual(get.call_args_list[0].args[0], "https://apiv2.monochrome.st/catalog/search/tracks")
+        self.assertEqual(get.call_args_list[0].args[0], "https://api.jukebox.work/catalog/search/tracks")
         self.assertEqual(get.call_args_list[0].kwargs["params"]["q"], "Time Pink Floyd")
         url, headers = session.calls[0]
-        self.assertEqual(url, "https://apiv2.monochrome.st/default/track/154140608489852928")
+        self.assertEqual(url, "https://api.jukebox.work/v2/play/154140608489852928")
         self.assertEqual(headers["Range"], "bytes=0-")
         self.assertIn("audio/flac", headers["Accept"])
         self.assertEqual(headers["Accept-Encoding"], "identity")
@@ -617,7 +636,7 @@ class MonochromeBackendTests(unittest.TestCase):
 
         self.assertEqual(get.call_args_list[0].args[0], "https://primary.example/search/tracks")
         self.assertEqual(get.call_args_list[1].args[0], "https://backup.example/search/tracks")
-        self.assertEqual(session.calls[0][0], "https://backup.example/track/12345678901234567")
+        self.assertEqual(session.calls[0][0], "https://backup.example/12345678901234567")
 
     def test_stream_mode_resolves_direct_url_without_downloading_audio(self):
         selected = {"id": "154140608489852928", "title": "Time", "artistNames": ["Pink Floyd"]}
@@ -631,7 +650,7 @@ class MonochromeBackendTests(unittest.TestCase):
 
         self.assertTrue(job["direct_stream"])
         self.assertEqual(job["status"], "finished")
-        self.assertEqual(job["resolved_url"], "https://apiv2.monochrome.st/default/track/154140608489852928")
+        self.assertEqual(job["resolved_url"], "https://api.jukebox.work/v2/play/154140608489852928")
         self.assertEqual(get.call_count, 1)
         self.assertIn("streaming directly", manager.events[-1][1])
 
@@ -655,6 +674,47 @@ class MonochromeBackendTests(unittest.TestCase):
         self.assertEqual(get.call_count, 1)
         self.assertEqual(job["status"], "finished")
 
+    def test_stream_resolves_recording_ids_and_legacy_catalog_ids(self):
+        catalog_id = "154140608489852928"
+        other_id = "154140608489852929"
+        cases = [
+            ({"id": "metadata-only", "recordingId": catalog_id}, catalog_id),
+            ({"recordingId": int(catalog_id)}, catalog_id),
+            ({"trackId": catalog_id, "recordingId": other_id}, catalog_id),
+            ({"id": "x:opaque_source", "recordingId": catalog_id}, catalog_id),
+            ({"trackId": "tracks:" + other_id, "recordingId": catalog_id}, catalog_id),
+            ({"id": "tracks:" + catalog_id}, catalog_id),
+            ({"id": "tracks:track:" + catalog_id}, catalog_id),
+            ({"id": "mono:" + catalog_id}, catalog_id),
+            ({"trackId": "mono:track:" + catalog_id}, catalog_id),
+            ({"trackId": "pooh:opaque_source", "recordingId": "not-a-catalog-id"}, "pooh%3Aopaque_source"),
+        ]
+        for identifiers, expected in cases:
+            with self.subTest(identifiers=identifiers), tempfile.TemporaryDirectory() as tmp:
+                row = {**identifiers, "title": "Fixture", "artistNames": ["Artist"], "isrc": "FIXTURE"}
+                job = {"id": "job", "title": "Fixture", "artist": "Artist", "isrc": "FIXTURE", "mode": "stream"}
+                with patch("requests.get", return_value=_Response({"tracks": [row]})):
+                    backend_monochrome.run(Path(tmp), job, _Manager())
+                self.assertEqual(job["resolved_url"], "https://api.jukebox.work/v2/play/" + expected)
+                self.assertEqual(job["status"], "finished")
+                self.assertTrue(job["direct_stream"])
+
+    def test_musicbrainz_ids_and_malformed_legacy_ids_are_not_playback_ids(self):
+        invalid_ids = [
+            {"id": "metadata-only", "recordingId": "876ecb9b-5762-4c16-b5cc-c7aa56342616"},
+            {"id": "metadata-only", "recordingId": "123"},
+            {"id": "tracks:track:154140608489852928/../private"},
+            {"id": "mono:x:opaque_source"},
+        ]
+        for identifiers in invalid_ids:
+            with self.subTest(identifiers=identifiers), tempfile.TemporaryDirectory() as tmp:
+                row = {**identifiers, "title": "Fixture", "artistNames": ["Artist"], "isrc": "FIXTURE"}
+                job = {"id": "job", "title": "Fixture", "artist": "Artist", "isrc": "FIXTURE", "mode": "stream"}
+                with patch("requests.get", return_value=_Response({"tracks": [row]})):
+                    with self.assertRaisesRegex(RuntimeError, "invalid track ID"):
+                        backend_monochrome.run(Path(tmp), job, _Manager())
+                self.assertNotIn("resolved_url", job)
+
     def test_stream_rejection_cooldown_and_stream_headers(self):
         with patch.object(backend_monochrome, "_stream_blocked_until", 0.0):
             self.assertEqual(backend_monochrome.stream_block_reason(), "")
@@ -663,7 +723,7 @@ class MonochromeBackendTests(unittest.TestCase):
             backend_monochrome.note_stream_rejected(403)
             self.assertIn("HTTP 403", backend_monochrome.stream_block_reason())
         headers = backend_monochrome.stream_request_headers()
-        self.assertEqual(headers["User-Agent"], "Mindinguflac")
+        self.assertNotIn("User-Agent", headers)  # supplied by the browser transport
         self.assertIn("audio/flac", headers["Accept"])
         self.assertNotIn("Origin", headers)
         self.assertNotIn("Connection", headers)
@@ -707,7 +767,7 @@ class MonochromeBackendTests(unittest.TestCase):
         flac = b"fLaC" + b"x" * 1000
         session, patchers = _patched_fetch([_Response(chunks=[flac], status_code=206,
                                                       headers={"Content-Range": f"bytes 0-{len(flac) - 1}/{len(flac)}"})])
-        url = "https://apiv2.monochrome.st/default/track/154140608489852928"
+        url = "https://api.jukebox.work/v2/play/154140608489852928"
         manager = _Manager()
         job = {"id": "job", "title": "Song", "artist": "Artist", "mode": "download"}
         with tempfile.TemporaryDirectory() as tmp, \

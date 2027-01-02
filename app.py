@@ -2564,6 +2564,14 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     self.send_json({"available": False, "current": APP_VERSION, "check_failed": True})
                 return
+            if path == "/api/monochrome/stream_status":
+                url = _monochrome_stream_url(query.get("url", [""])[0])
+                if not url:
+                    self.send_error_json("Invalid Monochrome track URL", HTTPStatus.BAD_REQUEST)
+                    return
+                import native_audio as audio_module
+                self.send_json(audio_module.monochrome_stream_status(url))
+                return
             if path == "/api/monochrome/stream":
                 url = _monochrome_stream_url(query.get("url", [""])[0])
                 if not url:

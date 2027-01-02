@@ -17,9 +17,16 @@ import html
 import logging
 import re
 import urllib.parse
+import urllib.error
 import urllib.request
 import ssl
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+import threading
+import xml.etree.ElementTree as ET
+from collections import OrderedDict
+from contextvars import ContextVar, copy_context
+from queue import Empty, SimpleQueue
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 _TRACKERS = [
     "udp://tracker.opentrackr.org:1337/announce",
@@ -31,45 +38,17 @@ _TRACKERS = [
 ]
 
 _DEAD_HASH = "0" * 40
-_TORRENTDOWNLOADS_BASE = "https://www.torrentdownloads.pro"
-_TORRENTDOWNLOADS_MUSIC_CATEGORY = "5"
 _LIMETORRENTS_BASES = [
+    "https://www.limetorrents.fun",
     "https://www.limetorrents.info",
     "https://www.limetorrents.pro",
     "https://www.limetorrents.asia",
     "https://www.limetorrents.zone",
     "https://www.limetorrents.co",
     "https://www.limetorrent.ws",
-    "https://www.limetorrents.fun",
 ]
 _TORLOCK_BASES = [
     "https://www.torlock.com",
-    "https://www.torlock-official.live",
-    "https://www.torlock.top",
-]
-_TORRENTDOWNLOADS_CATEGORY_ALIASES = [
-    ("compilation", "515"), ("various artists", "515"), (" va ", "515"),
-    ("country western", "59"), ("country", "59"), ("western", "59"),
-    ("drum n bass", "60"), ("drum and bass", "60"), ("dnb", "60"),
-    ("hardhouse", "78"), ("old school", "78"),
-    ("heavy death metal", "306"), ("death metal", "306"),
-    ("indie britpop", "511"), ("britpop", "511"), ("indie", "511"),
-    ("game music", "62"), ("video game", "62"), ("vgm", "62"),
-    ("non english", "522"), ("world", "522"),
-    ("now thats what i call music", "507"), ("now that's what i call music", "507"),
-    ("music other", "79"),
-    ("rock n roll", "527"), ("rock and roll", "527"),
-    ("singer songwriter", "514"), ("singer-songwriter", "514"),
-    ("soundtrack", "77"), ("soundtracks", "77"),
-    ("alternative", "54"), ("anime", "160"), ("asian", "55"), ("blues", "56"),
-    ("christian", "57"), ("classical", "58"), ("classic", "58"),
-    ("electronic", "61"), ("electronica", "61"), ("dance", "61"), ("house", "61"),
-    ("techno", "61"), ("trance", "61"), ("folk", "519"), ("gothic", "233"),
-    ("hardcore", "63"), ("hardrock", "512"), ("hard rock", "512"),
-    ("hip hop", "64"), ("hip-hop", "64"), ("industrial", "65"), ("jazz", "66"),
-    ("karaoke", "67"), ("latin", "521"), ("metal", "68"), ("motown", "526"),
-    ("pop", "70"), ("punk", "71"), ("r&b", "72"), ("rnb", "72"),
-    ("rap", "73"), ("reggae", "74"), ("rock", "75"), ("ska", "230"), ("soul", "505"),
 ]
 
 
@@ -78,45 +57,73 @@ def _magnet(info_hash: str, name: str) -> str:
     return f"magnet:?xt=urn:btih:{info_hash}&dn={urllib.parse.quote(name or '')}{trackers}"
 
 
+_request_failures = ContextVar("torrent_request_failures", default=None)
+_http_cooldowns = OrderedDict()
+_http_cooldown_lock = threading.Lock()
+_HTTP_COOLDOWN_SECONDS = {403: 60.0, 404: 300.0, 429: 120.0}
+_torlock_feeds = OrderedDict()
+_torlock_feed_lock = threading.Lock()
+
+
+def search_with_diagnostics(search):
+    failures = SimpleQueue()
+    token = _request_failures.set(failures)
+    try:
+        rows = search()
+    finally:
+        _request_failures.reset(token)
+    observed = []
+    while True:
+        try:
+            observed.append(failures.get_nowait())
+        except Empty:
+            return rows, observed
+
+
 def _http(url: str, data: bytes | None = None, headers: dict | None = None, timeout: int = 12) -> str:
     hdrs = {"User-Agent": "Mozilla/5.0"}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs)
+    origin = urllib.parse.urlsplit(url)
+    host_key = (origin.scheme, origin.netloc)
+    url_key = (url,)
     try:
         import certifi
         context = ssl.create_default_context(cafile=certifi.where())
     except Exception:
         context = None
-    with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
-        return resp.read().decode("utf-8", "replace")
-
-
-def torrentdownloads_category_from_metadata(metadata: dict | None) -> str:
-    """Pick a TorrentDownloads music subcategory from track metadata."""
-    if not isinstance(metadata, dict):
-        return _TORRENTDOWNLOADS_MUSIC_CATEGORY
-    values: list[str] = []
-    for key in ("genre", "genres", "style", "styles", "tags"):
-        value = metadata.get(key)
-        if isinstance(value, str):
-            values.append(value)
-        elif isinstance(value, (list, tuple, set)):
-            values.extend(str(item) for item in value if item)
-    album = str(metadata.get("album") or "")
-    if "soundtrack" in album.lower():
-        values.append("soundtrack")
-    for value in values:
-        text = " " + re.sub(r"[^a-z0-9&']+", " ", value.lower()).strip() + " "
-        for needle, category_id in _TORRENTDOWNLOADS_CATEGORY_ALIASES:
-            if f" {needle} " in text or needle in text:
-                return category_id
-    return _TORRENTDOWNLOADS_MUSIC_CATEGORY
-
-
-def _torrentdownloads_search_slug(query: str) -> str:
-    slug = re.sub(r"\s+", "-", (query or "").strip())
-    return urllib.parse.quote(slug, safe="")
+    try:
+        with _http_cooldown_lock:
+            now = time.monotonic()
+            for key in (host_key, url_key):
+                cached = _http_cooldowns.get(key)
+                if cached is None:
+                    continue
+                until, status = cached
+                if now < until:
+                    raise urllib.error.HTTPError(url, status, "Provider cooldown", {}, None)
+                del _http_cooldowns[key]
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except OSError as exc:
+        if (isinstance(exc, urllib.error.HTTPError)
+                and exc.code in _HTTP_COOLDOWN_SECONDS
+                and exc.reason != "Provider cooldown"):
+            # Denials affect the whole origin; a missing URL must not disable
+            # other queries on an otherwise healthy provider.
+            key = url_key if exc.code == 404 else host_key
+            with _http_cooldown_lock:
+                _http_cooldowns[key] = (time.monotonic() + _HTTP_COOLDOWN_SECONDS[exc.code], exc.code)
+                _http_cooldowns.move_to_end(key)
+                while len(_http_cooldowns) > 128:
+                    _http_cooldowns.popitem(last=False)
+        failures = _request_failures.get()
+        if failures is not None:
+            reason = getattr(exc, "reason", exc)
+            label = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(reason).__name__
+            failures.put(f"{urllib.parse.urlsplit(url).hostname} {label}")
+        raise
 
 
 def _dash_search_slug(query: str) -> str:
@@ -134,111 +141,6 @@ def _int_from_text(value: str) -> int:
         return int(re.sub(r"[^\d]", "", value or "") or 0)
     except Exception:
         return 0
-
-
-def _torrentdownloads_parse_listing(page: str, limit: int = 30) -> list[dict]:
-    rows = re.findall(r'<div class="grey_bar3[^"]*">(.*?)</div>', page or "", flags=re.I | re.S)
-    parsed: list[dict] = []
-    for row in rows:
-        link_match = re.search(
-            r'<a\s+href="(?P<href>/torrent/[^"]+)"[^>]*title="View torrent info\s*:\s*(?P<title>[^"]+)"',
-            row,
-            flags=re.I | re.S,
-        )
-        if not link_match:
-            continue
-        spans = re.findall(r"<span[^>]*>(.*?)</span>", row, flags=re.I | re.S)
-        numeric_spans = []
-        for span in spans:
-            cleaned = re.sub(r"<[^>]+>", "", span)
-            cleaned = html.unescape(cleaned).replace("\xa0", " ").strip()
-            if cleaned:
-                numeric_spans.append(cleaned)
-        seeds = 0
-        leeches = 0
-        size = ""
-        if len(numeric_spans) >= 3:
-            try:
-                seeds = int(re.sub(r"[^\d]", "", numeric_spans[-3]) or 0)
-            except Exception:
-                seeds = 0
-            try:
-                leeches = int(re.sub(r"[^\d]", "", numeric_spans[-2]) or 0)
-            except Exception:
-                leeches = 0
-            size = numeric_spans[-1]
-        title = html.unescape(link_match.group("title")).strip()
-        parsed.append({
-            "title": title,
-            "detail_url": urllib.parse.urljoin(_TORRENTDOWNLOADS_BASE, link_match.group("href")),
-            "size": size,
-            "seeders": seeds,
-            "leechers": leeches,
-            "source": "torrentdownloads",
-            "category": "audio",
-        })
-        if len(parsed) >= limit:
-            break
-    return parsed
-
-
-def _torrentdownloads_detail_magnet(detail_url: str, title: str, timeout: int = 12) -> str:
-    try:
-        page = _http(detail_url, timeout=timeout)
-    except Exception:
-        return ""
-    magnet_match = re.search(r'href=["\'](magnet:\?xt=urn:btih:[^"\']+)["\']', page, flags=re.I)
-    if magnet_match:
-        return html.unescape(magnet_match.group(1))
-    hash_match = re.search(r"\b([A-Fa-f0-9]{40})\b", page)
-    if hash_match:
-        return _magnet(hash_match.group(1), title)
-    return ""
-
-
-def search_torrentdownloads(query: str, category_id: str | int | None = None, timeout: int = 12) -> list[dict]:
-    out: list[dict] = []
-    query_slug = _torrentdownloads_search_slug(query)
-    if not query_slug:
-        return out
-    category = str(category_id or _TORRENTDOWNLOADS_MUSIC_CATEGORY).strip() or _TORRENTDOWNLOADS_MUSIC_CATEGORY
-    urls = [f"{_TORRENTDOWNLOADS_BASE}/search/{category}/{query_slug}/"]
-    if category != "all":
-        urls.append(f"{_TORRENTDOWNLOADS_BASE}/search/all/{query_slug}/")
-    seen_details: set[str] = set()
-    candidates: list[dict] = []
-    for url in urls:
-        try:
-            for item in _torrentdownloads_parse_listing(_http(url, timeout=timeout)):
-                detail_url = item.get("detail_url") or ""
-                if not detail_url or detail_url in seen_details:
-                    continue
-                seen_details.add(detail_url)
-                candidates.append(item)
-        except Exception:
-            continue
-        if candidates:
-            break
-    if not candidates:
-        return out
-
-    with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as executor:
-        futures = [
-            executor.submit(_torrentdownloads_detail_magnet, item["detail_url"], item["title"], timeout)
-            for item in candidates
-        ]
-        for item, future in zip(candidates, futures):
-            try:
-                magnet = future.result() or ""
-            except Exception:
-                magnet = ""
-            if not magnet:
-                continue
-            result = dict(item)
-            result["magnet"] = magnet
-            result.pop("detail_url", None)
-            out.append(result)
-    return out
 
 
 def _limetorrents_parse_listing(page: str, limit: int = 30) -> list[dict]:
@@ -299,7 +201,7 @@ def search_limetorrents(query: str, timeout: int = 12) -> list[dict]:
 
     executor = ThreadPoolExecutor(max_workers=min(4, len(_LIMETORRENTS_BASES)))
     try:
-        futures = [executor.submit(fetch_base, base) for base in _LIMETORRENTS_BASES]
+        futures = [executor.submit(copy_context().run, fetch_base, base) for base in _LIMETORRENTS_BASES]
         for future in as_completed(futures, timeout=per_mirror_timeout + 1.0):
             try:
                 results = future.result()
@@ -389,45 +291,83 @@ def _torlock_parse_detail_links(page: str, base: str, limit: int = 12) -> list[d
     return candidates
 
 
-def search_torlock(query: str, timeout: int = 12) -> list[dict]:
-    """Search TorLock music category."""
-    slug = _dash_search_slug(query)
-    if not slug:
-        return []
-    per_mirror_timeout = max(1.0, min(float(timeout), 3.0))
-    for base in _TORLOCK_BASES:
+def _torlock_parse_feed(feed: str) -> list[dict]:
+    """Read the official Torznab feed without visiting blocked HTML pages."""
+    root = ET.fromstring(feed)
+    if root.tag != "rss" or root.find("channel") is None:
+        raise ValueError("TorLock did not return a Torznab RSS feed")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in root.findall("./channel/item"):
+        attrs = {
+            attr.get("name"): attr.get("value", "")
+            for attr in item.findall("{http://torznab.com/schemas/2015/feed}attr")
+        }
+        title = (item.findtext("title") or "").strip()
+        enclosure = item.find("enclosure")
+        candidates = (
+            attrs.get("magneturl", ""), item.findtext("link") or "",
+            enclosure.get("url", "") if enclosure is not None else "",
+        )
+        magnet = next((value for value in candidates if value.startswith("magnet:?xt=urn:btih:")), "")
+        info_hash = attrs.get("infohash", "")
+        if not magnet and re.fullmatch(r"[a-fA-F0-9]{40}", info_hash):
+            magnet = _magnet(info_hash, title)
+        if not title or not magnet or magnet in seen:
+            continue
+        seen.add(magnet)
+        seeders = _int_from_text(attrs.get("seeders", ""))
+        leechers = (_int_from_text(attrs["leechers"]) if "leechers" in attrs else
+                    max(0, _int_from_text(attrs.get("peers", "")) - seeders))
+        category_id = str(attrs.get("category") or item.findtext("category") or "")
+        category = ("audio" if category_id.startswith("3") else
+                    "video" if category_id.startswith(("2", "5")) else "unknown")
+        out.append({
+            "title": title, "magnet": magnet,
+            "size": str(attrs.get("size") or item.findtext("size") or
+                        (enclosure.get("length", "") if enclosure is not None else "")),
+            "seeders": seeders, "leechers": leechers,
+            "source": "torlock", "category": category,
+        })
+    return out
+
+
+def _torlock_api_feed(url: str, timeout: int) -> str:
+    # TorLock asks clients to cache identical feed URLs for at least a minute.
+    # Share in-flight requests as well: desktop/Android search fans out threads.
+    with _torlock_feed_lock:
+        cached = _torlock_feeds.get(url)
+        owner = cached is None or time.monotonic() >= cached[0]
+        if owner:
+            pending = Future()
+            _torlock_feeds[url] = (time.monotonic() + 60.0, pending)
+            _torlock_feeds.move_to_end(url)
+            while len(_torlock_feeds) > 128:
+                _torlock_feeds.popitem(last=False)
+        else:
+            pending = cached[1]
+    if owner:
         try:
-            page = _http(f"{base}/music/torrents/{slug}.html", timeout=per_mirror_timeout)
-        except Exception:
-            continue
+            pending.set_result(_http(url, timeout=timeout, headers={
+                "Accept": "application/rss+xml, application/xml, text/xml",
+            }))
+        except Exception as exc:
+            pending.set_exception(exc)
+    return pending.result(timeout=timeout)
 
-        direct = _torlock_parse_listing(page)
-        if direct:
-            return direct
 
-        candidates = _torlock_parse_detail_links(page, base)
-        if not candidates:
-            continue
-        out: list[dict] = []
-        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as executor:
-            futures = [
-                executor.submit(_torlock_detail_magnet, item["detail_url"], item["title"], timeout)
-                for item in candidates
-            ]
-            for item, future in zip(candidates, futures):
-                try:
-                    magnet = future.result() or ""
-                except Exception:
-                    magnet = ""
-                if not magnet:
-                    continue
-                result = dict(item)
-                result["magnet"] = magnet
-                result.pop("detail_url", None)
-                out.append(result)
-        if out:
-            return out
-    return []
+def search_torlock(query: str, timeout: int = 12) -> list[dict]:
+    """Search the official keyless TorLock API's music category."""
+    if not query.strip():
+        return []
+    params = urllib.parse.urlencode({
+        "t": "music-search", "q": query.strip(), "cat": "3000", "limit": 50,
+    })
+    url = f"{_TORLOCK_BASES[0]}/torznab/api?{params}"
+    try:
+        return _torlock_parse_feed(_torlock_api_feed(url, timeout))
+    except Exception:
+        return _knaben_fallback(query, timeout, "torlock")
 
 
 def search_apibay(query: str, timeout: int = 12) -> list[dict]:
@@ -465,18 +405,16 @@ def search_apibay(query: str, timeout: int = 12) -> list[dict]:
 
 def search_knaben(query: str, timeout: int = 12) -> list[dict]:
     out: list[dict] = []
+    if not query.strip():
+        return out
     try:
-        body = json.dumps({
-            "query": query,
-            "order_by": "seeders",
-            "order_direction": "desc",
-            "size": 50,
-            "hide_unsafe": False,
-        }).encode()
+        # Use the canonical host and GET API. Redirecting a POST from .eu can
+        # discard its body and return recent uploads instead of search hits.
+        params = urllib.parse.urlencode({
+            "q": query.strip(), "o": "seeders", "d": "desc", "s": 50,
+        })
         data = json.loads(_http(
-            "https://api.knaben.eu/v1",
-            data=body,
-            headers={"Content-Type": "application/json"},
+            "https://api.knaben.org/v2/search?" + params,
             timeout=timeout,
         ))
         for item in (data.get("hits") or []):
@@ -501,7 +439,7 @@ def search_knaben(query: str, timeout: int = 12) -> list[dict]:
                 "size": str(item.get("bytes") or ""),
                 "seeders": int(item.get("seeders") or 0),
                 "leechers": int(item.get("peers") or 0),
-                "source": "knaben:" + str(item.get("tracker") or "agg"),
+                "source": "knaben:" + str(item.get("tracker") or item.get("cachedOrigin") or "agg"),
                 "category": category,
             })
     except Exception:
@@ -509,31 +447,12 @@ def search_knaben(query: str, timeout: int = 12) -> list[dict]:
     return out
 
 
-def search_solid(query: str, timeout: int = 12) -> list[dict]:
-    """Search SolidTorrents which aggregates 1337x, KAT, etc."""
-    out: list[dict] = []
-    try:
-        # SolidTorrents has a nice JSON API
-        url = f"https://solidtorrents.to/api/v1/search?q={urllib.parse.quote(query)}&category=Audio"
-        data = json.loads(_http(url, timeout=timeout))
-        for item in data.get("results", []):
-            title = item.get("title")
-            info_hash = item.get("infohash")
-            if not title or not info_hash:
-                continue
-            
-            out.append({
-                "title": title,
-                "magnet": f"magnet:?xt=urn:btih:{info_hash}&dn={urllib.parse.quote(title)}",
-                "size": str(item.get("size") or ""),
-                "seeders": int(item.get("seeders") or 0),
-                "leechers": int(item.get("leechers") or 0),
-                "source": "solid",
-                "category": "audio",
-            })
-    except Exception:
-        pass
-    return out
+def _knaben_fallback(query: str, timeout: int, provider: str) -> list[dict]:
+    """Keep fallback provenance visible instead of claiming direct-provider hits."""
+    rows = search_knaben(query, timeout)
+    for row in rows:
+        row["fallback_for"] = provider
+    return rows
 
 
 def _1337x_parse_listing(page: str, base: str, limit: int = 100) -> list[dict]:
@@ -596,12 +515,10 @@ def search_1337x(
     album: str = "",
     desktop_compact: bool = False,
 ) -> list[dict]:
-    """Search 1337x with its primary host, accessible mirrors, and artist fallback.
+    """Search 1337x with accessible mirrors and a Knaben fallback.
 
-    1337x.st currently answers non-browser clients with a Cloudflare challenge.
-    The .la mirror serves the same search/detail format without requiring a
-    browser, so keep .st first and use .la before older .to fallback. Searching
-    the artist alone also prevents broad multiword queries from hiding a good
+    The .la mirror is tried before the challenged .st host and older .to host.
+    Searching the artist alone prevents broad multiword queries from hiding a good
     album past the first few rows; the unified fuzzy/swarm ranker decides which
     of those rows belong in the candidate list.
     """
@@ -673,7 +590,7 @@ def search_1337x(
             seen_details.update(row["detail_url"] for row in candidates)
             out = []
             with ThreadPoolExecutor(max_workers=min(12, len(candidates))) as executor:
-                futures = [executor.submit(_1337x_detail_magnet, item["detail_url"], item["title"], timeout) for item in candidates]
+                futures = [executor.submit(copy_context().run, _1337x_detail_magnet, item["detail_url"], item["title"], timeout) for item in candidates]
                 for item, future in zip(candidates, futures):
                     try:
                         magnet = future.result() or ""
@@ -693,35 +610,34 @@ def search_1337x(
             break
     if collected:
         return collected
-    fallback = search_solid(query + " 1337x", timeout)
+    fallback = _knaben_fallback(query, timeout, "1337x")
     if cloudflare_challenge:
         if fallback:
             logging.getLogger(__name__).warning(
                 "1337x blocked this automated request with a Cloudflare challenge; "
-                "using %d SolidTorrents fallback candidate(s)", len(fallback),
+                "using %d Knaben fallback candidate(s)", len(fallback),
             )
         else:
             logging.getLogger(__name__).warning(
                 "1337x blocked this automated request with a Cloudflare challenge, "
-                "and the SolidTorrents fallback returned no candidates",
+                "and the Knaben fallback returned no candidates",
             )
     return fallback
 
 
 def search_kickass(query: str, timeout: int = 12) -> list[dict]:
-    """Kickass search via SolidTorrents and extra query flags."""
-    return search_solid(query + " kickass", timeout)
+    """Compatibility option backed by Knaben; no live direct Kickass API."""
+    return _knaben_fallback(query, timeout, "kickass")
 
 
 def search_extra(query: str, timeout: int = 12) -> list[dict]:
     """Query all extra sources in parallel and return the merged results."""
     results: list[dict] = []
     # Reordered to prioritize 1337x and Kickass results in the execution pool
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         futures = [
             executor.submit(search_1337x, query, timeout),
             executor.submit(search_kickass, query, timeout),
-            executor.submit(search_solid, query, timeout),
             executor.submit(search_knaben, query, timeout),
             executor.submit(search_apibay, query, timeout),
         ]
@@ -747,7 +663,6 @@ def _looks_like_clip(title: str) -> bool:
     if any(w in low for w in ("music video", "official video", "official clip", "video clip", "mv ", " mv", "promo")):
         return True
     return True  # accept by default; size filter handles the rest
-
 
 
 def _search_apibay_music_video(query: str, timeout: int) -> list[dict]:
@@ -816,28 +731,3 @@ def _search_knaben_music_video(query: str, timeout: int) -> list[dict]:
     except Exception:
         pass
     return out
-
-
-def _search_solid_music_video(query: str, timeout: int) -> list[dict]:
-    out: list[dict] = []
-    try:
-        url = f"https://solidtorrents.to/api/v1/search?q={urllib.parse.quote(query)}&category=Video"
-        data = json.loads(_http(url, timeout=timeout))
-        for item in data.get("results", []):
-            title = item.get("title")
-            info_hash = item.get("infohash")
-            if not title or not info_hash:
-                continue
-            out.append({
-                "title": title,
-                "magnet": f"magnet:?xt=urn:btih:{info_hash}&dn={urllib.parse.quote(title)}",
-                "size": str(item.get("size") or ""),
-                "seeders": int(item.get("seeders") or 0),
-                "leechers": int(item.get("leechers") or 0),
-                "source": "solid_video",
-                "category": "video",
-            })
-    except Exception:
-        pass
-    return out
-

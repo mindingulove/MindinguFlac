@@ -35,7 +35,7 @@ class StreamSyncTests(unittest.TestCase):
         ns = app_functions()
         canonical = ns['_monochrome_stream_url']
         self.assertEqual(canonical('https://tracks.monochrome.st/track/123?t=123'),
-                         'https://apiv2.monochrome.st/default/track/123')
+                         'https://api.jukebox.work/v2/play/123')
         for url in ('http://127.0.0.1/track/123', 'https://tracks.monochrome.st.evil/track/1',
                     'https://tracks.monochrome.st@evil/track/1', 'https://tracks.monochrome.st/search',
                     'https://tracks.monochrome.st/track/1/../secret'):
@@ -88,7 +88,7 @@ class StreamSyncTests(unittest.TestCase):
                     fetch.size = 16; fetch.done = True; fetch.condition.notify_all()
             with patch.object(native_audio, '_monochrome_fetch', return_value=fetch) as shared, \
                     patch.object(native_audio, '_release_monochrome_fetch') as release, \
-                    patch.dict(native_audio._monochrome_fetches, {'https://apiv2.monochrome.st/default/track/123': fetch}):
+                    patch.dict(native_audio._monochrome_fetches, {'https://api.jukebox.work/v2/play/123': fetch}):
                 threading.Thread(target=grow, daemon=True).start()
                 with urlopen(url, timeout=3) as response:
                     self.assertEqual(response.headers['Content-Length'], '16')

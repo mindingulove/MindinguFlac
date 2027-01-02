@@ -3,6 +3,14 @@
 All notable changes to Mindinguflac are documented here.
 
 ---
+## [1.5.3] — 2027-01-01
+
+- Update Monochrome to the current Jukebox catalog and playback descriptor API, including source IDs, recording-ID fallback, and legacy ID normalization.
+- Run Monochrome verification in app-owned native views and show upstream stream errors without repeated reconnect loops.
+- Show Mornye's native verification window when background verification needs manual input.
+- Refresh torrent provider searches and migrate retired source selections.
+- Publish Android ARM64 build 63 with version 1.5.3 and the existing update signing certificate.
+
 ## [1.5] — 2026-11-28
 
 - Introduce MindinguNet profiles, friend invitations, nearby requests, listening activity and direct messages.

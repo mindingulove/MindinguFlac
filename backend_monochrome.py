@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+import os
+import ipaddress
 import threading
 import time
 import unicodedata
@@ -9,15 +11,35 @@ import urllib.parse
 from pathlib import Path
 
 
-_CATALOG_BASE = "https://apiv2.monochrome.st/catalog"
-_STREAM_BASE = "https://apiv2.monochrome.st/default"
+_CATALOG_BASE = "https://api.jukebox.work/catalog"
+_STREAM_BASE = "https://api.jukebox.work/v2/play"
 _INSTANCES = ((_CATALOG_BASE, _STREAM_BASE),)
 _SITE = "https://monochrome.st"
-_USER_AGENT = "Mindinguflac"
+_TRACK_ID_PATTERN = r"[0-9]+|(?:newapi|fallback2?|default|pooh|senl|x):[A-Za-z0-9_-]+"
+_CATALOG_ID_PATTERN = r"[0-9]{17,20}"
+
+
+def create_http_session():
+    """Use Chromium-compatible TLS on desktop and packaged requests on Android."""
+    if os.environ.get("MINDINGUFLAC_ANDROID") != "1":
+        try:
+            from curl_cffi import requests as browser_requests
+        except ImportError:
+            pass
+        else:
+            return browser_requests.Session(impersonate="chrome", timeout=(20, 180))
+    import requests
+    return requests.Session()
 
 
 class CatalogUnavailable(RuntimeError):
     """The response applies to the catalog as a whole."""
+
+
+class StreamUnavailable(RuntimeError):
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
 
 
 def canonical_stream_url(value: str) -> str:
@@ -32,15 +54,98 @@ def canonical_stream_url(value: str) -> str:
         match = re.fullmatch(r"/track/([0-9]+)", parts.path)
     elif parts.netloc == "apiv2.monochrome.st":
         match = re.fullmatch(r"/default/track/([0-9]+)", parts.path)
+    elif parts.netloc == "api.jukebox.work":
+        match = re.fullmatch(rf"/v2/play/({_TRACK_ID_PATTERN})", urllib.parse.unquote(parts.path))
     else:
         return ""
-    return f"{_STREAM_BASE}/track/{match[1]}" if match else ""
+    return f"{_STREAM_BASE}/{urllib.parse.quote(match[1], safe='')}" if match else ""
+
+
+def _playback_track_id(item: dict) -> str:
+    """Resolve a catalog row in the same order as Monochrome's player."""
+    track_id = str(item.get("trackId") or item.get("id") or "").strip()
+    # Keep existing numeric track IDs valid, including persisted legacy IDs.
+    if re.fullmatch(r"[0-9]+", track_id):
+        return track_id
+    recording_id = str(item.get("recordingId") or "").strip()
+    if re.fullmatch(_CATALOG_ID_PATTERN, recording_id):
+        return recording_id
+    legacy_id = re.sub(r"^(?:tracks|mono):(?:track:)?", "", track_id)
+    if re.fullmatch(_CATALOG_ID_PATTERN, legacy_id):
+        return legacy_id
+    return track_id if re.fullmatch(_TRACK_ID_PATTERN, track_id) else ""
+
+
+def _media_stream_url(value: str, auth: dict) -> str:
+    """Keep external provider media behind the official authenticated proxy."""
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        host = parsed.hostname or ""
+        if (parsed.scheme != "https" or parsed.username or parsed.password
+                or parsed.port not in (None, 443) or not host):
+            raise ValueError
+    except ValueError:
+        raise StreamUnavailable("Monochrome returned an unsupported audio host") from None
+    if host in {"api.jukebox.work", "tracks.monochrome.st", "apiv2.monochrome.st", "apiv2n2.monochrome.st"}:
+        return value
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host or host.endswith((".local", ".localhost")):
+            raise StreamUnavailable("Monochrome returned an unsupported audio host")
+    else:
+        raise StreamUnavailable("Monochrome returned an unsupported audio host")
+    # The current web client wraps external CDN URLs in /v2/media and attaches
+    # its playback session to that request. Do not send session tokens to CDNs.
+    params = {"u": value}
+    if auth:
+        params["s"] = auth["session"]
+    return "https://api.jukebox.work/v2/media?" + urllib.parse.urlencode(params)
+
+
+def resolve_stream_request(value: str, client) -> str:
+    """Resolve the current API's JSON descriptor before opening media bytes."""
+    url = canonical_stream_url(value)
+    if not url:
+        raise StreamUnavailable("Invalid Monochrome track URL")
+    import monochrome_webview
+    auth = monochrome_webview.current_session()
+    for attempt in range(2):
+        params = {"q": "lossless"}
+        headers = {"Accept": "application/json"}
+        if auth:
+            params["s"] = auth["session"]
+            headers["User-Agent"] = auth["user_agent"]
+            client.headers.update({"User-Agent": auth["user_agent"]})
+        response = client.get(url, params=params, headers=headers, timeout=(5, 20))
+        try:
+            status = int(response.status_code)
+            if status in (401, 403):
+                if attempt:
+                    raise StreamUnavailable(f"Monochrome rejected automatic verification (HTTP {status})", status)
+            else:
+                if status != 200:
+                    raise StreamUnavailable(f"Monochrome playback resolution failed (HTTP {status})", status)
+                payload = response.json()
+                media_url = payload.get("url") if isinstance(payload, dict) else None
+                if not isinstance(media_url, str):
+                    raise StreamUnavailable("Monochrome returned no audio source")
+                if payload.get("lossless") is False or payload.get("quality") in {"low", "high"}:
+                    raise StreamUnavailable("Monochrome did not provide lossless audio")
+                return _media_stream_url(media_url, auth)
+        finally:
+            response.close()
+        monochrome_webview.invalidate_session()
+        try:
+            auth = monochrome_webview.playback_session()
+        except RuntimeError as exc:
+            raise StreamUnavailable(str(exc), status) from None
 
 
 # Monochrome answers abusive-looking clients with 429 and escalates to 403.
 # Retrying immediately only extends the block, so a rejected stream pauses the
 # engine for a while and new jobs fall back to YTP-DL until it expires.
-_STREAM_BLOCK_SECONDS = {403: 600.0, 429: 120.0}
+_STREAM_BLOCK_SECONDS = {401: 600.0, 403: 600.0, 429: 120.0}
 _stream_block_lock = threading.Lock()
 _stream_blocked_until = 0.0
 _stream_block_status = 0
@@ -86,12 +191,15 @@ def stream_block_reason() -> str:
     minutes = max(1, round(remaining / 60))
     if status == -1:
         return f"Monochrome streams kept failing (possibly rate limited); retrying it in {minutes} min"
+    if status == 401:
+        return f"Monochrome requires browser verification; retrying it in {minutes} min"
     label = "403 access denied" if status == 403 else "429 rate limited"
     return f"Monochrome refused streams (HTTP {label}); retrying it in {minutes} min"
 
 
 def stream_request_headers() -> dict[str, str]:
-    return {"Accept": "audio/flac, application/octet-stream", "Accept-Encoding": "identity", "User-Agent": _USER_AGENT}
+    # curl_cffi supplies the matching browser User-Agent for its TLS profile.
+    return {"Accept": "audio/flac, application/octet-stream", "Accept-Encoding": "identity"}
 
 
 def _decode_error(path: Path) -> str:
@@ -501,16 +609,17 @@ def _resolve_version(items: list[dict], match: dict | None, title: str, artist: 
 
 def _search_items(requests_module, query: str, limit: int = 50, *, api_base: str = _CATALOG_BASE) -> list[dict]:
     import requests
-
     try:
         response = requests_module.get(
             f"{api_base}/search/tracks",
             params={"q": query, "limit": max(1, min(int(limit), 100))},
-            headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
+            headers={"Accept": "application/json"},
             timeout=(5, 12),
         )
-    except (requests.Timeout, requests.ConnectionError) as exc:
-        raise CatalogUnavailable("Monochrome catalog did not respond. Try again later.") from exc
+    except Exception as exc:
+        if isinstance(exc, (requests.Timeout, requests.ConnectionError, OSError)) or type(exc).__module__.startswith("curl_cffi"):
+            raise CatalogUnavailable("Monochrome catalog did not respond. Try again later.") from exc
+        raise
     if response.status_code in (401, 403, 410, 429) or response.status_code >= 500:
         raise CatalogUnavailable(f"Monochrome catalog unavailable (HTTP {response.status_code}). Open monochrome.st or try again later.")
     response.raise_for_status()
@@ -580,7 +689,11 @@ def _finish_saved_stream(job: dict, manager, url: str, path: Path) -> None:
 
 
 def run(output_dir: Path, job: dict, manager) -> None:
-    import requests
+    with create_http_session() as client:
+        _run_with_catalog(output_dir, job, manager, client)
+
+
+def _run_with_catalog(output_dir: Path, job: dict, manager, requests) -> None:
 
     # Only reuse a source already matched and retained by the job manager.
     # A known playback URL needs no second catalog lookup.
@@ -666,11 +779,11 @@ def run(output_dir: Path, job: dict, manager) -> None:
                 failures.append(f"{api_base}: {detail}")
                 continue
 
-            track_id = str(match.get("trackId") or match.get("id") or "").strip()
-            if not track_id.isdigit():
+            track_id = _playback_track_id(match)
+            if not track_id:
                 failures.append(f"{api_base}: invalid track ID")
                 continue
-            candidate_url = f"{stream_base}/track/{urllib.parse.quote(track_id, safe='')}"
+            candidate_url = f"{stream_base}/{urllib.parse.quote(track_id, safe='')}"
             with manager._lock:
                 job["source_recording"] = {
                     "title": str(match.get("title") or title), "artist": " / ".join(_artists(match)) or artist,

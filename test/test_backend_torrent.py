@@ -10,13 +10,12 @@ class TestBackendTorrentHelpers(unittest.TestCase):
         import torrent_sources
 
         names = (
-            "search_torlock", "search_torrentdownloads", "search_limetorrents",
-            "search_1337x", "search_kickass", "search_solid", "search_knaben",
+            "search_torlock", "search_limetorrents",
+            "search_1337x", "search_kickass", "search_knaben",
             "search_apibay",
         )
         patches = [patch.object(torrent_sources, name, return_value=[{"source": name}]) for name in names]
-        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], \
-                patch.object(torrent_sources, "torrentdownloads_category_from_metadata", return_value="5"), \
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], \
                 patch.object(backend_torrent, "torrfetch", SimpleNamespace(
                     search_torrents=Mock(side_effect=lambda query, only: [{"source": only[0]}])
                 )):
@@ -24,8 +23,8 @@ class TestBackendTorrentHelpers(unittest.TestCase):
 
         self.assertEqual(
             set(results),
-            {"torlock", "torrentdownloads", "limetorrents", "1337x", "kickass",
-             "solidtorrents", "knaben", "apibay", "piratebay", "yts"},
+            {"torlock", "limetorrents", "1337x", "kickass",
+             "knaben", "apibay", "piratebay", "yts"},
         )
         self.assertEqual(results["1337x"][0]["source"], "search_1337x")
         self.assertEqual(results["piratebay"][0]["source"], "piratebay")

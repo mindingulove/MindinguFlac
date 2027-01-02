@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from collections import Counter
 import json
 import hashlib
 import re
@@ -131,49 +132,47 @@ def _search(
     artist: str = "",
     title: str = "",
     album: str = "",
+    counts=None,
 ) -> list[dict]:
     import torrent_sources
+    if counts is None:
+        counts = Counter()
 
     def torrfetch_search(provider: str) -> list[dict]:
-        try:
-            import torrfetch
-            return torrfetch.search_torrents(query, only=[provider]) or []
-        except Exception:
-            return []
-
-    category = torrent_sources.torrentdownloads_category_from_metadata(metadata)
-
-    def live_seeded(rows):
-        return [row for row in (rows or []) if int(row.get("seeders") or 0) > 0]
+        import torrfetch
+        return torrfetch.search_torrents(query, only=[provider]) or []
 
     calls = {
         "torlock": lambda: torrent_sources.search_torlock(query, timeout=6),
-        "torrentdownloads": lambda: torrent_sources.search_torrentdownloads(query, category, timeout=6),
         "limetorrents": lambda: torrent_sources.search_limetorrents(query, timeout=6),
         "1337x": lambda: torrent_sources.search_1337x(query, timeout=6, artist=artist, album=album),
         "kickass": lambda: torrent_sources.search_kickass(query, timeout=6),
-        "solidtorrents": lambda: torrent_sources.search_solid(query, timeout=6),
         "knaben": lambda: torrent_sources.search_knaben(query, timeout=6),
         "apibay": lambda: torrent_sources.search_apibay(query, timeout=6),
         "piratebay": lambda: torrfetch_search("piratebay"),
         "yts": lambda: torrfetch_search("yts"),
     }
     if service != "all" and service in calls:
-        try:
-            return live_seeded(calls[service]())
-        except Exception:
-            return []
+        calls = {service: calls[service]}
     results: list[dict] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(calls)) as pool:
-        futures = {pool.submit(call): provider for provider, call in calls.items()}
+        futures = {pool.submit(torrent_sources.search_with_diagnostics, call): provider for provider, call in calls.items()}
         for future in concurrent.futures.as_completed(futures):
             try:
                 provider_rows = []
-                for row in future.result() or []:
+                rows, failures = future.result()
+                rows = rows or []
+                for failure in failures:
+                    counts[("request", failure)] += 1
+                counts["empty"] += int(not rows and not failures)
+                counts["rows"] += len(rows)
+                for row in rows:
                     if int(row.get("seeders") or 0) <= 0:
+                        counts["unseeded"] += 1
                         continue
                     relevance = _score(row, artist, title, album, _album_search_year({}, metadata)) if artist and title else 0
-                    if artist and title and relevance < 0:
+                    if service == "all" and artist and title and relevance < 0:
+                        counts["rejected"] += 1
                         continue
                     candidate = dict(row)
                     candidate["_score"] = relevance
@@ -191,7 +190,7 @@ def _search(
                 )
                 results.extend(provider_rows)
             except Exception:
-                pass
+                counts["errors"] += 1
     return results
 
 
@@ -208,29 +207,36 @@ def _ordered_candidates(job: dict, manager) -> list[dict]:
     if service == "all":
         manager._append_cache_event(
             job, "searching",
-            "All Trackers first pass: TorLock, TorrentDownloads, LimeTorrents, The Pirate Bay, "
-            "1337x, KickassTorrents, YTS, SolidTorrents, Knaben, and APIBay in parallel",
+            "All Trackers first pass: TorLock, LimeTorrents, The Pirate Bay, "
+            "1337x, KickassTorrents, YTS, Knaben, and APIBay in parallel",
         )
     else:
         manager._append_cache_event(job, "searching", f"Searching {quality_label} torrent sources")
     results: list[dict] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(queries)) as pool:
-        futures = [pool.submit(_search, query, service, metadata, artist, title, album) for query in queries]
+        futures = {}
+        totals = Counter()
+        for query in queries:
+            counts = Counter()
+            futures[pool.submit(_search, query, service, metadata, artist, title, album, counts)] = counts
         for future in concurrent.futures.as_completed(futures):
             try:
                 results.extend(future.result() or [])
             except Exception:
-                pass
+                totals["errors"] += 1
+            totals.update(futures[future])
 
     deduped: dict[str, dict] = {}
     for item in results:
         magnet = str(item.get("magnet") or "")
         if not magnet.startswith("magnet:?"):
+            totals["invalid"] += 1
             continue
         if int(item.get("seeders") or 0) <= 0:
             continue
         score = _score(item, artist, title, album, album_year, job.get("quality") or "LOSSLESS")
         if score < 0:
+            totals["rejected"] += 1
             continue
         candidate = dict(item)
         candidate["_score"] = score
@@ -248,6 +254,18 @@ def _ordered_candidates(job: dict, manager) -> list[dict]:
             preferred["seeders"] = max(candidate_seeds, previous_seeds)
             preferred["leechers"] = max(candidate_peers, previous_peers)
             deduped[key] = preferred
+    if not deduped:
+        failures = sorted((key[1], n) for key, n in totals.items() if isinstance(key, tuple) and key[0] == "request")
+        if failures:
+            details = ", ".join(f"{reason} ({count})" for reason, count in failures)
+            manager._append_cache_event(job, "searching", f"Indexer request failures: {details}")
+        manager._append_cache_event(
+            job, "searching",
+            f"Discovery returned {totals['rows']} rows across {len(queries)} queries. "
+            f"Empty provider responses: {totals['empty']}. Unhandled provider or query errors: {totals['errors']}. "
+            f"Missing or zero seeders: {totals['unseeded']}. Rejected matches: {totals['rejected']}. "
+            f"Missing magnet: {totals['invalid']}.",
+        )
     ordered = sorted(deduped.values(), key=lambda item: float(item.get("_score") or 0), reverse=True)
     ai_positions: dict[str, int] = {}
 

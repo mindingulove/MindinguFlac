@@ -471,9 +471,9 @@ class TestAndroidNativePlayback(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         _, source, headers, device_id, name, volume, position = self.player.calls[0]
         self.assertEqual((device_id, name, position), (7, "EDIFIER S351DB", 3.0))
-        self.assertEqual(source, "http://127.0.0.1:45678/api/monochrome/stream?url=https%3A%2F%2Fapiv2.monochrome.st%2Fdefault%2Ftrack%2F1")
+        self.assertEqual(source, "http://127.0.0.1:45678/api/monochrome/stream?url=https%3A%2F%2Fapi.jukebox.work%2Fv2%2Fplay%2F1")
         self.assertEqual(json.loads(headers), {"X-Mindinguflac-Token": "test-session"})
-        self.assertEqual(manager._stream_url, "https://apiv2.monochrome.st/default/track/1")
+        self.assertEqual(manager._stream_url, "https://api.jukebox.work/v2/play/1")
         self.assertEqual(result["stream_phase"], "playing")
         self.assertEqual(result["position"], 12.5)
         self.assertEqual(result["device_uid"], "android:7")
@@ -539,6 +539,23 @@ class _FakeResponse:
 
 
 class TestMonochromeFetch(unittest.TestCase):
+    def test_status_lookup_never_starts_a_transfer(self):
+        import native_audio
+        with patch.dict(native_audio._monochrome_fetches, {}, clear=True), \
+                patch.object(native_audio, "_MonochromeFetch") as create:
+            self.assertEqual(native_audio.monochrome_stream_status("fixture"),
+                             {"error": "", "http_status": 0, "received_bytes": 0})
+        create.assert_not_called()
+
+    def test_status_lookup_reports_existing_failure_without_retry(self):
+        import native_audio
+        failed = SimpleNamespace(condition=threading.Condition(), error="Fixture upstream rejection",
+                                 http_status=0, size=0)
+        with patch.dict(native_audio._monochrome_fetches, {"fixture": failed}, clear=True), \
+                patch.object(native_audio, "_MonochromeFetch") as create:
+            self.assertEqual(native_audio.monochrome_stream_status("fixture")["error"], "Fixture upstream rejection")
+        create.assert_not_called()
+
     def _fetch(self, responses):
         import native_audio
         calls = []
@@ -551,8 +568,9 @@ class TestMonochromeFetch(unittest.TestCase):
             def close(self):
                 pass
 
-        with patch.object(native_audio._MonochromeFetch, "_session", lambda self: Session()):
-            fetch = native_audio._MonochromeFetch("https://tracks.monochrome.st/track/test-fetch")
+        with patch.object(native_audio._MonochromeFetch, "_session", lambda self: Session()), \
+                patch("backend_monochrome.resolve_stream_request", side_effect=lambda url, client: url):
+            fetch = native_audio._MonochromeFetch("https://tracks.monochrome.st/track/3203")
             fetch.thread.join(timeout=5)
         self.addCleanup(fetch.cancel)
         return fetch, calls

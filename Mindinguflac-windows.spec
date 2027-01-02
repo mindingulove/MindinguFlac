@@ -30,6 +30,8 @@ hiddenimports = [
     'local_metadata.spotify_totp', 'local_metadata.response_cache', 'local_metadata.apple_music_metadata', 'local_metadata.http',
     'backend_tidal_hifi',
     'backend_monochrome',
+    'monochrome_webview',
+    'native_verification',
     'video_sync',
     'video_sources',
     'backend_video',

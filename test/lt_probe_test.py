@@ -29,7 +29,7 @@ def fetch_magnets(query: str) -> list[dict]:
     out: list[dict] = []
     for name, fn in [("apibay", torrent_sources.search_apibay),
                      ("knaben", torrent_sources.search_knaben),
-                     ("torrentdownloads", torrent_sources.search_torrentdownloads)]:
+                     ("torlock", torrent_sources.search_torlock)]:
         try:
             rows = fn(query) or []
             print(f"  provider {name}: {len(rows)} results")
