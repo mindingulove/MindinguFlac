@@ -502,6 +502,34 @@ class TestAndroidNativePlayback(unittest.TestCase):
         self.assertEqual(status["stream_http_status"], 429)
         self.assertIn("rate-limiting", status["error"])
 
+    def test_local_502_reports_the_shared_verification_failure(self):
+        import backend_monochrome
+        manager = NativeAudioManager()
+        with patch.object(backend_monochrome, "_stream_blocked_until", 0.0):
+            manager.play_stream("https://tracks.monochrome.st/track/1", "", "This phone")
+            self.player.snapshot |= {"error": "Server returned 502", "http_status": 502, "playing": False}
+            detail = "Monochrome verification timed out. Complete the in-app verification and retry."
+            with patch("native_audio.monochrome_stream_status", return_value={
+                    "error": detail, "http_status": 0, "received_bytes": 0}) as shared:
+                status = manager.status()
+        shared.assert_called_once_with("https://api.jukebox.work/v2/play/1")
+        self.assertEqual(status["error"], detail)
+        self.assertEqual(status["stream_http_status"], 0)
+        self.assertEqual(status["stream_phase"], "error")
+
+    def test_local_502_preserves_actual_upstream_rate_limit(self):
+        import backend_monochrome
+        manager = NativeAudioManager()
+        with patch.object(backend_monochrome, "_stream_blocked_until", 0.0):
+            manager.play_stream("https://tracks.monochrome.st/track/1", "", "This phone")
+            self.player.snapshot |= {"error": "Server returned 502", "http_status": 502, "playing": False}
+            with patch("native_audio.monochrome_stream_status", return_value={
+                    "error": "Monochrome rate limit", "http_status": 429, "received_bytes": 0}):
+                status = manager.status()
+            self.assertIn("429", backend_monochrome.stream_block_reason())
+        self.assertEqual(status["error"], "Monochrome rate limit")
+        self.assertEqual(status["stream_http_status"], 429)
+
     def test_disconnected_output_is_followed_to_this_phone(self):
         manager = NativeAudioManager()
         with patch("pathlib.Path.is_file", return_value=True):

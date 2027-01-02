@@ -1,6 +1,7 @@
 """The browser stream and sync matcher reuse the same growing fetch."""
 import ast
 import hashlib
+import json
 import re
 import tempfile
 import threading
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 import native_audio
 import video_sync
@@ -31,6 +33,40 @@ def app_functions():
 
 
 class StreamSyncTests(unittest.TestCase):
+    def test_stream_proxy_preserves_upstream_status_and_failure_detail(self):
+        ns = app_functions()
+
+        class Handler(BaseHTTPRequestHandler):
+            do_GET = ns['do_GET']
+            def require_api_authorization(self, path): return True
+            def log_message(self, *args): pass
+            def send_error_json(self, message, status):
+                body = json.dumps({'error': message}).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}/api/monochrome/stream?url=https%3A%2F%2Ftracks.monochrome.st%2Ftrack%2F123'
+        for upstream in (401, 403, 429, 0):
+            message = 'Monochrome verification timed out' if not upstream else f'Fixture upstream HTTP {upstream}'
+            fetch = SimpleNamespace(total=0, size=0, done=False, error=message, http_status=upstream,
+                                    condition=threading.Condition(), cancelled=threading.Event())
+            with self.subTest(upstream=upstream), \
+                    patch.object(native_audio, '_monochrome_fetch', return_value=fetch), \
+                    patch.object(native_audio, '_release_monochrome_fetch') as release:
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(url, timeout=3)
+                with caught.exception as response:
+                    self.assertEqual(response.code, upstream or 502)
+                    self.assertEqual(json.loads(response.read())['error'], message)
+                release.assert_called_once_with(fetch)
+
     def test_official_stream_urls_only_and_retry_query_has_same_identity(self):
         ns = app_functions()
         canonical = ns['_monochrome_stream_url']

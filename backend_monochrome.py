@@ -139,7 +139,7 @@ def resolve_stream_request(value: str, client) -> str:
         try:
             auth = monochrome_webview.playback_session()
         except RuntimeError as exc:
-            raise StreamUnavailable(str(exc), status) from None
+            raise StreamUnavailable(str(exc), getattr(exc, "http_status", status)) from None
 
 
 # Monochrome answers abusive-looking clients with 429 and escalates to 403.

@@ -50,6 +50,33 @@ class HiddenWebViewTests(unittest.TestCase):
             self.assertEqual(mono.playback_session()["session"], "test")
         jclass.assert_called_once_with("com.mindinguflac.android.MonochromeVerification")
         self.assertIn("turnstile.render", bridge.requestSession.call_args.args[0])
+        self.assertEqual(bridge.requestSession.call_args.args[1], 120000)
+
+    def test_android_cancellation_can_be_retried_without_cooldown(self):
+        bridge = SimpleNamespace(requestSession=Mock(side_effect=[
+            '{"error":"cancelled"}',
+            '{"session":"test","expires":2000,"user_agent":"Android WebView"}',
+        ]))
+        with patch.dict(os.environ, {"MINDINGUFLAC_ANDROID": "1"}), \
+                patch.dict(sys.modules, {"java": SimpleNamespace(jclass=lambda name: bridge)}), \
+                patch.object(mono.time, "time", return_value=1000):
+            with self.assertRaisesRegex(mono.VerificationFailed, "cancelled") as raised:
+                mono.playback_session()
+            self.assertEqual(raised.exception.http_status, 0)
+            self.assertEqual(mono.playback_session()["session"], "test")
+
+    def test_android_reports_controlled_timeout_without_upstream_secrets(self):
+        for code, expected in (("timeout", "timed out"), ("unavailable", "Open Mindinguflac"),
+                               ("secret-token", "verification failed")):
+            bridge = SimpleNamespace(requestSession=Mock(return_value='{"error":"' + code + '"}'))
+            mono._failed_until = 0
+            with self.subTest(code=code), patch.dict(os.environ, {"MINDINGUFLAC_ANDROID": "1"}), \
+                    patch.dict(sys.modules, {"java": SimpleNamespace(jclass=lambda name: bridge)}), \
+                    patch.object(mono.time, "time", return_value=1000):
+                with self.assertRaisesRegex(mono.VerificationFailed, expected) as raised:
+                    mono.playback_session()
+                self.assertNotIn("secret-token", str(raised.exception))
+                self.assertEqual(raised.exception.http_status, 0)
 
     def test_desktop_webview_is_hidden_without_python_bridge_and_destroyed(self):
         window = SimpleNamespace(get_current_url=lambda: "https://monochrome.st/",
@@ -164,6 +191,13 @@ class StreamDescriptorTests(unittest.TestCase):
             backend_monochrome.resolve_stream_request("https://api.jukebox.work/v2/play/123", client)
         self.assertEqual(client.get.call_count, 2)
         self.solver.assert_called_once()
+
+    def test_cancelled_verification_is_not_an_upstream_rejection(self):
+        self.solver.side_effect = mono.VerificationFailed("cancelled")
+        client = SimpleNamespace(get=Mock(return_value=self.response(401)), headers={})
+        with self.assertRaisesRegex(backend_monochrome.StreamUnavailable, "cancelled") as raised:
+            backend_monochrome.resolve_stream_request("https://api.jukebox.work/v2/play/123", client)
+        self.assertEqual(raised.exception.status, 0)
 
     def test_untrusted_media_host_and_lossy_audio_rejected(self):
         for payload in ({"url": "https://127.0.0.1/private"},

@@ -1,7 +1,8 @@
-"""Automatic Monochrome verification in hidden app-owned native WebViews.
+"""Monochrome verification in app-owned native WebViews.
 
 Desktop uses the same WKWebView/WebView2 runtime as the app. Android uses an
-attached Android WebView. No external browser, CDP server, or account dialog.
+attached Android WebView with a visible fallback for manual completion.
+No external browser or CDP server is required.
 """
 from __future__ import annotations
 
@@ -18,6 +19,23 @@ _lock = threading.Lock()
 _cached: dict = {}
 _failed_until = 0.0
 _desktop_window = None
+_ANDROID_VERIFICATION_TIMEOUT_MS = 120000
+
+
+class VerificationFailed(RuntimeError):
+    """A controlled native-view failure that can be shown in the player."""
+
+    def __init__(self, code: str):
+        messages = {
+            "cancelled": "Monochrome verification cancelled",
+            "timeout": "Monochrome verification timed out. Complete the in-app verification and retry.",
+            "unavailable": "Open Mindinguflac to complete Monochrome verification.",
+            "rejected": "Monochrome verification failed. Please retry the in-app check.",
+        }
+        super().__init__(messages.get(code, messages["rejected"]))
+        self.cancelled = code == "cancelled"
+        # A native-view failure is local, not a rejected upstream session.
+        self.http_status = 0
 
 _VERIFY_SCRIPT = r"""(() => {
   if (location.origin !== 'https://monochrome.st') return false;
@@ -88,7 +106,9 @@ def playback_session() -> dict:
             if os.environ.get("MINDINGUFLAC_ANDROID") == "1":
                 from java import jclass
                 result = json.loads(str(jclass("com.mindinguflac.android.MonochromeVerification")
-                                        .requestSession(_VERIFY_SCRIPT, 55000)))
+                                        .requestSession(_VERIFY_SCRIPT, _ANDROID_VERIFICATION_TIMEOUT_MS)))
+                if result.get("error"):
+                    raise VerificationFailed(str(result["error"]))
             else:
                 result = _desktop_session(timeout=55)
             session = result.get("session")
@@ -100,6 +120,9 @@ def playback_session() -> dict:
             _cached = {"session": session, "expires": expires, "user_agent": result["user_agent"]}
             _failed_until = 0
             return dict(_cached)
+        except VerificationFailed as exc:
+            _failed_until = 0 if exc.cancelled else time.time() + 15
+            raise
         except Exception:
             _failed_until = time.time() + 60
             raise RuntimeError("Monochrome automatic WebView verification failed") from None

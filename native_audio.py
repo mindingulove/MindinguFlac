@@ -967,8 +967,15 @@ class NativeAudioManager:
             http_status = int(snapshot.get("http_status") or 0)
             error = str(snapshot.get("error") or "")
             if stream and http_status:
-                _status, message = _monochrome_http_error(f"Server returned {http_status}")
-                error = message or error
+                failure = monochrome_stream_status(self._stream_url)
+                if failure.get("error"):
+                    # ExoPlayer sees the loopback proxy's HTTP error, which
+                    # may wrap a verification timeout or an upstream refusal.
+                    error = str(failure["error"])
+                    http_status = int(failure.get("http_status") or 0)
+                else:
+                    _status, message = _monochrome_http_error(f"Server returned {http_status}")
+                    error = message or error
                 stream_id = int(snapshot.get("stream_id") or 0)
                 if http_status in (403, 429) and getattr(self, "_android_noted_stream", 0) != stream_id:
                     self._android_noted_stream = stream_id

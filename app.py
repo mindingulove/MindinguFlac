@@ -2588,7 +2588,9 @@ class Handler(BaseHTTPRequestHandler):
                                 break
                             fetch.condition.wait(min(wait, 1))
                     if not fetch.size or not (fetch.total or fetch.done):
-                        self.send_error_json(fetch.error or "Stream is not ready", HTTPStatus.BAD_GATEWAY)
+                        upstream_status = int(getattr(fetch, "http_status", 0) or 0)
+                        status = upstream_status if 400 <= upstream_status <= 599 else HTTPStatus.BAD_GATEWAY
+                        self.send_error_json(fetch.error or "Stream is not ready", status)
                         return
                     self.stream_local_path(fetch.path, is_active_job=True, stream_fetch=fetch)
                 finally:
